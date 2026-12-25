@@ -1,0 +1,40 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "LocalioSound Studio",
+  "version": "1.0.0",
+  "identifier": "com.localiolabs.localiosound",
+  "build": {
+    "frontendDist": "../app/dist",
+    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": "npm --prefix app run dev",
+    "beforeBuildCommand": "npm --prefix app run build"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "LocalioSound Studio",
+        "width": 1440,
+        "height": 920,
+        "minWidth": 1080,
+        "minHeight": 700,
+        "resizable": true,
+        "backgroundColor": "#090A0D",
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true
+      }
+    ],
+    "security": {
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["$APPDATA/**", "$HOME/**"]
+      },
+      "csp": "default-src 'self' https://localiosound.com ipc: http://ipc.localhost; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' asset: http://asset.localhost data: blob: https://localiosound.com; media-src 'self' asset: http://asset.localhost blob: https://localiosound.com; connect-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost https://localiosound.com http://127.0.0.1:* http://localhost:*"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["dmg", "msi", "appimage"],
+    "shortDescription": "AI music studio & library publisher by Localio Labs",
+    "category": "Music"
+  }
+}

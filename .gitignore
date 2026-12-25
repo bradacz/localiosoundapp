@@ -1,0 +1,29 @@
+# Frontend dependencies & build
+app/node_modules/
+app/dist/
+app/.vite/
+
+# Rust / Tauri build outputs
+src-tauri/target/
+src-tauri/gen/
+
+# Local databases & runtime files
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Secrets & environment files
+.env
+.env.*
+*.pem
+*.p12
+*.key
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

@@ -1,0 +1,201 @@
+import React, { useState } from 'react';
+import {
+  AudioWaveform,
+  Cpu,
+  FolderPlus,
+  Library,
+  Search,
+  Settings,
+  UploadCloud,
+  User,
+  UserCheck,
+} from 'lucide-react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { isTauriRuntime } from '../lib/ipc';
+import type { AccountOverview, NavSection, SessionRecord } from '../types';
+import { STRINGS, type Lang } from '../i18n/strings';
+
+interface SidebarProps {
+  lang: Lang;
+  section: NavSection;
+  onSection: (s: NavSection) => void;
+  sessions: SessionRecord[];
+  activeSessionId: string | null;
+  onSelectSession: (id: string) => void;
+  onNewSession: () => void;
+  account: AccountOverview | null;
+  onQuickSignIn: () => void;
+  queueCount: number;
+}
+
+export const Sidebar: React.FC<SidebarProps> = ({
+  lang,
+  section,
+  onSection,
+  sessions,
+  activeSessionId,
+  onSelectSession,
+  onNewSession,
+  account,
+  onQuickSignIn,
+  queueCount,
+}) => {
+  const t = STRINGS[lang];
+  const [search, setSearch] = useState('');
+  const filteredSessions = sessions.filter((s) =>
+    s.title.toLowerCase().includes(search.trim().toLowerCase()),
+  );
+
+  const navItems: { id: NavSection; label: string; icon: React.ReactNode; badge?: number }[] = [
+    { id: 'studio', label: t.studio, icon: <AudioWaveform className="w-4 h-4" /> },
+    { id: 'library', label: t.library, icon: <Library className="w-4 h-4" /> },
+    { id: 'providers', label: t.providers, icon: <Cpu className="w-4 h-4" /> },
+    ...(queueCount > 0
+      ? [
+          {
+            id: 'queue' as NavSection,
+            label: t.queue,
+            icon: <UploadCloud className="w-4 h-4" />,
+            badge: queueCount,
+          },
+        ]
+      : []),
+  ];
+
+  return (
+    <aside className="w-[244px] shrink-0 bg-[#0D0F14] border-r border-white/[0.07] flex flex-col h-full">
+      {/* macOS overlay traffic lights spacer (draggable) */}
+      <div
+        className="h-10 shrink-0 select-none"
+        data-tauri-drag-region
+        onMouseDown={(e) => {
+          if (!isTauriRuntime() || e.button !== 0) return;
+          if (e.detail === 2) {
+            void getCurrentWindow().toggleMaximize();
+          } else {
+            void getCurrentWindow().startDragging();
+          }
+        }}
+      />
+
+      {/* Main Navigation */}
+      <nav className="px-2.5 py-2 space-y-0.5">
+        {navItems.map((item) => {
+          const active = section === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => onSection(item.id)}
+              className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[13px] font-medium transition ${
+                active
+                  ? 'bg-[#FF5A36]/15 text-white border border-[#FF5A36]/30'
+                  : 'text-[#9AA3B2] hover:text-white hover:bg-white/[0.04] border border-transparent'
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <span className={active ? 'text-[#FF5A36]' : 'text-[#687283]'}>{item.icon}</span>
+                {item.label}
+              </span>
+              {item.badge !== undefined && (
+                <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-[#FF5A36]/20 text-[#FF8A3D]">
+                  {item.badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Sessions List */}
+      <div className="mt-3 pt-3 border-t border-white/[0.06] flex-1 flex flex-col min-h-0 px-2.5">
+        <div className="flex items-center justify-between px-1.5 mb-2">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-[#687283]">
+            {t.sessions}
+          </span>
+          <button
+            type="button"
+            onClick={onNewSession}
+            title={t.newSession}
+            className="p-1 rounded-md text-[#9AA3B2] hover:text-white hover:bg-white/[0.06] transition"
+          >
+            <FolderPlus className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div className="relative mb-2">
+          <Search className="w-3.5 h-3.5 text-[#687283] absolute left-2.5 top-2" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder={t.searchSessions}
+            className="w-full bg-[#111318] border border-white/[0.07] rounded-md pl-8 pr-2.5 py-1.5 text-[12px] text-white placeholder-[#687283] focus:outline-none focus:border-[#FF5A36]/60"
+          />
+        </div>
+
+        <div className="flex-1 overflow-y-auto space-y-0.5 pb-2">
+          {filteredSessions.map((s) => {
+            const active = section === 'studio' && activeSessionId === s.id;
+            return (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => {
+                  onSelectSession(s.id);
+                  onSection('studio');
+                }}
+                className={`w-full text-left px-2.5 py-2 rounded-lg transition border ${
+                  active
+                    ? 'bg-white/[0.06] border-white/[0.12] text-white'
+                    : 'border-transparent text-[#9AA3B2] hover:bg-white/[0.03] hover:text-white'
+                }`}
+              >
+                <div className="text-[12.5px] font-medium truncate">{s.title}</div>
+                <div className="text-[10.5px] font-mono text-[#687283] mt-0.5 flex items-center gap-2">
+                  <span>{s.take_count} takes</span>
+                  {s.approved_count > 0 && (
+                    <span className="text-emerald-400">★ {s.approved_count}</span>
+                  )}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Settings & Account Bottom Bar */}
+      <div className="m-2.5 p-1.5 rounded-lg bg-[#111318] border border-white/[0.07] flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => onSection('account')}
+          title={t.account}
+          aria-label={t.account}
+          className={`p-2 rounded-md transition shrink-0 ${
+            section === 'account'
+              ? 'bg-[#FF5A36]/15 text-[#FF5A36]'
+              : 'text-[#9AA3B2] hover:text-white hover:bg-white/[0.06]'
+          }`}
+        >
+          <Settings className="w-4 h-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => (account ? onSection('account') : onQuickSignIn())}
+          title={account ? account.user.email : t.signIn}
+          className="flex-1 min-w-0 flex items-center gap-2 px-2 py-1.5 rounded-md hover:bg-white/[0.06] transition text-left"
+        >
+          {account ? (
+            <UserCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+          ) : (
+            <User className="w-4 h-4 text-[#FF8A3D] shrink-0" />
+          )}
+          <span className="text-[12.5px] font-medium text-white truncate">
+            {account ? (account.user.name || account.user.email.split('@')[0]) : t.signIn}
+          </span>
+        </button>
+      </div>
+    </aside>
+  );
+};

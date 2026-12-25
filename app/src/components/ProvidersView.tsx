@@ -1,0 +1,485 @@
+import React, { useState } from 'react';
+import { CheckCircle2, Cpu, Download, KeyRound, Pencil, Plus, Trash2, Upload, XCircle } from 'lucide-react';
+import type { ConnectionTestResult, LlmView, ProviderKind, ProviderView } from '../types';
+import type { Lang } from '../i18n/strings';
+
+interface ProvidersViewProps {
+  lang: Lang;
+  providers: ProviderView[];
+  llms: LlmView[];
+  onSaveProvider: (input: {
+    id?: string;
+    kind: ProviderKind;
+    name: string;
+    base_url?: string | null;
+    model_id?: string | null;
+    endpoint_id?: string | null;
+    config_json?: string;
+    api_key?: string;
+    is_default?: boolean;
+  }) => Promise<void>;
+  onDeleteProvider: (id: string) => Promise<void>;
+  onDeleteProviderSecret: (id: string) => Promise<void>;
+  onTestProvider: (id: string) => Promise<ConnectionTestResult>;
+  onExportBlueprint: (id: string) => Promise<string>;
+  onImportBlueprint: (json: string) => Promise<void>;
+  onSaveLlm: (input: {
+    kind: string;
+    name: string;
+    base_url?: string | null;
+    model_id?: string | null;
+    api_key?: string;
+    is_default?: boolean;
+  }) => Promise<void>;
+  onDeleteLlm: (id: string) => Promise<void>;
+  onTestLlm: (id: string) => Promise<ConnectionTestResult>;
+}
+
+const PROVIDER_TEMPLATES: { kind: ProviderKind; label: string; group: string; defaultUrl: string; defaultModel: string }[] = [
+  { kind: 'runpod_serverless', label: 'Vlastní RunPod Serverless', group: 'BYOK Cloud', defaultUrl: 'https://api.runpod.ai', defaultModel: 'ace-step-1.5-xl-turbo' },
+  { kind: 'fal_ai', label: 'fal.ai', group: 'BYOK Cloud', defaultUrl: 'https://queue.fal.run', defaultModel: 'fal-ai/ace-step' },
+  { kind: 'replicate', label: 'Replicate', group: 'BYOK Cloud', defaultUrl: 'https://api.replicate.com', defaultModel: 'lucataco/ace-step' },
+  { kind: 'google_lyria', label: 'Google Vertex / Lyria', group: 'BYOK Cloud', defaultUrl: 'https://us-central1-aiplatform.googleapis.com', defaultModel: 'lyria-002' },
+  { kind: 'elevenlabs_music', label: 'ElevenLabs Music', group: 'BYOK Cloud', defaultUrl: 'https://api.elevenlabs.io/v1/music', defaultModel: 'eleven-music-v1' },
+  { kind: 'suno_gateway', label: 'Suno / Udio Gateway', group: 'BYOK Cloud', defaultUrl: 'https://api.example.com', defaultModel: 'suno-v4' },
+  { kind: 'local_acestep', label: 'Lokální ACE-Step (Mac MPS/MLX)', group: 'Lokální AI', defaultUrl: 'http://127.0.0.1:8000', defaultModel: 'ace-step-1.5-xl-turbo' },
+  { kind: 'comfyui_local', label: 'Lokální ComfyUI (WebSocket)', group: 'Lokální AI', defaultUrl: 'http://127.0.0.1:8188', defaultModel: 'comfyui-workflow' },
+  { kind: 'local_cli', label: 'Lokální CLI / Skript', group: 'Lokální AI', defaultUrl: '', defaultModel: 'local-script' },
+  { kind: 'custom_http', label: 'Univerzální Custom HTTP Adapter', group: 'Custom', defaultUrl: 'https://api.example.com/generate', defaultModel: 'custom-model' },
+];
+
+export const ProvidersView: React.FC<ProvidersViewProps> = ({
+  lang,
+  providers,
+  llms,
+  onSaveProvider,
+  onDeleteProvider,
+  onDeleteProviderSecret,
+  onTestProvider,
+  onExportBlueprint,
+  onImportBlueprint,
+  onSaveLlm,
+  onDeleteLlm,
+  onTestLlm,
+}) => {
+  const [testResults, setTestResults] = useState<Record<string, ConnectionTestResult>>({});
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [kind, setKind] = useState<ProviderKind>('runpod_serverless');
+  const [name, setName] = useState('Můj RunPod ACE-Step');
+  const [baseUrl, setBaseUrl] = useState('https://api.runpod.ai');
+  const [modelId, setModelId] = useState('ace-step-1.5-xl-turbo');
+  const [endpointId, setEndpointId] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  const [configJson, setConfigJson] = useState('{}');
+  const [blueprintText, setBlueprintText] = useState('');
+  const [llmKind, setLlmKind] = useState('ollama');
+  const [llmName, setLlmName] = useState('Ollama Local');
+  const [llmUrl, setLlmUrl] = useState('http://127.0.0.1:11434');
+  const [llmModel, setLlmModel] = useState('qwen2.5:7b');
+  const [llmKey, setLlmKey] = useState('');
+  const [msg, setMsg] = useState<string | null>(null);
+
+  const selectTemplate = (tplKind: ProviderKind) => {
+    const tpl = PROVIDER_TEMPLATES.find((t) => t.kind === tplKind);
+    setKind(tplKind);
+    if (tpl) {
+      setName(tpl.label);
+      setBaseUrl(tpl.defaultUrl);
+      setModelId(tpl.defaultModel);
+    }
+    if (tplKind === 'custom_http') {
+      setConfigJson(
+        JSON.stringify(
+          {
+            mode: 'sync_json',
+            auth_type: 'bearer',
+            submit_url: 'https://api.example.com/generate',
+            body_template: '{"prompt":"{{prompt}}","duration_sec":{{duration_sec}},"bpm":{{bpm}},"seed":{{seed}}}',
+            audio_url_path: 'audio_url',
+            is_local: false,
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      setConfigJson('{}');
+    }
+  };
+
+  return (
+    <div className="flex-1 overflow-y-auto p-6 space-y-6 max-w-5xl">
+      <header>
+        <h1 className="text-[22px] font-bold text-white font-display flex items-center gap-2">
+          <Cpu className="w-5 h-5 text-[#FF5A36]" />
+          {lang === 'cs' ? 'AI Engine Hub — Poskytovatelé & Co-pilot' : 'AI Engine Hub — Providers & Co-pilot'}
+        </h1>
+        <p className="text-[13px] text-[#9AA3B2] mt-1">
+          {lang === 'cs'
+            ? 'Všechny API klíče se ukládají výhradně do zabezpečeného OS Keychainu (macOS Keychain) a nikdy neopouští počítač směrem na LocalioSound.'
+            : 'All API keys are stored exclusively in the OS Keychain and never sent to LocalioSound servers.'}
+        </p>
+      </header>
+
+      {msg && (
+        <div className="px-3.5 py-2 rounded-lg bg-[#FF5A36]/12 border border-[#FF5A36]/30 text-[12.5px] text-[#FF8A3D]">
+          {msg}
+        </div>
+      )}
+
+      {/* Configured Music Providers */}
+      <section className="space-y-3">
+        <h2 className="text-[12px] font-semibold uppercase tracking-wider text-[#687283]">
+          {lang === 'cs' ? 'Připojené hudební enginy' : 'Connected Music Engines'}
+        </h2>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {providers.map((p) => {
+            const tr = testResults[p.id];
+            return (
+              <div
+                key={p.id}
+                className="bg-[#111318] border border-white/[0.08] rounded-xl p-4 space-y-2.5"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-[14px] font-semibold text-white">{p.name}</div>
+                    <div className="text-[11px] font-mono text-[#687283]">
+                      {p.kind} · {p.model_id || '—'} · {p.capabilities.min_duration_sec}–{p.capabilities.max_duration_sec}s
+                    </div>
+                  </div>
+                  <span
+                    className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                      p.distribution_rights === 'eligible_for_public_library'
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : 'bg-amber-500/15 text-amber-300'
+                    }`}
+                  >
+                    {p.distribution_rights === 'eligible_for_public_library'
+                      ? 'Public + Private'
+                      : 'Private only'}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between text-[11.5px] text-[#9AA3B2]">
+                  <span className="flex items-center gap-1.5 font-mono">
+                    <KeyRound className="w-3.5 h-3.5" />
+                    {p.secret_status.configured
+                      ? `Keychain ${p.secret_status.masked_tail}`
+                      : lang === 'cs'
+                        ? 'Bez klíče'
+                        : 'No key'}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingId(p.id);
+                        setKind(p.kind);
+                        setName(p.name);
+                        setBaseUrl(p.base_url || '');
+                        setModelId(p.model_id || '');
+                        setEndpointId(p.endpoint_id || '');
+                        setConfigJson(p.config_json || '{}');
+                        setApiKey('');
+                        setMsg(lang === 'cs' ? `Upravujete: ${p.name}` : `Editing: ${p.name}`);
+                      }}
+                      className="p-1 rounded bg-white/[0.05] hover:bg-white/[0.1] text-[#9AA3B2]"
+                      title={lang === 'cs' ? 'Upravit' : 'Edit'}
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                    {p.secret_status.configured && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await onDeleteProviderSecret(p.id);
+                          setMsg(lang === 'cs' ? 'API klíč byl smazán z Keychainu.' : 'API key deleted from Keychain.');
+                        }}
+                        className="px-1.5 py-1 rounded bg-amber-500/10 hover:bg-amber-500/20 text-[10.5px] text-amber-300"
+                        title={lang === 'cs' ? 'Smazat API klíč' : 'Delete API key'}
+                      >
+                        {lang === 'cs' ? 'Smazat klíč' : 'Drop key'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const r = await onTestProvider(p.id);
+                        setTestResults((prev) => ({ ...prev, [p.id]: r }));
+                      }}
+                      className="px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.1] text-[11px] text-white"
+                    >
+                      Test
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const json = await onExportBlueprint(p.id);
+                        setBlueprintText(json);
+                        setMsg('Blueprint JSON zobrazen níže (bez tajných klíčů).');
+                      }}
+                      className="p-1 rounded bg-white/[0.05] hover:bg-white/[0.1] text-[#9AA3B2]"
+                      title="Export Blueprint"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                    </button>
+                    {p.id !== 'prov_localiosound_cloud' && (
+                      <button
+                        type="button"
+                        onClick={() => void onDeleteProvider(p.id)}
+                        className="p-1 rounded bg-rose-500/10 hover:bg-rose-500/20 text-rose-300"
+                        title="Remove"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {tr && (
+                  <div className={`text-[11px] font-mono flex items-center gap-1.5 ${tr.ok ? 'text-emerald-400' : 'text-rose-400'}`}>
+                    {tr.ok ? <CheckCircle2 className="w-3.5 h-3.5" /> : <XCircle className="w-3.5 h-3.5" />}
+                    <span>
+                      {tr.message} ({tr.latency_ms} ms)
+                    </span>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Add New Provider Form */}
+      <section className="bg-[#111318] border border-white/[0.08] rounded-xl p-5 space-y-3">
+        <h2 className="text-[14px] font-semibold text-white flex items-center gap-2">
+          <Plus className="w-4 h-4 text-[#FF5A36]" />
+          {lang === 'cs' ? 'Připojit externí nebo lokální AI' : 'Add External or Local AI'}
+        </h2>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <label className="block">
+            <span className="text-[11px] text-[#9AA3B2]">Typ poskytovatele</span>
+            <select
+              value={kind}
+              onChange={(e) => selectTemplate(e.target.value as ProviderKind)}
+              className="mt-1 w-full bg-[#090A0D] border border-white/[0.08] rounded-md px-2.5 py-2 text-[12.5px] text-white"
+            >
+              {PROVIDER_TEMPLATES.map((tpl) => (
+                <option key={tpl.kind} value={tpl.kind}>
+                  [{tpl.group}] {tpl.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block">
+            <span className="text-[11px] text-[#9AA3B2]">Název</span>
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className="mt-1 w-full bg-[#090A0D] border border-white/[0.08] rounded-md px-2.5 py-2 text-[12.5px] text-white"
+            />
+          </label>
+          <label className="block">
+            <span className="text-[11px] text-[#9AA3B2]">Base URL / Cesta ke skriptu</span>
+            <input
+              value={baseUrl}
+              onChange={(e) => setBaseUrl(e.target.value)}
+              className="mt-1 w-full bg-[#090A0D] border border-white/[0.08] rounded-md px-2.5 py-2 text-[12.5px] font-mono text-white"
+            />
+          </label>
+          <label className="block">
+            <span className="text-[11px] text-[#9AA3B2]">Model ID</span>
+            <input
+              value={modelId}
+              onChange={(e) => setModelId(e.target.value)}
+              className="mt-1 w-full bg-[#090A0D] border border-white/[0.08] rounded-md px-2.5 py-2 text-[12.5px] font-mono text-white"
+            />
+          </label>
+          {kind === 'runpod_serverless' && (
+            <label className="block">
+              <span className="text-[11px] text-[#9AA3B2]">RunPod Endpoint ID</span>
+              <input
+                value={endpointId}
+                onChange={(e) => setEndpointId(e.target.value)}
+                placeholder="abc123def456"
+                className="mt-1 w-full bg-[#090A0D] border border-white/[0.08] rounded-md px-2.5 py-2 text-[12.5px] font-mono text-white"
+              />
+            </label>
+          )}
+          <label className="block">
+            <span className="text-[11px] text-[#9AA3B2]">API Klíč (uloží se do OS Keychainu)</span>
+            <input
+              type="password"
+              value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              placeholder="••••••••"
+              className="mt-1 w-full bg-[#090A0D] border border-white/[0.08] rounded-md px-2.5 py-2 text-[12.5px] font-mono text-white"
+            />
+          </label>
+        </div>
+
+        {(kind === 'custom_http' || kind === 'comfyui_local' || kind === 'suno_gateway') && (
+          <label className="block">
+            <span className="text-[11px] text-[#9AA3B2]">
+              {kind === 'comfyui_local' ? 'ComfyUI API Workflow JSON ({{prompt}}, {{bpm}}, {{duration_sec}}, {{seed}})' : 'Custom HTTP Config JSON'}
+            </span>
+            <textarea
+              rows={5}
+              value={configJson}
+              onChange={(e) => setConfigJson(e.target.value)}
+              className="mt-1 w-full bg-[#090A0D] border border-white/[0.08] rounded-md p-2.5 text-[11.5px] font-mono text-[#D1D6E0]"
+            />
+          </label>
+        )}
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={async () => {
+              await onSaveProvider({
+                id: editingId ?? undefined,
+                kind,
+                name,
+                base_url: baseUrl || null,
+                model_id: modelId || null,
+                endpoint_id: endpointId || null,
+                config_json: configJson,
+                api_key: apiKey || undefined,
+              });
+              setApiKey('');
+              setEditingId(null);
+              setMsg(`Poskytovatel '${name}' byl uložen.`);
+            }}
+            className="px-4 py-2 rounded-lg bg-gradient-to-r from-[#FF5A36] to-[#FF8A3D] text-[12.5px] font-semibold text-white"
+          >
+            {editingId
+              ? lang === 'cs' ? 'Uložit změny' : 'Save changes'
+              : lang === 'cs' ? 'Uložit poskytovatele' : 'Save provider'}
+          </button>
+          {editingId && (
+            <button
+              type="button"
+              onClick={() => {
+                setEditingId(null);
+                setApiKey('');
+              }}
+              className="px-3 py-2 rounded-lg bg-white/[0.06] text-[12px] text-[#9AA3B2] hover:text-white"
+            >
+              {lang === 'cs' ? 'Zrušit úpravu' : 'Cancel edit'}
+            </button>
+          )}
+        </div>
+      </section>
+
+      {/* Blueprint Import / Export */}
+      <section className="bg-[#111318] border border-white/[0.08] rounded-xl p-5 space-y-2.5">
+        <h2 className="text-[13.5px] font-semibold text-white flex items-center gap-2">
+          <Upload className="w-4 h-4 text-[#FF8A3D]" /> Provider Blueprint JSON (import/export bez klíčů)
+        </h2>
+        <textarea
+          rows={4}
+          value={blueprintText}
+          onChange={(e) => setBlueprintText(e.target.value)}
+          placeholder='{"schema_version":1,"kind":"custom_http",...}'
+          className="w-full bg-[#090A0D] border border-white/[0.08] rounded-md p-2.5 text-[11.5px] font-mono text-[#D1D6E0]"
+        />
+        <button
+          type="button"
+          disabled={!blueprintText.trim()}
+          onClick={async () => {
+            try {
+              await onImportBlueprint(blueprintText);
+              setMsg('Blueprint byl úspěšně naimportován (v režimu private_library_only).');
+            } catch (e) {
+              setMsg(e instanceof Error ? e.message : String(e));
+            }
+          }}
+          className="px-3.5 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/[0.12] disabled:opacity-40 text-[12px] text-white"
+        >
+          Importovat Blueprint
+        </button>
+      </section>
+
+      {/* LLM Co-pilot Section */}
+      <section className="bg-[#111318] border border-white/[0.08] rounded-xl p-5 space-y-3">
+        <h2 className="text-[14px] font-semibold text-white">
+          {lang === 'cs' ? 'Pomocná textová AI (Co-pilot pro prompty, texty & metadata)' : 'Helper Text AI (Co-pilot)'}
+        </h2>
+        <div className="space-y-2">
+          {llms.map((l) => (
+            <div
+              key={l.id}
+              className="flex items-center justify-between px-3 py-2 rounded-lg bg-[#090A0D] border border-white/[0.06]"
+            >
+              <div>
+                <div className="text-[13px] font-medium text-white">{l.name}</div>
+                <div className="text-[11px] font-mono text-[#687283]">
+                  {l.kind} · {l.model_id} · {l.base_url}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                {testResults[l.id] && (
+                  <span className={`text-[11px] font-mono ${testResults[l.id].ok ? 'text-emerald-400' : 'text-rose-400'}`}>
+                    {testResults[l.id].message}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const r = await onTestLlm(l.id);
+                    setTestResults((prev) => ({ ...prev, [l.id]: r }));
+                  }}
+                  className="px-2 py-1 rounded bg-white/[0.06] text-[11px] text-white"
+                >
+                  Test
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void onDeleteLlm(l.id)}
+                  className="p-1 rounded bg-rose-500/10 text-rose-300"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-2 pt-2 border-t border-white/[0.06]">
+          <select value={llmKind} onChange={(e) => setLlmKind(e.target.value)} className="bg-[#090A0D] border border-white/[0.08] rounded px-2 py-1.5 text-[12px] text-white">
+            <option value="ollama">Ollama (Local)</option>
+            <option value="lm_studio">LM Studio (Local)</option>
+            <option value="openai">OpenAI</option>
+            <option value="anthropic">Anthropic</option>
+            <option value="google_gemini">Google Gemini</option>
+            <option value="openai_compatible">OpenAI-compatible</option>
+          </select>
+          <input value={llmName} onChange={(e) => setLlmName(e.target.value)} placeholder="Název" className="bg-[#090A0D] border border-white/[0.08] rounded px-2 py-1.5 text-[12px] text-white" />
+          <input value={llmUrl} onChange={(e) => setLlmUrl(e.target.value)} placeholder="Base URL" className="bg-[#090A0D] border border-white/[0.08] rounded px-2 py-1.5 text-[12px] font-mono text-white" />
+          <input value={llmModel} onChange={(e) => setLlmModel(e.target.value)} placeholder="Model" className="bg-[#090A0D] border border-white/[0.08] rounded px-2 py-1.5 text-[12px] font-mono text-white" />
+        </div>
+        <div className="flex gap-2">
+          <input
+            type="password"
+            value={llmKey}
+            onChange={(e) => setLlmKey(e.target.value)}
+            placeholder="API klíč (volitelné pro lokální)"
+            className="flex-1 bg-[#090A0D] border border-white/[0.08] rounded px-2.5 py-1.5 text-[12px] font-mono text-white"
+          />
+          <button
+            type="button"
+            onClick={async () => {
+              await onSaveLlm({ kind: llmKind, name: llmName, base_url: llmUrl, model_id: llmModel, api_key: llmKey || undefined, is_default: true });
+              setLlmKey('');
+              setMsg(`LLM '${llmName}' uloženo.`);
+            }}
+            className="px-3.5 py-1.5 rounded bg-white/[0.08] hover:bg-white/[0.14] text-[12px] font-medium text-white"
+          >
+            Přidat LLM
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+};

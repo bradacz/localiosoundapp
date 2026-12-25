@@ -1,0 +1,660 @@
+use crate::audio::{compute_file_sha256, ensure_wav_ai_act_metadata};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaToolsStatus {
+    pub ffmpeg_found: bool,
+    pub ffprobe_found: bool,
+    pub ffmpeg_path: Option<String>,
+    pub ffprobe_path: Option<String>,
+    pub version: Option<String>,
+    pub recommended_video_encoder: String,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoProbeResult {
+    pub file_path: String,
+    pub duration_sec: f64,
+    pub size_bytes: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<f64>,
+    pub video_codec: Option<String>,
+    pub has_audio: bool,
+    pub audio_codec: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoMixCommandOptions {
+    pub video_path: String,
+    pub music_path: String,
+    pub output_path: String,
+    pub video_duration_sec: f64,
+    pub music_duration_sec: f64,
+    pub source_has_audio: bool,
+    pub music_offset_sec: f64,
+    pub fade_in_sec: f64,
+    pub fade_out_sec: f64,
+    pub short_music_mode: String, // "once_fade" | "seamless_loop"
+    pub ducking_mode: String,     // "adaptive_sidechain" | "constant" | "none"
+    pub ducking_db: f64,
+    pub loudness_preset: String,  // "social" (-16 LUFS) | "youtube" (-14 LUFS)
+    pub video_mode: String,       // "copy" | "hw_h264" | "audio_only_wav"
+    pub hw_encoder: String,
+    pub model_revision: String,
+    pub take_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoMixResult {
+    pub output_path: String,
+    pub output_bytes: u64,
+    pub duration_sec: f64,
+    pub encoder_used: String,
+    pub elapsed_ms: u128,
+}
+
+pub fn recommended_video_encoder() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "h264_videotoolbox"
+    } else if cfg!(target_os = "windows") {
+        "h264_mf"
+    } else {
+        "libx264"
+    }
+}
+
+fn candidate_binary_paths(name: &str, custom_path: Option<&str>) -> Vec<PathBuf> {
+    let mut list = Vec::new();
+    if let Some(custom) = custom_path.filter(|s| !s.trim().is_empty()) {
+        list.push(PathBuf::from(custom.trim()));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            list.push(dir.join(name));
+            list.push(dir.join("binaries").join(name));
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            list.push(dir.join("binaries").join(format!("{name}-aarch64-apple-darwin")));
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            list.push(dir.join("binaries").join(format!("{name}-x86_64-apple-darwin")));
+            #[cfg(target_os = "windows")]
+            list.push(dir.join(format!("{name}.exe")));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        list.push(PathBuf::from(format!("/opt/homebrew/bin/{name}")));
+        list.push(PathBuf::from(format!("/usr/local/bin/{name}")));
+        list.push(PathBuf::from(format!("/usr/bin/{name}")));
+    }
+    list.push(PathBuf::from(name));
+    list
+}
+
+fn resolve_binary(name: &str, custom_path: Option<&str>) -> Option<PathBuf> {
+    for candidate in candidate_binary_paths(name, custom_path) {
+        let is_bare = candidate.components().count() == 1;
+        if !is_bare && !candidate.exists() {
+            continue;
+        }
+        if let Ok(out) = Command::new(&candidate).arg("-version").output() {
+            if out.status.success() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub fn check_media_tools(custom_ffmpeg: Option<&str>, custom_ffprobe: Option<&str>) -> MediaToolsStatus {
+    let ffmpeg = resolve_binary("ffmpeg", custom_ffmpeg);
+    let ffprobe = resolve_binary("ffprobe", custom_ffprobe);
+    let version = ffmpeg.as_ref().and_then(|bin| {
+        let out = Command::new(bin).arg("-version").output().ok()?;
+        let line = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .map(|s| s.trim().to_string());
+        line
+    });
+
+    MediaToolsStatus {
+        ffmpeg_found: ffmpeg.is_some(),
+        ffprobe_found: ffprobe.is_some(),
+        ffmpeg_path: ffmpeg.map(|p| p.to_string_lossy().to_string()),
+        ffprobe_path: ffprobe.map(|p| p.to_string_lossy().to_string()),
+        version,
+        recommended_video_encoder: recommended_video_encoder().to_string(),
+        platform: std::env::consts::OS.to_string(),
+    }
+}
+
+fn parse_fps(raw: Option<&str>) -> Option<f64> {
+    let s = raw?.trim();
+    if let Some((num, den)) = s.split_once('/') {
+        let n: f64 = num.parse().ok()?;
+        let d: f64 = den.parse().ok()?;
+        if d > 0.0 {
+            return Some((n / d * 100.0).round() / 100.0);
+        }
+    }
+    s.parse::<f64>().ok()
+}
+
+pub fn probe_video(ffprobe_path: &Path, video_path: &Path) -> Result<VideoProbeResult, String> {
+    if !video_path.exists() {
+        return Err("Zdrojové video nebylo nalezeno.".to_string());
+    }
+    let meta = fs::metadata(video_path).map_err(|e| format!("Cannot read video metadata: {e}"))?;
+    let out = Command::new(ffprobe_path)
+        .args(["-v", "error", "-show_format", "-show_streams", "-of", "json"])
+        .arg(video_path)
+        .output()
+        .map_err(|e| format!("Failed running ffprobe: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("ffprobe failed: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+
+    let json: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("Invalid ffprobe JSON: {e}"))?;
+    let duration_sec = json["format"]["duration"]
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+
+    let mut width = None;
+    let mut height = None;
+    let mut fps = None;
+    let mut video_codec = None;
+    let mut has_audio = false;
+    let mut audio_codec = None;
+
+    if let Some(streams) = json["streams"].as_array() {
+        for s in streams {
+            match s["codec_type"].as_str() {
+                Some("video") if video_codec.is_none() => {
+                    video_codec = s["codec_name"].as_str().map(|v| v.to_string());
+                    width = s["width"].as_u64().map(|v| v as u32);
+                    height = s["height"].as_u64().map(|v| v as u32);
+                    fps = parse_fps(s["r_frame_rate"].as_str());
+                }
+                Some("audio") if !has_audio => {
+                    has_audio = true;
+                    audio_codec = s["codec_name"].as_str().map(|v| v.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(VideoProbeResult {
+        file_path: video_path.to_string_lossy().to_string(),
+        duration_sec,
+        size_bytes: meta.len(),
+        width,
+        height,
+        fps,
+        video_codec,
+        has_audio,
+        audio_codec,
+    })
+}
+
+pub fn build_video_mix_args(opts: &VideoMixCommandOptions) -> Vec<String> {
+    let target_lufs = if opts.loudness_preset == "youtube" { -14.0 } else { -16.0 };
+    let video_dur = opts.video_duration_sec.max(0.5);
+    let offset = opts.music_offset_sec.max(0.0);
+    let duck_db = opts.ducking_db.clamp(-24.0, -4.0);
+    let fade_in = opts.fade_in_sec.clamp(0.0, 4.0);
+    let need_loop = opts.short_music_mode == "seamless_loop" && opts.music_duration_sec > 0.0 && opts.music_duration_sec < video_dur;
+    let effective_music_dur = if need_loop || opts.music_duration_sec <= 0.0 {
+        video_dur
+    } else {
+        (opts.music_duration_sec - offset).max(0.5).min(video_dur)
+    };
+    let fade_out = opts.fade_out_sec.clamp(0.0, 6.0).min(effective_music_dur * 0.5);
+    let fade_out_start = (effective_music_dur - fade_out).max(0.0);
+
+    let mut args = vec![
+        "-y".to_string(),
+        "-nostdin".to_string(),
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-i".to_string(),
+        opts.video_path.clone(),
+    ];
+
+    if need_loop {
+        args.push("-stream_loop".to_string());
+        args.push("-1".to_string());
+    }
+    args.push("-i".to_string());
+    args.push(opts.music_path.clone());
+
+    let mut music_chain = format!("atrim=start={offset:.2}:duration={effective_music_dur:.2},asetpts=PTS-STARTPTS");
+    if fade_in > 0.01 {
+        music_chain.push_str(&format!(",afade=t=in:st=0:d={fade_in:.2}"));
+    }
+    if fade_out > 0.01 {
+        music_chain.push_str(&format!(",afade=t=out:st={fade_out_start:.2}:d={fade_out:.2}"));
+    }
+    if !opts.source_has_audio && !need_loop && effective_music_dur + 0.05 < video_dur {
+        music_chain.push_str(&format!(",apad=whole_dur={video_dur:.2}"));
+    }
+    let loudnorm = format!("aformat=channel_layouts=stereo,loudnorm=I={target_lufs:.1}:TP=-1.0:LRA=11");
+
+    let filter_complex = if !opts.source_has_audio {
+        format!("[1:a]{music_chain},{loudnorm}[aout]")
+    } else {
+        match opts.ducking_mode.as_str() {
+            "adaptive_sidechain" => format!(
+                "[1:a]{music_chain}[music_prep];[0:a]asplit=2[v_main][v_sc];[music_prep][v_sc]sidechaincompress=threshold=0.025:ratio=6:attack=40:release=350:makeup=1[music_duck];[v_main][music_duck]amix=inputs=2:duration=first:normalize=0,{loudnorm}[aout]"
+            ),
+            "constant" => format!(
+                "[1:a]{music_chain},volume={duck_db:.1}dB[music_duck];[0:a][music_duck]amix=inputs=2:duration=first:normalize=0,{loudnorm}[aout]"
+            ),
+            _ => format!(
+                "[1:a]{music_chain}[music_prep];[0:a][music_prep]amix=inputs=2:duration=first:normalize=0,{loudnorm}[aout]"
+            ),
+        }
+    };
+
+    args.push("-filter_complex".to_string());
+    args.push(filter_complex);
+
+    if opts.video_mode == "audio_only_wav" {
+        args.extend([
+            "-map".to_string(),
+            "[aout]".to_string(),
+            "-vn".to_string(),
+            "-c:a".to_string(),
+            "pcm_s16le".to_string(),
+            "-ar".to_string(),
+            "48000".to_string(),
+        ]);
+    } else {
+        args.extend([
+            "-map".to_string(),
+            "0:v:0".to_string(),
+            "-map".to_string(),
+            "[aout]".to_string(),
+        ]);
+        if opts.video_mode == "hw_h264" {
+            let encoder = if opts.hw_encoder.trim().is_empty() {
+                recommended_video_encoder()
+            } else {
+                opts.hw_encoder.trim()
+            };
+            args.extend([
+                "-c:v".to_string(),
+                encoder.to_string(),
+                "-b:v".to_string(),
+                "8M".to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        } else {
+            args.extend(["-c:v".to_string(), "copy".to_string()]);
+        }
+        args.extend([
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-b:a".to_string(),
+            "192k".to_string(),
+            "-ar".to_string(),
+            "48000".to_string(),
+            "-shortest".to_string(),
+            "-movflags".to_string(),
+            "+faststart".to_string(),
+        ]);
+    }
+
+    let comment = format!(
+        "ai_generated_audio=true;model={};standard=eu-ai-act-art50;take={}",
+        opts.model_revision, opts.take_id
+    );
+    args.extend(["-metadata".to_string(), format!("comment={comment}")]);
+    args.push(opts.output_path.clone());
+    args
+}
+
+pub fn default_video_output_path(video_path: &Path, audio_only: bool) -> PathBuf {
+    let base_dir = dirs::video_dir()
+        .or_else(dirs::download_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("LocalioSound");
+    let stem = video_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mix");
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+    let ext = if audio_only { "wav" } else { "mp4" };
+    base_dir.join(format!("{stem}_localiosound_{stamp}.{ext}"))
+}
+
+pub fn execute_offline_video_mix(
+    tools: &MediaToolsStatus,
+    mut opts: VideoMixCommandOptions,
+) -> Result<VideoMixResult, String> {
+    let ffmpeg_bin = tools
+        .ffmpeg_path
+        .as_deref()
+        .ok_or_else(|| "FFmpeg nebyl nalezen. Nainstalujte jej přes 'brew install ffmpeg' nebo nastavte vlastní cestu.".to_string())?;
+    let ffprobe_bin = tools
+        .ffprobe_path
+        .as_deref()
+        .ok_or_else(|| "ffprobe nebyl nalezen. Nainstalujte FFmpeg balík ('brew install ffmpeg').".to_string())?;
+
+    let src = PathBuf::from(&opts.video_path);
+    let dst = PathBuf::from(&opts.output_path);
+    if src == dst {
+        return Err("Výstupní soubor nesmí přepsat zdrojové video.".to_string());
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Nelze vytvořit výstupní složku: {e}"))?;
+    }
+
+    let probed = probe_video(Path::new(ffprobe_bin), &src)?;
+    if opts.video_duration_sec <= 0.1 {
+        opts.video_duration_sec = probed.duration_sec;
+    }
+    opts.source_has_audio = probed.has_audio;
+    if opts.hw_encoder.trim().is_empty() {
+        opts.hw_encoder = tools.recommended_video_encoder.clone();
+    }
+
+    let start = Instant::now();
+    let args = build_video_mix_args(&opts);
+    let out = Command::new(ffmpeg_bin)
+        .args(&args)
+        .output()
+        .map_err(|e| format!("Chyba spuštění FFmpeg: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "FFmpeg export selhal: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+
+    let meta = fs::metadata(&dst).map_err(|e| format!("Výstupní soubor nevznikl: {e}"))?;
+    let verified_dur = if opts.video_mode == "audio_only_wav" {
+        opts.video_duration_sec
+    } else {
+        let out_probe = probe_video(Path::new(ffprobe_bin), &dst)?;
+        if (out_probe.duration_sec - probed.duration_sec).abs() > 0.5 && probed.duration_sec > 1.0 {
+            return Err(format!(
+                "Ověření délky selhalo (originál {:.1}s vs export {:.1}s).",
+                probed.duration_sec, out_probe.duration_sec
+            ));
+        }
+        out_probe.duration_sec
+    };
+
+    let encoder_used = if opts.video_mode == "hw_h264" {
+        opts.hw_encoder.clone()
+    } else {
+        opts.video_mode.clone()
+    };
+
+    Ok(VideoMixResult {
+        output_path: opts.output_path,
+        output_bytes: meta.len(),
+        duration_sec: verified_dur,
+        encoder_used,
+        elapsed_ms: start.elapsed().as_millis(),
+    })
+}
+
+pub fn reveal_in_finder(path: &str) -> Result<(), String> {
+    let target = Path::new(path);
+    if !target.exists() {
+        return Err("Soubor neexistuje.".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg("-R")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Cannot open Finder: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(format!("/select,{}", target.to_string_lossy()))
+            .spawn()
+            .map_err(|e| format!("Cannot open Explorer: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let parent = target.parent().unwrap_or(target);
+        Command::new("xdg-open")
+            .arg(parent)
+            .spawn()
+            .map_err(|e| format!("Cannot open file manager: {e}"))?;
+        return Ok(());
+    }
+}
+
+pub fn pick_local_video_file() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("osascript")
+            .args([
+                "-e",
+                "try",
+                "-e",
+                "POSIX path of (choose file with prompt \"Vyberte video pro offline mix\" of type {\"public.movie\"})",
+                "-e",
+                "on error number -128",
+                "-e",
+                "return \"\"",
+                "-e",
+                "end try",
+            ])
+            .output()
+            .map_err(|e| format!("Cannot open file picker: {e}"))?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(path));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(None)
+    }
+}
+
+pub fn export_take_copy(
+    source_path: &str,
+    target_filename: &str,
+    model_revision: &str,
+    take_id: &str,
+) -> Result<(String, String), String> {
+    let src = Path::new(source_path);
+    if !src.exists() {
+        return Err("Lokální audio soubor nebyl nalezen.".to_string());
+    }
+    let dir = dirs::download_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("LocalioSound");
+    fs::create_dir_all(&dir).map_err(|e| format!("Nelze vytvořit exportní složku: {e}"))?;
+
+    let safe_name = target_filename
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' })
+        .collect::<String>();
+    let dst = dir.join(if safe_name.is_empty() { format!("{take_id}.wav") } else { safe_name });
+
+    let raw = fs::read(src).map_err(|e| format!("Nelze přečíst zdrojový soubor: {e}"))?;
+    let out_bytes = if dst.extension().and_then(|s| s.to_str()) == Some("wav") {
+        ensure_wav_ai_act_metadata(&raw, model_revision, take_id)
+    } else {
+        raw
+    };
+    fs::write(&dst, out_bytes).map_err(|e| format!("Nelze uložit export: {e}"))?;
+    let sha = compute_file_sha256(&dst)?;
+    Ok((dst.to_string_lossy().to_string(), sha))
+}
+
+pub fn trim_audio_with_ffmpeg(
+    ffmpeg_path: &Path,
+    source_path: &Path,
+    target_path: &Path,
+    start_sec: f64,
+    duration_sec: i32,
+    fade_in_sec: f64,
+    fade_out_sec: f64,
+    model_revision: &str,
+    cut_id: &str,
+) -> Result<(), String> {
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Cannot create cut dir: {e}"))?;
+    }
+    let dur = duration_sec.max(5) as f64;
+    let fade_out_start = (dur - fade_out_sec.clamp(0.0, dur * 0.5)).max(0.0);
+    let filter = format!(
+        "atrim=start={start:.2}:duration={dur:.2},asetpts=PTS-STARTPTS,afade=t=in:st=0:d={fi:.2},afade=t=out:st={fos:.2}:d={fo:.2}",
+        start = start_sec.max(0.0),
+        fi = fade_in_sec.clamp(0.0, 2.0),
+        fos = fade_out_start,
+        fo = fade_out_sec.clamp(0.0, dur * 0.5)
+    );
+    let comment = format!("ai_generated_audio=true;model={model_revision};standard=eu-ai-act-art50;cut={cut_id}");
+    let out = Command::new(ffmpeg_path)
+        .args(["-y", "-nostdin", "-loglevel", "error", "-i"])
+        .arg(source_path)
+        .args(["-af", &filter, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", "-metadata", &format!("comment={comment}")])
+        .arg(target_path)
+        .output()
+        .map_err(|e| format!("Failed running ffmpeg trim: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("FFmpeg cut failed: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(())
+}
+
+pub fn transcode_for_library_upload(
+    ffmpeg_path: &Path,
+    source_path: &Path,
+    out_flac: &Path,
+    out_opus: &Path,
+    model_revision: &str,
+    take_id: &str,
+) -> Result<(), String> {
+    let comment = format!("ai_generated_audio=true;model={model_revision};standard=eu-ai-act-art50;take={take_id}");
+    let flac_out = Command::new(ffmpeg_path)
+        .args(["-y", "-nostdin", "-loglevel", "error", "-i"])
+        .arg(source_path)
+        .args([
+            "-ar", "48000", "-ac", "2", "-sample_fmt", "s16",
+            "-c:a", "flac", "-metadata", &format!("comment={comment}"),
+        ])
+        .arg(out_flac)
+        .output()
+        .map_err(|e| format!("FFmpeg FLAC transcode failed: {e}"))?;
+    if !flac_out.status.success() {
+        return Err(format!("FFmpeg FLAC error: {}", String::from_utf8_lossy(&flac_out.stderr)));
+    }
+
+    let opus_out = Command::new(ffmpeg_path)
+        .args(["-y", "-nostdin", "-loglevel", "error", "-i"])
+        .arg(source_path)
+        .args(["-ar", "48000", "-ac", "2", "-c:a", "libopus", "-b:a", "128k"])
+        .arg(out_opus)
+        .output()
+        .map_err(|e| format!("FFmpeg Opus transcode failed: {e}"))?;
+    if !opus_out.status.success() {
+        return Err(format!("FFmpeg Opus error: {}", String::from_utf8_lossy(&opus_out.stderr)));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_opts() -> VideoMixCommandOptions {
+        VideoMixCommandOptions {
+            video_path: "/tmp/in.mp4".into(),
+            music_path: "/tmp/music.wav".into(),
+            output_path: "/tmp/out.mp4".into(),
+            video_duration_sec: 45.0,
+            music_duration_sec: 20.0,
+            source_has_audio: true,
+            music_offset_sec: 2.0,
+            fade_in_sec: 0.3,
+            fade_out_sec: 1.5,
+            short_music_mode: "seamless_loop".into(),
+            ducking_mode: "adaptive_sidechain".into(),
+            ducking_db: -14.0,
+            loudness_preset: "social".into(),
+            video_mode: "hw_h264".into(),
+            hw_encoder: "h264_videotoolbox".into(),
+            model_revision: "ace-step-1.5-xl-turbo".into(),
+            take_id: "take_abc".into(),
+        }
+    }
+
+    #[test]
+    fn builds_adaptive_sidechain_and_loop_args() {
+        let args = build_video_mix_args(&sample_opts());
+        let joined = args.join(" ");
+        assert!(joined.contains("-stream_loop -1"));
+        assert!(joined.contains("sidechaincompress="));
+        assert!(joined.contains("loudnorm=I=-16.0"));
+        assert!(joined.contains("-c:v h264_videotoolbox"));
+        assert!(joined.contains("eu-ai-act-art50"));
+        assert!(joined.contains("-movflags +faststart"));
+    }
+
+    #[test]
+    fn builds_constant_ducking_copy_and_no_audio_variants() {
+        let mut opts = sample_opts();
+        opts.short_music_mode = "once_fade".into();
+        opts.ducking_mode = "constant".into();
+        opts.ducking_db = -18.0;
+        opts.loudness_preset = "youtube".into();
+        opts.video_mode = "copy".into();
+        let joined = build_video_mix_args(&opts).join(" ");
+        assert!(!joined.contains("-stream_loop"));
+        assert!(joined.contains("volume=-18.0dB"));
+        assert!(joined.contains("loudnorm=I=-14.0"));
+        assert!(joined.contains("-c:v copy"));
+
+        opts.source_has_audio = false;
+        opts.video_mode = "audio_only_wav".into();
+        let wav_joined = build_video_mix_args(&opts).join(" ");
+        assert!(!wav_joined.contains("[0:a]"));
+        assert!(wav_joined.contains("-vn -c:a pcm_s16le"));
+        // Short music (20s - 2s offset = 18s) on 45s silent video pads to 45s and fades out at 16.5s
+        assert!(wav_joined.contains("atrim=start=2.00:duration=18.00"));
+        assert!(wav_joined.contains("afade=t=out:st=16.50:d=1.50"));
+        assert!(wav_joined.contains("apad=whole_dur=45.00"));
+    }
+
+    #[test]
+    fn once_fade_with_video_audio_fades_at_music_end_without_apad() {
+        let mut opts = sample_opts();
+        opts.short_music_mode = "once_fade".into();
+        opts.music_offset_sec = 0.0;
+        opts.music_duration_sec = 15.0;
+        opts.video_duration_sec = 60.0;
+        opts.fade_out_sec = 2.0;
+        opts.source_has_audio = true;
+        let joined = build_video_mix_args(&opts).join(" ");
+        assert!(joined.contains("afade=t=out:st=13.00:d=2.00"));
+        assert!(!joined.contains("apad=whole_dur="));
+    }
+}

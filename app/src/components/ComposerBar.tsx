@@ -1,0 +1,518 @@
+import React, { useEffect, useState } from 'react';
+import { Layers, Loader2, Lock, Repeat, Send, Sparkles, Wand2 } from 'lucide-react';
+import { LIBRARY_GENRES, maxLyricWordsForDuration } from '../lib/catalog';
+import type { ProviderView, SectionBlock, SessionStyleDna, TakeRecord } from '../types';
+import { STRINGS, type Lang } from '../i18n/strings';
+
+export interface ComposerPayload {
+  prompt: string;
+  lyrics: string | null;
+  genre: string;
+  mood: string;
+  bpm: number;
+  durationSec: number;
+  voice: string;
+  vocalLanguage: string;
+  voiceoverSafe: boolean;
+  variants: number;
+  matrixMode: 'seed' | 'energy';
+  roleHint: string;
+  sectionsPrompt: string | null;
+  seamlessLoop: boolean;
+  demoFallback: boolean;
+}
+
+interface ComposerBarProps {
+  lang: Lang;
+  provider: ProviderView | undefined;
+  styleDna?: SessionStyleDna | null;
+  pinnedVideoDuration: number | null;
+  forkLabel: string | null;
+  forkSeed?: TakeRecord | null;
+  onClearFork: () => void;
+  prompt: string;
+  onPromptChange: (val: string) => void;
+  isGenerating: boolean;
+  onGenerate: (payload: ComposerPayload) => void;
+  onEnhancePrompt: (args: { prompt: string; genre: string; mood: string; bpm: number; duration_sec: number }) => Promise<void>;
+  onDraftLyrics: (args: { prompt: string; duration_sec: number; language: string }) => Promise<string>;
+}
+
+const DURATION_PRESETS = [15, 30, 60, 90, 120, 180];
+const MOODS = ['upbeat', 'warm', 'calm', 'energetic', 'suspense', 'melancholic', 'dreamy', 'epic', 'romantic'];
+const ROLE_OPTIONS = [
+  { id: 'main', cs: 'Main', en: 'Main' },
+  { id: 'underscore', cs: 'Underscore', en: 'Underscore' },
+  { id: 'tension', cs: 'Tension', en: 'Tension' },
+  { id: 'outro', cs: 'Outro', en: 'Outro' },
+  { id: 'bumper', cs: 'Bumper', en: 'Bumper' },
+  { id: 'sting', cs: 'Sting', en: 'Sting' },
+];
+const SECTION_CHOICES = ['Intro', 'Verse', 'Build', 'Chorus', 'Drop', 'Bridge', 'Outro'];
+
+export const ComposerBar: React.FC<ComposerBarProps> = ({
+  lang,
+  provider,
+  styleDna,
+  pinnedVideoDuration,
+  forkLabel,
+  forkSeed,
+  onClearFork,
+  prompt,
+  onPromptChange,
+  isGenerating,
+  onGenerate,
+  onEnhancePrompt,
+  onDraftLyrics,
+}) => {
+  const t = STRINGS[lang];
+  const caps = provider?.capabilities;
+  const [genre, setGenre] = useState('cinematic');
+  const [mood, setMood] = useState('suspense');
+  const [bpm, setBpm] = useState(110);
+  const [durationSec, setDurationSec] = useState(30);
+  const [voice, setVoice] = useState('instrumental');
+  const [vocalLanguage, setVocalLanguage] = useState('en');
+  const [lyrics, setLyrics] = useState('');
+  const [voiceoverSafe, setVoiceoverSafe] = useState(true);
+  const [variants, setVariants] = useState(1);
+  const [matrixMode, setMatrixMode] = useState<'seed' | 'energy'>('seed');
+  const [roleHint, setRoleHint] = useState('main');
+  const [seamlessLoop, setSeamlessLoop] = useState(false);
+  const [showSections, setShowSections] = useState(false);
+  const [sections, setSections] = useState<SectionBlock[]>([]);
+  const [demoFallback, setDemoFallback] = useState(true);
+  const [copilotBusy, setCopilotBusy] = useState(false);
+
+  // Sync all musical parameters when forking from a parent take
+  useEffect(() => {
+    if (!forkSeed) return;
+    setGenre(forkSeed.genre);
+    setMood(forkSeed.mood);
+    setBpm(forkSeed.bpm);
+    setDurationSec(forkSeed.duration_sec);
+    setVoice(forkSeed.vocal_mode === 'vocals' ? 'female' : 'instrumental');
+    setVocalLanguage(forkSeed.vocal_language || 'en');
+    setLyrics(forkSeed.lyrics || '');
+    setVoiceoverSafe(forkSeed.voiceover_safe);
+  }, [forkSeed?.id]);
+
+  // Clamp displayed BPM into project Style DNA range when active
+  useEffect(() => {
+    if (!styleDna?.enabled) return;
+    const minB = Math.max(40, Math.min(240, styleDna.bpm_min));
+    const maxB = Math.max(minB, Math.min(240, styleDna.bpm_max));
+    setBpm((cur) => Math.max(minB, Math.min(maxB, cur)));
+  }, [styleDna?.enabled, styleDna?.bpm_min, styleDna?.bpm_max]);
+
+  const minSec = caps?.min_duration_sec ?? 5;
+  const maxSec = caps?.max_duration_sec ?? 300;
+  const fixedList = caps?.duration_mode === 'fixed_list' ? caps.allowed_durations_sec : null;
+  const wordLimit = maxLyricWordsForDuration(durationSec);
+  const wordCount = lyrics.trim() ? lyrics.trim().split(/\s+/).length : 0;
+
+  let strategyHint = lang === 'cs' ? 'Nativní' : 'Native';
+  if (fixedList && !fixedList.includes(durationSec)) {
+    strategyHint = durationSec < Math.max(...fixedList) ? 'Smart Trim' : 'Loop / Extend';
+  } else if (durationSec > maxSec) {
+    strategyHint = caps?.supports_continuation ? 'Continuation' : 'Seamless Loop';
+  }
+
+  const submit = () => {
+    if (!prompt.trim() || isGenerating) return;
+    const sectionsPrompt =
+      sections.length > 0
+        ? sections.map((s) => `${s.label} (${s.duration_sec}s)`).join(' -> ')
+        : null;
+    onGenerate({
+      prompt: prompt.trim(),
+      lyrics: voice !== 'instrumental' && lyrics.trim() ? lyrics.trim() : null,
+      genre,
+      mood,
+      bpm,
+      durationSec,
+      voice,
+      vocalLanguage,
+      voiceoverSafe,
+      variants,
+      matrixMode,
+      roleHint,
+      sectionsPrompt,
+      seamlessLoop,
+      demoFallback,
+    });
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      submit();
+    }
+  };
+
+  const runEnhance = async () => {
+    if (!prompt.trim() || copilotBusy) return;
+    setCopilotBusy(true);
+    try {
+      await onEnhancePrompt({ prompt, genre, mood, bpm, duration_sec: durationSec });
+    } finally {
+      setCopilotBusy(false);
+    }
+  };
+
+  const runLyrics = async () => {
+    if (!prompt.trim() || copilotBusy) return;
+    setCopilotBusy(true);
+    try {
+      const drafted = await onDraftLyrics({ prompt, duration_sec: durationSec, language: vocalLanguage });
+      setLyrics(drafted);
+    } finally {
+      setCopilotBusy(false);
+    }
+  };
+
+  return (
+    <div className="shrink-0 p-3 pt-2 bg-[#090A0D] border-t border-white/[0.07]">
+      <div className="bg-[#111318] border border-white/[0.1] rounded-xl p-3 shadow-[0_8px_32px_rgba(0,0,0,0.45)]">
+        {styleDna?.enabled && (
+          <div className="mb-2 flex items-center gap-2 px-2.5 py-1 rounded-md bg-[#FF5A36]/10 border border-[#FF5A36]/25 text-[11px] text-[#FF8A3D] flex-wrap">
+            <Lock className="w-3 h-3 shrink-0" />
+            <span>
+              <b>Style DNA</b>: {styleDna.musical_key} · {styleDna.bpm_min}–{styleDna.bpm_max} BPM
+              {styleDna.instruments.length > 0 ? ` · ${styleDna.instruments.slice(0, 3).join(', ')}` : ''}
+            </span>
+          </div>
+        )}
+
+        {forkLabel && (
+          <div className="mb-2 flex items-center justify-between px-2.5 py-1 rounded-md bg-amber-500/12 border border-amber-500/25 text-[11px] text-amber-300">
+            <span>
+              ↻ {lang === 'cs' ? 'Vytváříte variantu z' : 'Forking from'}: <b>{forkLabel}</b>
+            </span>
+            <button type="button" onClick={onClearFork} className="hover:text-white">
+              ✕
+            </button>
+          </div>
+        )}
+
+        <textarea
+          value={prompt}
+          onChange={(e) => onPromptChange(e.target.value)}
+          onKeyDown={handleKeyDown}
+          rows={2}
+          placeholder={t.promptPlaceholder}
+          className="w-full bg-transparent text-[13.5px] text-white placeholder-[#687283] resize-none focus:outline-none"
+        />
+
+        {voice !== 'instrumental' && caps?.supports_lyrics !== false && (
+          <div className="mt-2 p-2.5 rounded-lg bg-[#090A0D] border border-white/[0.07]">
+            <div className="flex items-center justify-between mb-1.5">
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-medium text-[#9AA3B2]">Lyrics</span>
+                <select
+                  value={vocalLanguage}
+                  onChange={(e) => setVocalLanguage(e.target.value)}
+                  className="bg-[#111318] border border-white/[0.08] rounded px-1.5 py-0.5 text-[11px] text-white"
+                >
+                  {(caps?.supported_vocal_languages?.length ? caps.supported_vocal_languages : ['en', 'cs']).map((l) => (
+                    <option key={l} value={l}>
+                      {l.toUpperCase()}
+                    </option>
+                  ))}
+                </select>
+                <span className={`text-[10.5px] font-mono ${wordCount > wordLimit ? 'text-rose-400' : 'text-[#687283]'}`}>
+                  {wordCount} / {wordLimit} {lang === 'cs' ? 'slov' : 'words'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={runLyrics}
+                disabled={copilotBusy || !prompt.trim()}
+                className="flex items-center gap-1 text-[11px] text-[#FF8A3D] hover:text-white disabled:opacity-40"
+              >
+                <Sparkles className="w-3 h-3" /> {t.draftLyrics}
+              </button>
+            </div>
+            <textarea
+              value={lyrics}
+              onChange={(e) => setLyrics(e.target.value)}
+              rows={3}
+              placeholder="[Verse 1] / [Chorus] ..."
+              className="w-full bg-transparent text-[12px] font-mono text-[#D1D6E0] placeholder-[#4F5868] resize-none focus:outline-none"
+            />
+          </div>
+        )}
+
+        {showSections && (
+          <div className="mt-2 p-2.5 rounded-lg bg-[#090A0D] border border-white/[0.07] space-y-2">
+            <div className="flex items-center justify-between flex-wrap gap-1.5">
+              <span className="text-[11px] font-medium text-[#9AA3B2]">
+                {lang === 'cs' ? 'Struktura skladby (Section Markers)' : 'Song Structure (Section Markers)'}
+              </span>
+              <div className="flex gap-1 flex-wrap">
+                {SECTION_CHOICES.map((label) => (
+                  <button
+                    key={label}
+                    type="button"
+                    onClick={() => setSections((cur) => [...cur, { label, duration_sec: 10 }])}
+                    className="px-1.5 py-0.5 rounded bg-white/[0.05] hover:bg-white/[0.1] text-[10.5px] text-[#C4CBD6]"
+                  >
+                    + {label}
+                  </button>
+                ))}
+                {sections.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSections([])}
+                    className="px-1.5 py-0.5 rounded bg-rose-500/15 text-[10.5px] text-rose-300"
+                  >
+                    {lang === 'cs' ? 'Vyčistit' : 'Clear'}
+                  </button>
+                )}
+              </div>
+            </div>
+            {sections.length > 0 ? (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {sections.map((s, idx) => (
+                  <span
+                    key={`${s.label}-${idx}`}
+                    className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#111318] border border-white/[0.08] text-[11px] text-white"
+                  >
+                    <span>{s.label}</span>
+                    <input
+                      type="number"
+                      min={3}
+                      max={90}
+                      value={s.duration_sec}
+                      onChange={(e) =>
+                        setSections((cur) =>
+                          cur.map((it, i) =>
+                            i === idx ? { ...it, duration_sec: Math.max(3, Math.min(90, Number(e.target.value) || 8)) } : it,
+                          ),
+                        )
+                      }
+                      className="w-9 bg-transparent text-center font-mono text-[#FF8A3D] focus:outline-none"
+                    />
+                    <span className="text-[10px] text-[#687283]">s</span>
+                    <button
+                      type="button"
+                      onClick={() => setSections((cur) => cur.filter((_, i) => i !== idx))}
+                      className="text-[#687283] hover:text-rose-300"
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <div className="text-[11px] text-[#687283]">
+                {lang === 'cs' ? 'Přidejte bloky nad sebou (např. Intro → Build → Chorus → Outro).' : 'Add blocks in order (e.g. Intro → Build → Chorus → Outro).'}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Adaptive parameter pills */}
+        <div className="mt-2.5 pt-2.5 border-t border-white/[0.06] flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {/* Duration presets + custom seconds */}
+            <div className="flex items-center bg-[#090A0D] border border-white/[0.07] rounded-md p-0.5">
+              {DURATION_PRESETS.map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setDurationSec(d)}
+                  className={`px-1.5 py-0.5 rounded text-[11px] font-mono transition ${
+                    durationSec === d ? 'bg-[#FF5A36] text-white' : 'text-[#9AA3B2] hover:text-white'
+                  }`}
+                >
+                  {d >= 60 ? `${d / 60}m` : `${d}s`}
+                </button>
+              ))}
+              <input
+                type="number"
+                min={5}
+                max={300}
+                value={durationSec}
+                onChange={(e) => setDurationSec(Math.max(5, Math.min(300, Number(e.target.value) || 30)))}
+                className="w-12 bg-transparent text-center text-[11px] font-mono text-white focus:outline-none"
+                title={`${minSec}–${maxSec}s`}
+              />
+            </div>
+
+            {pinnedVideoDuration && (
+              <button
+                type="button"
+                onClick={() => setDurationSec(Math.max(5, Math.min(300, Math.ceil(pinnedVideoDuration))))}
+                className="px-2 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.1] text-[11px] text-white transition"
+              >
+                {t.matchVideo} ({Math.ceil(pinnedVideoDuration)}s)
+              </button>
+            )}
+
+            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.05] text-[#9AA3B2]">
+              {strategyHint}
+            </span>
+
+            {caps?.supports_bpm !== false && (
+              <label className="flex items-center gap-1 bg-[#090A0D] border border-white/[0.07] rounded-md px-2 py-1 text-[11px] font-mono text-[#9AA3B2]">
+                BPM
+                <input
+                  type="number"
+                  min={40}
+                  max={240}
+                  value={bpm}
+                  onChange={(e) => setBpm(Math.max(40, Math.min(240, Number(e.target.value) || 110)))}
+                  className="w-10 bg-transparent text-white text-right focus:outline-none"
+                />
+              </label>
+            )}
+
+            <select
+              value={genre}
+              onChange={(e) => setGenre(e.target.value)}
+              className="bg-[#090A0D] border border-white/[0.07] rounded-md px-2 py-1 text-[11px] text-white focus:outline-none"
+            >
+              {LIBRARY_GENRES.map((g) => (
+                <option key={g.id} value={g.id} className="bg-[#111318]">
+                  {g.label[lang]}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={mood}
+              onChange={(e) => setMood(e.target.value)}
+              className="bg-[#090A0D] border border-white/[0.07] rounded-md px-2 py-1 text-[11px] text-white focus:outline-none"
+            >
+              {MOODS.map((m) => (
+                <option key={m} value={m} className="bg-[#111318]">
+                  {m}
+                </option>
+              ))}
+            </select>
+
+            {caps?.supports_vocals !== false && (
+              <select
+                value={voice}
+                onChange={(e) => setVoice(e.target.value)}
+                className="bg-[#090A0D] border border-white/[0.07] rounded-md px-2 py-1 text-[11px] text-white focus:outline-none"
+              >
+                <option value="instrumental">{t.instrumental}</option>
+                <option value="female">{t.female}</option>
+                <option value="male">{t.male}</option>
+                <option value="duet">{t.duet}</option>
+                <option value="choir">{t.choir}</option>
+              </select>
+            )}
+
+            <select
+              value={roleHint}
+              onChange={(e) => setRoleHint(e.target.value)}
+              className="bg-[#090A0D] border border-white/[0.07] rounded-md px-2 py-1 text-[11px] text-white focus:outline-none"
+              title="Motif Role"
+            >
+              {ROLE_OPTIONS.map((r) => (
+                <option key={r.id} value={r.id} className="bg-[#111318]">
+                  {lang === 'cs' ? r.cs : r.en}
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={() => setShowSections((v) => !v)}
+              className={`flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] transition ${
+                showSections || sections.length > 0
+                  ? 'bg-[#FF5A36]/15 border-[#FF5A36]/40 text-[#FF8A3D]'
+                  : 'bg-[#090A0D] border-white/[0.07] text-[#9AA3B2] hover:text-white'
+              }`}
+              title="Song Structure"
+            >
+              <Layers className="w-3 h-3" /> {sections.length > 0 ? sections.length : 'Str.'}
+            </button>
+
+            <label className="flex items-center gap-1 text-[11px] text-[#9AA3B2] px-1 cursor-pointer" title="Seamless Loop">
+              <input
+                type="checkbox"
+                checked={seamlessLoop}
+                onChange={(e) => setSeamlessLoop(e.target.checked)}
+                className="accent-[#FF5A36]"
+              />
+              <Repeat className="w-3 h-3" /> Loop
+            </label>
+
+            <label className="flex items-center gap-1.5 text-[11px] text-[#9AA3B2] px-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={voiceoverSafe}
+                onChange={(e) => setVoiceoverSafe(e.target.checked)}
+                className="accent-[#FF5A36]"
+              />
+              {t.voiceoverSafe}
+            </label>
+
+            <select
+              value={variants}
+              onChange={(e) => setVariants(Number(e.target.value))}
+              className="bg-[#090A0D] border border-white/[0.07] rounded-md px-1.5 py-1 text-[11px] font-mono text-white focus:outline-none"
+              title={t.variants}
+            >
+              {[1, 2, 3, 4].slice(0, caps?.max_batch_size ?? 4).map((n) => (
+                <option key={n} value={n}>
+                  ×{n}
+                </option>
+              ))}
+            </select>
+
+            {variants > 1 && (
+              <select
+                value={matrixMode}
+                onChange={(e) => setMatrixMode(e.target.value as 'seed' | 'energy')}
+                className="bg-[#090A0D] border border-white/[0.07] rounded-md px-1.5 py-1 text-[11px] text-[#FF8A3D] focus:outline-none"
+                title="Matrix Mode"
+              >
+                <option value="seed">Seed Matrix</option>
+                <option value="energy">Energy Matrix (1–5)</option>
+              </select>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 ml-auto">
+            {provider?.kind === 'local_acestep' && (
+              <label className="flex items-center gap-1 text-[10.5px] text-[#687283] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={demoFallback}
+                  onChange={(e) => setDemoFallback(e.target.checked)}
+                  className="accent-[#FF5A36]"
+                />
+                {t.demoMode}
+              </label>
+            )}
+
+            <button
+              type="button"
+              onClick={runEnhance}
+              disabled={copilotBusy || !prompt.trim()}
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-[12px] text-[#FF8A3D] disabled:opacity-40 transition"
+              title={t.enhancePrompt}
+            >
+              <Wand2 className="w-3.5 h-3.5" /> {t.copilot}
+            </button>
+
+            <button
+              type="button"
+              onClick={submit}
+              disabled={isGenerating || !prompt.trim()}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-[#FF5A36] to-[#FF8A3D] hover:opacity-95 disabled:opacity-40 text-[12.5px] font-semibold text-white transition"
+            >
+              {isGenerating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+              {isGenerating ? t.generating : `${t.generate}${variants > 1 ? ` (×${variants})` : ''}`}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
