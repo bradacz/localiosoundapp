@@ -2,6 +2,8 @@ import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type {
   AccountOverview,
+  AppUpdateCheckResult,
+  AppUpdateProgressEvent,
   CloudLibraryTrack,
   ConnectionTestResult,
   CuratorQueueItem,
@@ -734,4 +736,37 @@ export const desktopApi = {
     normalize_lufs?: number | null;
     voiceover_pocket: boolean;
   }) => call<ProjectPackResult>('export_project_sound_pack', args),
+
+  // App Auto-Updater (Bunny.net Storage / CDN)
+  getAppUpdateInfo: () =>
+    call<AppUpdateCheckResult>('get_app_update_info', undefined, () => ({
+      current_version: '1.0.0',
+      configured: false,
+      endpoint: null,
+      available: false,
+      version: null,
+      pub_date: null,
+      notes: null,
+      message: 'Browser preview režim — aktualizace běží v desktopové aplikaci.',
+    })),
+  checkAppUpdate: () =>
+    call<AppUpdateCheckResult>('check_app_update', undefined, () => ({
+      current_version: '1.0.0',
+      configured: false,
+      endpoint: null,
+      available: false,
+      version: null,
+      pub_date: null,
+      notes: null,
+      message: 'Browser preview režim — aktualizace běží v desktopové aplikaci.',
+    })),
+  installAppUpdate: () => call<string>('install_app_update'),
+  onAppUpdateProgress: async (
+    handler: (payload: AppUpdateProgressEvent) => void,
+  ): Promise<() => void> => {
+    if (!isTauriRuntime()) return () => {};
+    return listen<AppUpdateProgressEvent>('app-update-progress', (ev) => {
+      handler(ev.payload);
+    });
+  },
 };

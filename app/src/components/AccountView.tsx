@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ChevronDown, HardDrive, Laptop, LogOut, Monitor, Moon, Settings, ShieldCheck, Sun, Trash2 } from 'lucide-react';
+import { ChevronDown, Download, HardDrive, Laptop, LogOut, Monitor, Moon, RefreshCw, Settings, ShieldCheck, Sun, Trash2 } from 'lucide-react';
 import type {
   AccountOverview,
+  AppUpdateCheckResult,
+  AppUpdateProgressEvent,
   CuratorQueueItem,
   DesktopDeviceInfo,
   MyDesktopTrack,
@@ -26,6 +28,12 @@ interface AccountViewProps {
   onRefreshCurator: () => Promise<void>;
   onCuratorReview: (trackId: string, decision: 'approve' | 'reject', note?: string) => Promise<void>;
   onCleanupStorage: () => Promise<number>;
+  updateInfo?: AppUpdateCheckResult | null;
+  updateProgress?: AppUpdateProgressEvent | null;
+  checkingUpdate?: boolean;
+  installingUpdate?: boolean;
+  onCheckUpdate?: () => Promise<void>;
+  onInstallUpdate?: () => Promise<void>;
 }
 
 function fmtMb(bytes: number): string {
@@ -45,6 +53,12 @@ export const AccountView: React.FC<AccountViewProps> = ({
   onRefreshCurator,
   onCuratorReview,
   onCleanupStorage,
+  updateInfo = null,
+  updateProgress = null,
+  checkingUpdate = false,
+  installingUpdate = false,
+  onCheckUpdate,
+  onInstallUpdate,
 }) => {
   const [pkce, setPkce] = useState<PkceStartInfo | null>(null);
   const [authCode, setAuthCode] = useState('');
@@ -336,6 +350,148 @@ export const AccountView: React.FC<AccountViewProps> = ({
             </button>
           ))}
         </div>
+      </section>
+
+      {/* App Updates (Bunny.net CDN) */}
+      <section className="bg-[#111318] border border-white/[0.08] rounded-xl p-5 space-y-3">
+        <div className="flex items-start justify-between gap-4 flex-wrap">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-[14px] font-semibold text-white">
+                {lang === 'cs' ? 'Aktualizace aplikace' : 'App Updates'}
+              </h2>
+              <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] text-[#9AA3B2]">
+                v{updateInfo?.current_version ?? '1.0.0'}
+              </span>
+              <span
+                className={`text-[10.5px] font-mono px-2 py-0.5 rounded border ${
+                  updateInfo?.configured
+                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                    : 'bg-white/[0.04] border-white/[0.08] text-[#687283]'
+                }`}
+              >
+                {updateInfo?.configured
+                  ? 'Bunny.net CDN'
+                  : lang === 'cs'
+                    ? 'Nenastaveno'
+                    : 'Not configured'}
+              </span>
+            </div>
+            <p className="text-[12px] text-[#9AA3B2]">
+              {updateInfo?.message ??
+                (lang === 'cs'
+                  ? 'Kontrola nových verzí přes Bunny.net CDN.'
+                  : 'Check for new releases via Bunny.net CDN.')}
+            </p>
+            {updateInfo?.endpoint && (
+              <div className="text-[11px] font-mono text-[#687283] truncate max-w-md">
+                {(() => {
+                  try {
+                    return new URL(updateInfo.endpoint).host;
+                  } catch {
+                    return updateInfo.endpoint;
+                  }
+                })()}
+              </div>
+            )}
+          </div>
+          {onCheckUpdate && (
+            <button
+              type="button"
+              disabled={checkingUpdate || installingUpdate}
+              onClick={() => void onCheckUpdate()}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-40 border border-white/[0.1] text-[12px] font-medium text-white transition"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+              {checkingUpdate
+                ? lang === 'cs'
+                  ? 'Kontroluji…'
+                  : 'Checking…'
+                : lang === 'cs'
+                  ? 'Zkontrolovat aktualizace'
+                  : 'Check for updates'}
+            </button>
+          )}
+        </div>
+
+        {updateInfo?.available && updateInfo.version && (
+          <div className="p-4 rounded-lg bg-[#FF5A36]/10 border border-[#FF5A36]/30 space-y-3">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div>
+                <div className="text-[13px] font-semibold text-white">
+                  {lang === 'cs'
+                    ? `Dostupná nová verze v${updateInfo.version}`
+                    : `New version v${updateInfo.version} available`}
+                </div>
+                {updateInfo.pub_date && (
+                  <div className="text-[11px] font-mono text-[#9AA3B2]">
+                    {updateInfo.pub_date}
+                  </div>
+                )}
+              </div>
+              {onInstallUpdate && (
+                <button
+                  type="button"
+                  disabled={installingUpdate}
+                  onClick={() => void onInstallUpdate()}
+                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#FF5A36] hover:bg-[#ff6d4d] disabled:opacity-50 text-[12px] font-semibold text-white transition"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  {installingUpdate
+                    ? lang === 'cs'
+                      ? 'Instaluji…'
+                      : 'Installing…'
+                    : lang === 'cs'
+                      ? 'Stáhnout a nainstalovat'
+                      : 'Download & Install'}
+                </button>
+              )}
+            </div>
+
+            {updateInfo.notes && (
+              <p className="text-[12px] text-[#E5E7EB] whitespace-pre-wrap leading-relaxed">
+                {updateInfo.notes}
+              </p>
+            )}
+
+            {(installingUpdate || updateProgress) && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-mono text-[#9AA3B2]">
+                  <span>
+                    {updateProgress?.phase === 'installing'
+                      ? lang === 'cs'
+                        ? 'Instaluji balíček…'
+                        : 'Installing package…'
+                      : updateProgress?.phase === 'restarting'
+                        ? lang === 'cs'
+                          ? 'Restartuji aplikaci…'
+                          : 'Restarting app…'
+                        : lang === 'cs'
+                          ? 'Stahuji aktualizaci…'
+                          : 'Downloading update…'}
+                  </span>
+                  <span>
+                    {updateProgress?.progress_pct != null ? `${updateProgress.progress_pct}%` : ''}
+                  </span>
+                </div>
+                <div className="h-1.5 rounded-full bg-white/[0.1] overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-[#FF5A36] to-[#FF8A3D] transition-all"
+                    style={{ width: `${updateProgress?.progress_pct ?? 10}%` }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {!updateInfo?.configured && (
+          <div className="text-[11.5px] text-[#9AA3B2] bg-[#090A0D] border border-white/[0.06] rounded-lg px-3 py-2">
+            {lang === 'cs'
+              ? 'Pro zapnutí automatických aktualizací nastavte Bunny.net Pull Zone URL a veřejný podpisový klíč v GitHub Variables/Secrets (viz RELEASING.md).'
+              : 'To enable auto-updates, configure your Bunny.net Pull Zone URL and public signing key in GitHub Variables/Secrets (see RELEASING.md).'}
+          </div>
+        )}
       </section>
 
       {/* Local Disk Storage Management */}

@@ -61,6 +61,7 @@ Most AI music tools live inside throwaway browser tabs with no project memory, n
 - **Bilingual UI (EN / CS)** — full English and Czech interface.
 - **Command Palette (`⌘K` / `Ctrl+K`)** — quick keyboard navigation, theme switching, and actions.
 - **Local Keep / Curate workflow** — star takes locally (`Vybrat / Keep`) independently of optional cloud publishing.
+- **Signed In-App Auto-Updates (Bunny.net CDN)** — automatic background update check, SHA/Ed25519 signature verification via `tauri-plugin-updater`, download progress bar, and one-click restart in Settings.
 
 ---
 
@@ -117,6 +118,7 @@ flowchart LR
     DM["Demucs CLI<br/>(Neural 4-stem separation)"]
     AI["Local / BYOK AI Models<br/>(ACE-Step, ComfyUI, RunPod, etc.)"]
     WEB["LocalioSound Cloud<br/>(Optional library publishing)"]
+    BN["Bunny.net Storage & CDN<br/>(Signed releases & latest.json)"]
   end
 
   UI <-->|"Typed IPC"| CMD
@@ -125,6 +127,7 @@ flowchart LR
   CMD --> DSP
   CMD --> HUB
   CMD --> SYNC
+  CMD -.->|"auto-update"| BN
   DSP -.->|"if on PATH"| DM
   DSP -.->|"video mix / transcode"| FF
   HUB <--> AI
@@ -199,15 +202,17 @@ cargo check --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-### Production Build
+### Production Build & Bunny.net Releases
 ```bash
 cd src-tauri
 cargo tauri build
 ```
-CI releases via GitHub Actions automatically produce:
-- **macOS**: `.dmg` (`aarch64-apple-darwin`)
+Automated cross-platform releases are published to **Bunny.net Storage + Pull Zone CDN** (with signed `latest.json` for in-app auto-updates, `downloads.json`, and `SHA256SUMS.txt`):
+- **macOS**: `.dmg` + signed `.app.tar.gz` (`aarch64-apple-darwin`)
 - **Windows**: `.msi` & `.exe` (NSIS, `x86_64-pc-windows-msvc`)
 - **Linux**: `.AppImage` & `.deb` (`x86_64-unknown-linux-gnu`)
+
+See **[RELEASING.md](RELEASING.md)** for Bunny.net Storage setup, Ed25519 key generation, and required GitHub Variables/Secrets.
 
 ---
 
@@ -280,4 +285,4 @@ Licensed under the [MIT License](LICENSE) — Copyright © 2026 Localio Labs s.r
 - **Editace & čistý Rust DSP:** A/B/C/D přepínání se srovnáním hlasitosti (LUFS Match), Inpainting přímo na waveformě, Extend/Outro, Seamless Loop, Mastering + Voiceover Pocket EQ, 4-stem separace (s volitelným `demucs`) a export Sound Packu.
 - **11 AI providerů + 6 LLM Co-pilotů:** Od lokálního **ACE-Step / ComfyUI / CLI** přes **RunPod, fal.ai, Replicate, Google Lyria, ElevenLabs, Suno Gateway** až po univerzální **Custom HTTP** adaptér; Co-pilot podporuje Ollama, LM Studio, OpenAI, Anthropic, Gemini a OpenAI-compatible API.
 - **Offline Video Mix:** Pro export MP4 videa s hudbou (H.264 / VideoToolbox, sidechain ducking) a FLAC/Opus transkódování stačí nainstalovat `ffmpeg` (`brew install ffmpeg` na macOS).
-- **Volitelné propojení s cloudem:** Aplikace funguje plně samostatně; přihlášení do [localiosound.com](https://localiosound.com) přes PKCE S256 a kurátorské schvalování jsou volitelné a schované v Nastavení.
+- **Volitelné propojení s cloudem & auto-aktualizace:** Aplikace funguje plně samostatně; přihlášení do [localiosound.com](https://localiosound.com) přes PKCE S256 a kurátorské schvalování jsou volitelné a schované v Nastavení. Nové verze a in-app auto-update běží přes **Bunny.net Storage / CDN** (návod v [RELEASING.md](RELEASING.md)).

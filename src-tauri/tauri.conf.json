@@ -36,5 +36,11 @@
     "targets": ["dmg", "msi", "appimage"],
     "shortDescription": "AI music studio & library publisher by Localio Labs",
     "category": "Music"
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "endpoints": []
+    }
   }
 }

@@ -1,4 +1,4 @@
-name: Release (macOS / Windows / Linux)
+name: Release to Bunny.net (macOS / Windows / Linux)
 
 on:
   push:
@@ -6,6 +6,11 @@ on:
       - "v*"
       - "desktop-v*"
   workflow_dispatch:
+    inputs:
+      release_notes:
+        description: "Release notes for latest.json"
+        required: false
+        default: ""
 
 jobs:
   verify:
@@ -25,6 +30,7 @@ jobs:
       - run: npm --prefix app run check
       - run: npm --prefix app run build
       - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - run: python3 -m unittest scripts/test_publish_bunny.py
 
   build:
     needs: verify
@@ -34,13 +40,16 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-            args: --target aarch64-apple-darwin --bundles dmg
+            platform_key: darwin-aarch64
+            args: --target aarch64-apple-darwin --bundles dmg --config tauri.updater.conf.json
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            args: --bundles msi,nsis
+            platform_key: windows-x86_64
+            args: --bundles msi,nsis --config tauri.updater.conf.json
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            args: --bundles appimage,deb
+            platform_key: linux-x86_64
+            args: --bundles appimage,deb --config tauri.updater.conf.json
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -61,9 +70,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libsecret-1-dev
       - run: npm --prefix app ci
-      - uses: tauri-apps/tauri-action@v0
+      - name: Build & sign Tauri bundle
+        uses: tauri-apps/tauri-action@v0
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LOCALIOSOUND_UPDATER_ENDPOINT: ${{ vars.BUNNY_CDN_URL }}
+          LOCALIOSOUND_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -73,6 +86,63 @@ jobs:
         with:
           projectPath: src-tauri
           args: ${{ matrix.args }}
-          tagName: v__VERSION__
-          releaseName: "LocalioSound Studio v__VERSION__"
-          releaseDraft: true
+      - name: Upload built bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.platform_key }}
+          path: |
+            src-tauri/target/**/bundle/**
+          if-no-files-found: error
+
+  publish-bunny:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: bundle-darwin-aarch64
+          path: release-artifacts/darwin-aarch64
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: bundle-windows-x86_64
+          path: release-artifacts/windows-x86_64
+      - name: Download Linux artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: bundle-linux-x86_64
+          path: release-artifacts/linux-x86_64
+      - name: Resolve release version
+        id: meta
+        run: |
+          python3 - <<'EOF'
+          import json, os, pathlib
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/"):
+              ver = ref.removeprefix("refs/tags/")
+          else:
+              ver = json.loads(pathlib.Path("src-tauri/tauri.conf.json").read_text())["version"]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={ver}\n")
+          EOF
+      - name: Upload installers & manifests to Bunny.net Storage
+        env:
+          BUNNY_CDN_URL: ${{ vars.BUNNY_CDN_URL }}
+          BUNNY_STORAGE_ZONE: ${{ vars.BUNNY_STORAGE_ZONE }}
+          BUNNY_STORAGE_HOST: ${{ vars.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+          BUNNY_STORAGE_ACCESS_KEY: ${{ secrets.BUNNY_STORAGE_ACCESS_KEY }}
+          BUNNY_API_KEY: ${{ secrets.BUNNY_API_KEY }}
+          RELEASE_NOTES: ${{ github.event.inputs.release_notes || '' }}
+        run: |
+          python3 scripts/publish_bunny.py \
+            --artifacts-dir release-artifacts \
+            --version "${{ steps.meta.outputs.version }}" \
+            --notes "$RELEASE_NOTES" \
+            --out-dir release-manifests
+      - name: Upload generated manifests for audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: bunny-release-manifests
+          path: release-manifests/

@@ -7,6 +7,7 @@ mod providers;
 mod secrets;
 mod style;
 mod sync;
+mod updater;
 
 use audio::{analyze_wav_qa, apply_mastering_chain_wav, classify_duration_bucket, compute_bytes_sha256, compute_file_sha256, ensure_wav_ai_act_metadata, extend_wav_native, extract_wav_peaks_hex, inpaint_wav_native, make_seamless_loop_wav, separate_stems_wav, trim_wav_cut, StemFileOutput};
 use style::{compose_styled_prompt, compute_style_drift, extract_audio_fingerprint, format_dna_for_copilot, SessionStyleDna};
@@ -1577,6 +1578,21 @@ fn resolve_data_dir() -> PathBuf {
         .join("LocalioSound")
 }
 
+#[tauri::command(rename_all = "snake_case")]
+fn get_app_update_info() -> Result<updater::AppUpdateCheckResult, String> {
+    Ok(updater::current_update_info())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn check_app_update(app: tauri::AppHandle) -> Result<updater::AppUpdateCheckResult, String> {
+    updater::check_update(&app).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn install_app_update(app: tauri::AppHandle) -> Result<String, String> {
+    updater::download_and_install_update(&app).await
+}
+
 fn main() {
     let data_dir = resolve_data_dir();
     let db_path = data_dir.join("studio.db");
@@ -1589,6 +1605,7 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState {
             db: Mutex::new(db),
             http: build_safe_http_client(),
@@ -1660,6 +1677,9 @@ fn main() {
             apply_mastering_chain,
             separate_take_stems,
             export_project_sound_pack,
+            get_app_update_info,
+            check_app_update,
+            install_app_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while building LocalioSound Studio desktop app");

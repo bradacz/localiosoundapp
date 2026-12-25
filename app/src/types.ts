@@ -391,3 +391,21 @@ export interface VideoMixResult {
   encoder_used: string;
   elapsed_ms: number;
 }
+
+export interface AppUpdateCheckResult {
+  current_version: string;
+  configured: boolean;
+  endpoint: string | null;
+  available: boolean;
+  version: string | null;
+  pub_date: string | null;
+  notes: string | null;
+  message: string;
+}
+
+export interface AppUpdateProgressEvent {
+  phase: 'downloading' | 'installing' | 'restarting' | string;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  progress_pct: number | null;
+}

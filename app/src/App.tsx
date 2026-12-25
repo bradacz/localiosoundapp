@@ -11,11 +11,13 @@ import { QueueView } from './components/QueueView';
 import { AccountView } from './components/AccountView';
 import { TransportBar } from './components/TransportBar';
 import { CommandPalette, type CommandItem } from './components/CommandPalette';
-import { desktopApi, mediaUrlFromPath } from './lib/ipc';
+import { desktopApi, isTauriRuntime, mediaUrlFromPath } from './lib/ipc';
 import { audioEngine, type TransportSnapshot } from './lib/audio-engine';
 import { STRINGS, type Lang } from './i18n/strings';
 import type {
   AccountOverview,
+  AppUpdateCheckResult,
+  AppUpdateProgressEvent,
   AudioQaReport,
   CuratorQueueItem,
   LlmView,
@@ -83,6 +85,10 @@ export const App: React.FC = () => {
   const [account, setAccount] = useState<AccountOverview | null>(null);
   const [curatorItems, setCuratorItems] = useState<CuratorQueueItem[]>([]);
   const [storage, setStorage] = useState<StorageStats | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<AppUpdateProgressEvent | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
 
   const [prompt, setPrompt] = useState('');
   const [forkTake, setForkTake] = useState<TakeRecord | null>(null);
@@ -194,6 +200,88 @@ export const App: React.FC = () => {
       if (unlisten) unlisten();
     };
   }, [lang, refreshAccount, showToast]);
+
+  const handleCheckUpdate = useCallback(async () => {
+    setCheckingUpdate(true);
+    try {
+      const res = await desktopApi.checkAppUpdate();
+      setUpdateInfo(res);
+      if (res.available && res.version) {
+        showToast(
+          lang === 'cs'
+            ? `Dostupná nová verze v${res.version}.`
+            : `New version v${res.version} available.`,
+        );
+      } else {
+        showToast(res.message);
+      }
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, [lang, showToast]);
+
+  const handleInstallUpdate = useCallback(async () => {
+    setInstallingUpdate(true);
+    setUpdateProgress({ phase: 'downloading', downloaded_bytes: 0, total_bytes: null, progress_pct: 0 });
+    try {
+      const version = await desktopApi.installAppUpdate();
+      showToast(
+        lang === 'cs'
+          ? `Aktualizace v${version} nainstalována, restartuji…`
+          : `Update v${version} installed, restarting…`,
+      );
+    } catch (e) {
+      setInstallingUpdate(false);
+      setUpdateProgress(null);
+      showToast(e instanceof Error ? e.message : String(e));
+    }
+  }, [lang, showToast]);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    void desktopApi
+      .onAppUpdateProgress((ev) => {
+        if (active) setUpdateProgress(ev);
+      })
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      });
+
+    void desktopApi
+      .getAppUpdateInfo()
+      .then((info) => {
+        if (!active) return;
+        setUpdateInfo(info);
+        if (isTauriRuntime() && info.configured) {
+          timer = setTimeout(() => {
+            if (!active) return;
+            void desktopApi
+              .checkAppUpdate()
+              .then((checked) => {
+                if (active) setUpdateInfo(checked);
+              })
+              .catch(() => {
+                /* keep silent on background update check failures */
+              });
+          }, 3000);
+        }
+      })
+      .catch(() => {
+        /* ignore */
+      });
+
+    return () => {
+      active = false;
+      if (timer) clearTimeout(timer);
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) ?? null,
@@ -469,6 +557,7 @@ export const App: React.FC = () => {
             });
         }}
         account={account}
+        hasUpdate={Boolean(updateInfo?.available)}
         onQuickSignIn={() => {
           setOpenCuratorInSettings(false);
           setSection('account');
@@ -800,6 +889,12 @@ export const App: React.FC = () => {
                 await refreshCore();
                 return removed;
               }}
+              updateInfo={updateInfo}
+              updateProgress={updateProgress}
+              checkingUpdate={checkingUpdate}
+              installingUpdate={installingUpdate}
+              onCheckUpdate={handleCheckUpdate}
+              onInstallUpdate={handleInstallUpdate}
             />
           )}
         </div>

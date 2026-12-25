@@ -26,6 +26,7 @@ interface SidebarProps {
   account: AccountOverview | null;
   onQuickSignIn: () => void;
   queueCount: number;
+  hasUpdate?: boolean;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -39,6 +40,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   account,
   onQuickSignIn,
   queueCount,
+  hasUpdate = false,
 }) => {
   const t = STRINGS[lang];
   const [search, setSearch] = useState('');
@@ -169,15 +171,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           type="button"
           onClick={() => onSection('account')}
-          title={t.account}
+          title={hasUpdate ? (lang === 'cs' ? `${t.account} · Nová verze dostupná` : `${t.account} · Update available`) : t.account}
           aria-label={t.account}
-          className={`p-2 rounded-md transition shrink-0 ${
+          className={`relative p-2 rounded-md transition shrink-0 ${
             section === 'account'
               ? 'bg-[#FF5A36]/15 text-[#FF5A36]'
               : 'text-[#9AA3B2] hover:text-white hover:bg-white/[0.06]'
           }`}
         >
           <Settings className="w-4 h-4" />
+          {hasUpdate && (
+            <span
+              className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[#FF5A36] ring-2 ring-[#111318]"
+              aria-hidden="true"
+            />
+          )}
         </button>
 
         <button
