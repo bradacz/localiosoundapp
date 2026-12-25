@@ -897,6 +897,22 @@ export const App: React.FC = () => {
               }}
               onDeleteProvider={async (id) => {
                 await desktopApi.deleteProvider(id);
+                setCreditsByProvider((prev) => {
+                  const next = { ...prev };
+                  delete next[id];
+                  return next;
+                });
+                if (activeProviderId === id) {
+                  const fallbackId =
+                    providers.find((p) => p.id !== id)?.id ?? 'prov_localiosound_cloud';
+                  setActiveProviderId(fallbackId);
+                  if (activeSessionId) {
+                    void desktopApi.updateSession({
+                      id: activeSessionId,
+                      active_provider_id: fallbackId,
+                    });
+                  }
+                }
                 await refreshCore();
               }}
               onDeleteProviderSecret={async (id) => {

@@ -180,6 +180,43 @@ pub async fn test_provider_connection(
     }
 }
 
+fn extract_error_detail(body: &str, secrets: &[&str]) -> String {
+    let raw = if let Ok(v) = serde_json::from_str::<Value>(body) {
+        v.get("message")
+            .or_else(|| v.get("error"))
+            .or_else(|| v.get("detail"))
+            .and_then(|x| {
+                if let Some(s) = x.as_str() {
+                    Some(s.to_string())
+                } else {
+                    Some(x.to_string())
+                }
+            })
+            .unwrap_or_default()
+    } else {
+        body.trim().to_string()
+    };
+    let redacted = redact_secrets(&raw, secrets);
+    let compact: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() > 240 {
+        let truncated: String = compact.chars().take(240).collect();
+        format!("{truncated}…")
+    } else {
+        compact
+    }
+}
+
+async fn format_http_error(label: &str, resp: reqwest::Response, secrets: &[&str]) -> String {
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    let detail = extract_error_detail(&body, secrets);
+    if detail.is_empty() {
+        format!("{label} HTTP {status}")
+    } else {
+        format!("{label} HTTP {status}: {detail}")
+    }
+}
+
 fn read_audio_b64_opt(path: Option<&str>) -> Option<String> {
     let p = path?.trim();
     if p.is_empty() {
@@ -389,7 +426,7 @@ pub async fn execute_generation(
                 .await
                 .map_err(|e| format!("Cloud submit error: {e}"))?;
             if !submit.status().is_success() {
-                return Err(format!("LocalioSound Cloud HTTP {}", submit.status().as_u16()));
+                return Err(format_http_error("LocalioSound Cloud", submit, &[token]).await);
             }
             let submitted: Value = submit.json().await.map_err(|e| e.to_string())?;
             let job_id = submitted["jobId"]
@@ -463,7 +500,7 @@ pub async fn execute_generation(
                 .await
                 .map_err(|e| format!("RunPod submit error: {e}"))?;
             if !submit.status().is_success() {
-                return Err(format!("RunPod HTTP {}", submit.status().as_u16()));
+                return Err(format_http_error("RunPod", submit, &[key]).await);
             }
             let data: Value = submit.json().await.map_err(|e| e.to_string())?;
             let job_id = data["id"].as_str().ok_or("RunPod response missing job id.")?.to_string();
@@ -530,7 +567,7 @@ pub async fn execute_generation(
                 .await
                 .map_err(|e| e.to_string())?;
             if !submit.status().is_success() {
-                return Err(format!("fal.ai HTTP {}", submit.status().as_u16()));
+                return Err(format_http_error("fal.ai", submit, &[key]).await);
             }
             let sub_json: Value = submit.json().await.map_err(|e| e.to_string())?;
             let status_url = sub_json["status_url"].as_str().ok_or("fal.ai missing status_url")?.to_string();
@@ -581,7 +618,7 @@ pub async fn execute_generation(
                 .await
                 .map_err(|e| e.to_string())?;
             if !submit.status().is_success() {
-                return Err(format!("Replicate HTTP {}", submit.status().as_u16()));
+                return Err(format_http_error("Replicate", submit, &[key]).await);
             }
             let pj: Value = submit.json().await.map_err(|e| e.to_string())?;
             let poll_url = pj["urls"]["get"].as_str().ok_or("Replicate missing polling URL")?.to_string();
@@ -628,7 +665,7 @@ pub async fn execute_generation(
                 .await
                 .map_err(|e| e.to_string())?;
             if !resp.status().is_success() {
-                return Err(format!("Google Lyria HTTP {}", resp.status().as_u16()));
+                return Err(format_http_error("Google Lyria", resp, &[token]).await);
             }
             let rj: Value = resp.json().await.map_err(|e| e.to_string())?;
             let b64 = rj["predictions"][0]["bytesBase64Encoded"].as_str().ok_or("Lyria response missing bytesBase64Encoded")?;
@@ -655,7 +692,7 @@ pub async fn execute_generation(
                 .await
                 .map_err(|e| e.to_string())?;
             if !resp.status().is_success() {
-                return Err(format!("ElevenLabs HTTP {}", resp.status().as_u16()));
+                return Err(format_http_error("ElevenLabs", resp, &[key]).await);
             }
             let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
             Ok(GenerateTrackOutput {
@@ -1076,5 +1113,17 @@ mod tests {
         assert!(billing_url_for_kind(&ProviderKind::ElevenlabsMusic).is_some());
         assert!(billing_url_for_kind(&ProviderKind::FalAi).is_some());
         assert!(billing_url_for_kind(&ProviderKind::LocalAcestep).is_none());
+    }
+
+    #[test]
+    fn extracts_and_redacts_api_error_details() {
+        let j1 = r#"{"error":"plan_required","message":"Active plan required for generation"}"#;
+        assert_eq!(extract_error_detail(j1, &[]), "Active plan required for generation");
+
+        let j2 = r#"{"detail":"Unauthorized token sk-secret-12345"}"#;
+        assert_eq!(extract_error_detail(j2, &["sk-secret-12345"]), "Unauthorized token [REDACTED]");
+
+        let plain = "  Service   temporarily\nunavailable  ";
+        assert_eq!(extract_error_detail(plain, &[]), "Service temporarily unavailable");
     }
 }

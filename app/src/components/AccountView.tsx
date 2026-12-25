@@ -434,7 +434,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
                   type="button"
                   disabled={installingUpdate}
                   onClick={() => void onInstallUpdate()}
-                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#FF5A36] hover:bg-[#ff6d4d] disabled:opacity-50 text-[12px] font-semibold text-white transition"
+                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#FF5A36] hover:bg-[#FF6E4E] disabled:opacity-50 text-[12px] font-semibold text-white transition"
                 >
                   <Download className="w-3.5 h-3.5" />
                   {installingUpdate

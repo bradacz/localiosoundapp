@@ -162,8 +162,12 @@ html[data-theme="light"] .text-white {
 html[data-theme="light"] .hover\:text-white:hover {
   color: #111418;
 }
+html[data-theme="light"] .text-\[\#E5E7EB\],
 html[data-theme="light"] .text-\[\#E5E8EE\] {
   color: #1F2937;
+}
+html[data-theme="light"] .ring-\[\#111318\] {
+  --tw-ring-color: #FFFFFF;
 }
 html[data-theme="light"] .text-\[\#D1D6E0\],
 html[data-theme="light"] .text-\[\#C4CBD6\] {
