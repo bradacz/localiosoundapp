@@ -12,7 +12,11 @@ Generate music with your own AI models or cloud keys, lock project-wide **Style 
 [![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-native-111827)](#prerequisites)
 [![EU AI Act](https://img.shields.io/badge/EU%20AI%20Act-Art.%2050%20metadata-10B981)](#compliance--security)
 
-[Features](#-features) · [Architecture](#-architecture) · [AI Providers](#-ai-engine-hub-11-providers--6-co-pilot-llms) · [Video Mix (FFmpeg)](#-offline-video-mix-ffmpeg) · [Quick Start](#-quick-start) · [Shortcuts](#-keyboard-shortcuts) · [Český souhrn](#-český-souhrn)
+[Features](#-features) · [Screenshots](#-screenshots) · [Architecture](#-architecture) · [AI Providers](#-ai-engine-hub-11-providers--6-co-pilot-llms) · [Video Mix (FFmpeg)](#-offline-video-mix-ffmpeg) · [Quick Start](#-quick-start) · [Shortcuts](#-keyboard-shortcuts) · [Český souhrn](#-český-souhrn)
+
+<br />
+
+<img src="docs/screenshots/studio-dark.png" alt="LocalioSound Studio — Dark Mode workspace with Style DNA, Take Stream, Waveform, Social Cut, and Style Drift Check" width="100%" />
 
 </div>
 
@@ -28,6 +32,21 @@ Most AI music tools live inside throwaway browser tabs with no project memory, n
 - **Your keys never leave your OS** — API keys are stored natively in **macOS Keychain**, **Windows Credential Manager**, or **Linux Secret Service** and never enter the JavaScript/WebView context.
 - **No Node.js bridge or Docker required** — the backend is a single compiled Rust binary powered by Tauri 2.
 - **Optional cloud sync** — use Studio 100% standalone offline/BYOK, or sign in via PKCE S256 to sync approved tracks to the public LocalioSound catalog (with curator review kept neatly out of the way in Settings).
+
+---
+
+## 📸 Screenshots
+
+| Light Mode Studio | AI Engine Hub (11 Providers + 6 Co-pilots) |
+| --- | --- |
+| <img src="docs/screenshots/studio-light.png" alt="LocalioSound Studio Light Mode" width="100%" /> | <img src="docs/screenshots/providers-hub.png" alt="LocalioSound Studio AI Engine Hub" width="100%" /> |
+| Full Light theme synced live with the `<canvas>` waveform renderer, Style DNA bar, and Social Cut editor. | Manage local & BYOK engines (`ACE-Step`, `RunPod`, `ComfyUI`, etc.) with keys stored strictly in your OS Keychain. |
+
+<p align="center">
+  <img src="docs/screenshots/settings-updates.png" alt="LocalioSound Studio Settings, Theme Selector, and Bunny.net Auto-Updates" width="88%" />
+  <br />
+  <sub>Settings & Account — optional PKCE cloud sign-in, Dark/Light/System theme selector, signed Bunny.net CDN auto-updates, and local cache management.</sub>
+</p>
 
 ---
 
