@@ -91,7 +91,9 @@ export const CuratorView: React.FC<CuratorViewProps> = ({ lang, items, onRefresh
                   {item.genre} · {item.bpm} BPM · {item.duration_sec}s ({item.duration_bucket}) · {item.provider_origin}
                 </div>
                 <div className="text-[11px] text-[#687283] mt-1">
-                  Autor: <b className="text-white">{item.submitter_email || item.submitted_by_user_id}</b> · Schváleno:{' '}
+                  {lang === 'cs' ? 'Autor: ' : 'Author: '}
+                  <b className="text-white">{item.submitter_email || item.submitted_by_user_id}</b> ·{' '}
+                  {lang === 'cs' ? 'Schváleno: ' : 'Approved: '}
                   <span className="font-mono text-[#FF8A3D]">{item.submitter_approved_count} / 10</span>
                 </div>
               </div>

@@ -69,7 +69,11 @@ function readStoredLang(): Lang {
   } catch {
     /* ignore */
   }
-  return 'cs';
+  if (typeof navigator !== 'undefined') {
+    const nav = (navigator.language || '').toLowerCase();
+    if (nav.startsWith('cs') || nav.startsWith('sk')) return 'cs';
+  }
+  return 'en';
 }
 
 export const App: React.FC = () => {
@@ -958,7 +962,7 @@ export const App: React.FC = () => {
                   await desktopApi.retryUploadItem(id);
                   await refreshCore();
                   await refreshAccount();
-                  showToast('Upload úspěšně zopakován.');
+                  showToast(lang === 'cs' ? 'Upload úspěšně zopakován.' : 'Upload retried successfully.');
                 } catch (e) {
                   showToast(e instanceof Error ? e.message : String(e));
                 }
@@ -1013,7 +1017,7 @@ export const App: React.FC = () => {
         />
       </div>
 
-      <CommandPalette open={commandOpen} onClose={() => setCommandOpen(false)} items={commands} />
+      <CommandPalette lang={lang} open={commandOpen} onClose={() => setCommandOpen(false)} items={commands} />
 
       {toast && (
         <div className="fixed bottom-16 right-5 z-50 px-4 py-2.5 rounded-lg bg-[#171A22] border border-[#FF5A36]/40 text-[12.5px] text-white shadow-xl max-w-sm">

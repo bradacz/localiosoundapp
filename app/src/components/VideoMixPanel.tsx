@@ -311,9 +311,9 @@ export const VideoMixPanel: React.FC<VideoMixPanelProps> = ({
             onChange={(e) => setDuckingMode(e.target.value as typeof duckingMode)}
             className="mt-1 w-full bg-[#111318] border border-white/[0.08] rounded-md px-2 py-1.5 text-white"
           >
-            <option value="adaptive_sidechain">Adaptivní (Sidechain)</option>
-            <option value="constant">Konstantní ({duckingDb} dB)</option>
-            <option value="none">Bez ztišení</option>
+            <option value="adaptive_sidechain">{lang === 'cs' ? 'Adaptivní (Sidechain)' : 'Adaptive (Sidechain)'}</option>
+            <option value="constant">{lang === 'cs' ? `Konstantní (${duckingDb} dB)` : `Constant (${duckingDb} dB)`}</option>
+            <option value="none">{lang === 'cs' ? 'Bez ztišení' : 'No ducking'}</option>
           </select>
         </label>
 
@@ -341,7 +341,7 @@ export const VideoMixPanel: React.FC<VideoMixPanelProps> = ({
               className="mt-1 w-full bg-[#111318] border border-white/[0.08] rounded-md px-2 py-1.5 text-white"
             >
               <option value="seamless_loop">Loop</option>
-              <option value="once_fade">Jednou + fade</option>
+              <option value="once_fade">{lang === 'cs' ? 'Jednou + fade' : 'Play once + fade'}</option>
             </select>
           </label>
           <label className="block">
@@ -364,11 +364,11 @@ export const VideoMixPanel: React.FC<VideoMixPanelProps> = ({
             onChange={(e) => setVideoMode(e.target.value as typeof videoMode)}
             className="mt-1 w-full bg-[#111318] border border-white/[0.08] rounded-md px-2 py-1.5 text-white"
           >
-            <option value="copy">Rychlá kopie obrazu (-c:v copy)</option>
+            <option value="copy">{lang === 'cs' ? 'Rychlá kopie obrazu (-c:v copy)' : 'Fast stream copy (-c:v copy)'}</option>
             <option value="hw_h264">
               HW H.264 ({tools?.recommended_video_encoder || 'h264_videotoolbox'})
             </option>
-            <option value="audio_only_wav">Jen finální mix zvuku (WAV)</option>
+            <option value="audio_only_wav">{lang === 'cs' ? 'Jen finální mix zvuku (WAV)' : 'Audio mix only (WAV)'}</option>
           </select>
         </label>
       </div>

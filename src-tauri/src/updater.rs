@@ -86,9 +86,9 @@ pub fn current_update_info() -> AppUpdateCheckResult {
     let cfg = resolve_updater_config();
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let message = if cfg.configured {
-        format!("Verze v{current_version} · aktualizace připraveny přes Bunny.net CDN.")
+        format!("Version v{current_version} · updates enabled via Bunny.net CDN.")
     } else {
-        "Auto-updater není v tomto buildu nakonfigurován (chybí Bunny.net CDN URL nebo veřejný klíč).".into()
+        "Auto-updater is not configured in this build (missing Bunny.net CDN URL or public key).".into()
     };
     AppUpdateCheckResult {
         current_version,
@@ -106,20 +106,20 @@ fn build_updater(app: &AppHandle, cfg: &UpdaterConfig) -> Result<tauri_plugin_up
     let endpoint = cfg
         .endpoint
         .as_deref()
-        .ok_or_else(|| "Chybí Bunny.net updater endpoint.".to_string())?;
+        .ok_or_else(|| "Missing Bunny.net updater endpoint.".to_string())?;
     let pubkey = cfg
         .pubkey
         .as_deref()
-        .ok_or_else(|| "Chybí veřejný podpisový klíč updateru.".to_string())?;
+        .ok_or_else(|| "Missing updater public signing key.".to_string())?;
     let parsed_url = url::Url::parse(endpoint)
-        .map_err(|e| format!("Neplatný updater endpoint '{endpoint}': {e}"))?;
+        .map_err(|e| format!("Invalid updater endpoint '{endpoint}': {e}"))?;
 
     app.updater_builder()
         .endpoints(vec![parsed_url])
-        .map_err(|e| format!("Chyba nastavení endpointu updateru: {e}"))?
+        .map_err(|e| format!("Failed to set updater endpoint: {e}"))?
         .pubkey(pubkey)
         .build()
-        .map_err(|e| format!("Chyba inicializace updateru: {e}"))
+        .map_err(|e| format!("Failed to initialize updater: {e}"))
 }
 
 pub async fn check_update(app: &AppHandle) -> Result<AppUpdateCheckResult, String> {
@@ -133,7 +133,7 @@ pub async fn check_update(app: &AppHandle) -> Result<AppUpdateCheckResult, Strin
     let update = updater
         .check()
         .await
-        .map_err(|e| format!("Chyba kontroly aktualizací: {e}"))?;
+        .map_err(|e| format!("Failed to check for updates: {e}"))?;
 
     match update {
         Some(upd) => {
@@ -146,7 +146,7 @@ pub async fn check_update(app: &AppHandle) -> Result<AppUpdateCheckResult, Strin
                 version: Some(next_ver.clone()),
                 pub_date: upd.date.map(|d| d.to_string()),
                 notes: upd.body.clone(),
-                message: format!("Je dostupná nová verze v{next_ver}."),
+                message: format!("New version v{next_ver} is available."),
             })
         }
         None => Ok(AppUpdateCheckResult {
@@ -157,7 +157,7 @@ pub async fn check_update(app: &AppHandle) -> Result<AppUpdateCheckResult, Strin
             version: None,
             pub_date: None,
             notes: None,
-            message: format!("Používáte nejnovější verzi v{current_version}."),
+            message: format!("You are running the latest version v{current_version}."),
         }),
     }
 }
@@ -165,15 +165,15 @@ pub async fn check_update(app: &AppHandle) -> Result<AppUpdateCheckResult, Strin
 pub async fn download_and_install_update(app: &AppHandle) -> Result<String, String> {
     let cfg = resolve_updater_config();
     if !cfg.configured {
-        return Err("Auto-updater není v tomto buildu nakonfigurován.".into());
+        return Err("Auto-updater is not configured in this build.".into());
     }
 
     let updater = build_updater(app, &cfg)?;
     let update = updater
         .check()
         .await
-        .map_err(|e| format!("Chyba kontroly aktualizací: {e}"))?
-        .ok_or_else(|| "Žádná novější verze není dostupná.".to_string())?;
+        .map_err(|e| format!("Failed to check for updates: {e}"))?
+        .ok_or_else(|| "No newer version is available.".to_string())?;
 
     let target_version = update.version.clone();
     let downloaded = Arc::new(Mutex::new(0u64));
@@ -220,7 +220,7 @@ pub async fn download_and_install_update(app: &AppHandle) -> Result<String, Stri
             },
         )
         .await
-        .map_err(|e| format!("Chyba stažení nebo instalace aktualizace: {e}"))?;
+        .map_err(|e| format!("Failed to download or install update: {e}"))?;
 
     let _ = app.emit(
         APP_UPDATE_PROGRESS_EVENT,

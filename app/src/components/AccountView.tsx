@@ -165,7 +165,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
             <div>
               <div className="text-[16px] font-semibold text-white">{account.user.email}</div>
               <div className="text-[12px] font-mono text-[#9AA3B2] mt-0.5">
-                {account.plan.name} · {account.creditsBalance} kreditů · role: {account.user.role}
+                {account.plan.name} · {account.creditsBalance} {lang === 'cs' ? 'kreditů' : 'credits'} · role: {account.user.role}
                 {account.user.mfaVerified ? ' · MFA ✓' : ''}
               </div>
             </div>
@@ -286,7 +286,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
                 <input
                   value={authCode}
                   onChange={(e) => setAuthCode(e.target.value)}
-                  placeholder="Vložte autorizační kód (lsc_...)"
+                  placeholder={lang === 'cs' ? 'Vložte autorizační kód (lsc_...)' : 'Paste authorization code (lsc_...)'}
                   className="flex-1 bg-[#090A0D] border border-white/[0.08] rounded-md px-3 py-2 text-[12.5px] font-mono text-white"
                 />
                 <button
@@ -302,14 +302,14 @@ export const AccountView: React.FC<AccountViewProps> = ({
                       setPkce(null);
                       setAuthCode('');
                       await onRefresh();
-                      setMsg('Účet úspěšně připojen!');
+                      setMsg(lang === 'cs' ? 'Účet úspěšně připojen!' : 'Account connected!');
                     } catch (e) {
                       setMsg(e instanceof Error ? e.message : String(e));
                     }
                   }}
                   className="px-4 py-2 rounded-md bg-emerald-500/20 border border-emerald-500/40 text-[12px] font-medium text-emerald-300 disabled:opacity-40"
                 >
-                  Dokončit
+                  {lang === 'cs' ? 'Dokončit' : 'Complete'}
                 </button>
               </div>
             </div>
@@ -378,10 +378,21 @@ export const AccountView: React.FC<AccountViewProps> = ({
               </span>
             </div>
             <p className="text-[12px] text-[#9AA3B2]">
-              {updateInfo?.message ??
-                (lang === 'cs'
+              {!updateInfo
+                ? lang === 'cs'
                   ? 'Kontrola nových verzí přes Bunny.net CDN.'
-                  : 'Check for new releases via Bunny.net CDN.')}
+                  : 'Check for new releases via Bunny.net CDN.'
+                : !updateInfo.configured
+                  ? lang === 'cs'
+                    ? 'Auto-updater není v tomto buildu nakonfigurován.'
+                    : 'Auto-updater is not configured in this build.'
+                  : updateInfo.available && updateInfo.version
+                    ? lang === 'cs'
+                      ? `Je dostupná nová verze v${updateInfo.version}.`
+                      : `New version v${updateInfo.version} is available.`
+                    : lang === 'cs'
+                      ? `Používáte nejnovější verzi v${updateInfo.current_version}.`
+                      : `You are running the latest version v${updateInfo.current_version}.`}
             </p>
             {updateInfo?.endpoint && (
               <div className="text-[11px] font-mono text-[#687283] truncate max-w-md">

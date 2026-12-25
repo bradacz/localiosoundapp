@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Search } from 'lucide-react';
+import type { Lang } from '../i18n/strings';
 
 export interface CommandItem {
   id: string;
@@ -9,12 +10,13 @@ export interface CommandItem {
 }
 
 interface CommandPaletteProps {
+  lang: Lang;
   open: boolean;
   onClose: () => void;
   items: CommandItem[];
 }
 
-export const CommandPalette: React.FC<CommandPaletteProps> = ({ open, onClose, items }) => {
+export const CommandPalette: React.FC<CommandPaletteProps> = ({ lang, open, onClose, items }) => {
   const [query, setQuery] = useState('');
 
   useEffect(() => {
@@ -47,7 +49,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ open, onClose, i
                 onClose();
               }
             }}
-            placeholder="Search commands, sessions, AI actions…"
+            placeholder={
+              lang === 'cs'
+                ? 'Hledat příkazy, sessions, AI akce…'
+                : 'Search commands, sessions, AI actions…'
+            }
             className="flex-1 bg-transparent text-[13.5px] text-white placeholder-[#687283] focus:outline-none"
           />
           <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-[#9AA3B2]">ESC</kbd>
@@ -69,7 +75,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ open, onClose, i
             </button>
           ))}
           {filtered.length === 0 && (
-            <div className="py-6 text-center text-[12px] text-[#687283]">Žádné odpovídající akce.</div>
+            <div className="py-6 text-center text-[12px] text-[#687283]">
+              {lang === 'cs' ? 'Žádné odpovídající akce.' : 'No matching commands.'}
+            </div>
           )}
         </div>
       </div>

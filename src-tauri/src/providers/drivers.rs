@@ -915,7 +915,7 @@ pub async fn fetch_provider_credits(
                 return base_info(
                     true,
                     "not_configured",
-                    "Pro zobrazení kreditů se přihlaste v Nastavení.".into(),
+                    "Sign in in Settings to view your credit balance.".into(),
                 );
             };
             let base = provider
@@ -938,21 +938,21 @@ pub async fn fetch_provider_credits(
                         let mut info = base_info(
                             true,
                             "ok",
-                            format!("{plan_name} · {} kreditů k dispozici", format_compact_number(bal)),
+                            format!("{plan_name} · {} credits available", format_compact_number(bal)),
                         );
                         info.remaining = Some(bal);
                         info.unit = Some("credits".into());
-                        info.badge_text = Some(format!("{} kr.", format_compact_number(bal)));
+                        info.badge_text = Some(format!("{} cr.", format_compact_number(bal)));
                         info
                     }
-                    Err(e) => base_info(true, "error", format!("Chyba čtení zůstatku: {e}")),
+                    Err(e) => base_info(true, "error", format!("Failed to parse balance response: {e}")),
                 },
                 Ok(resp) => base_info(
                     true,
                     "error",
-                    format!("LocalioSound Cloud vrátil HTTP {}", resp.status().as_u16()),
+                    format!("LocalioSound Cloud returned HTTP {}", resp.status().as_u16()),
                 ),
-                Err(e) => base_info(true, "error", format!("Nelze načíst kredity: {e}")),
+                Err(e) => base_info(true, "error", format!("Failed to fetch credits: {e}")),
             }
         }
         ProviderKind::ElevenlabsMusic => {
@@ -960,7 +960,7 @@ pub async fn fetch_provider_credits(
                 return base_info(
                     true,
                     "not_configured",
-                    "Chybí ElevenLabs API klíč v OS Keychainu.".into(),
+                    "Missing ElevenLabs API key in OS Keychain.".into(),
                 );
             };
             match http
@@ -979,7 +979,7 @@ pub async fn fetch_provider_credits(
                             let mut info = base_info(
                                 true,
                                 "ok",
-                                format!("{tier} · zbývá {rem_fmt} / {lim_fmt} kreditů"),
+                                format!("{tier} · {rem_fmt} / {lim_fmt} credits remaining"),
                             );
                             info.remaining = Some(rem);
                             info.limit = Some(limit);
@@ -990,20 +990,20 @@ pub async fn fetch_provider_credits(
                         None => base_info(
                             true,
                             "error",
-                            "ElevenLabs odpověď neobsahuje character_count/character_limit.".into(),
+                            "ElevenLabs response missing character_count/character_limit.".into(),
                         ),
                     },
-                    Err(e) => base_info(true, "error", format!("Chyba parsování ElevenLabs: {e}")),
+                    Err(e) => base_info(true, "error", format!("Failed to parse ElevenLabs response: {e}")),
                 },
                 Ok(resp) => base_info(
                     true,
                     "error",
-                    format!("ElevenLabs HTTP {} (zkontrolujte oprávnění user_read)", resp.status().as_u16()),
+                    format!("ElevenLabs HTTP {} (verify user_read permission)", resp.status().as_u16()),
                 ),
                 Err(e) => base_info(
                     true,
                     "error",
-                    format!("ElevenLabs nedostupné: {}", redact_secrets(&e.to_string(), &[key])),
+                    format!("ElevenLabs unreachable: {}", redact_secrets(&e.to_string(), &[key])),
                 ),
             }
         }
@@ -1012,7 +1012,7 @@ pub async fn fetch_provider_credits(
                 return base_info(
                     true,
                     "not_configured",
-                    "Chybí RunPod API klíč v OS Keychainu.".into(),
+                    "Missing RunPod API key in OS Keychain.".into(),
                 );
             };
             match http
@@ -1029,12 +1029,12 @@ pub async fn fetch_provider_credits(
                             let spend = v.pointer("/data/myself/currentSpendPerHr").and_then(|x| x.as_f64());
                             let spend_note = spend
                                 .filter(|s| *s > 0.0)
-                                .map(|s| format!(" · aktuálně ${s:.2}/hod"))
+                                .map(|s| format!(" · current spend ${s:.2}/hr"))
                                 .unwrap_or_default();
                             let mut info = base_info(
                                 true,
                                 "ok",
-                                format!("Zůstatek RunPod: ${bal:.2}{spend_note}"),
+                                format!("RunPod balance: ${bal:.2}{spend_note}"),
                             );
                             info.remaining = Some(bal);
                             info.unit = Some("USD".into());
@@ -1044,16 +1044,16 @@ pub async fn fetch_provider_credits(
                         None => base_info(
                             true,
                             "error",
-                            "RunPod odpověď neobsahuje clientBalance (ověřte API klíč).".into(),
+                            "RunPod response missing clientBalance (verify API key).".into(),
                         ),
                     },
-                    Err(e) => base_info(true, "error", format!("Chyba parsování RunPod: {e}")),
+                    Err(e) => base_info(true, "error", format!("Failed to parse RunPod response: {e}")),
                 },
                 Ok(resp) => base_info(true, "error", format!("RunPod HTTP {}", resp.status().as_u16())),
                 Err(e) => base_info(
                     true,
                     "error",
-                    format!("RunPod nedostupné: {}", redact_secrets(&e.to_string(), &[key])),
+                    format!("RunPod unreachable: {}", redact_secrets(&e.to_string(), &[key])),
                 ),
             }
         }
@@ -1065,7 +1065,7 @@ pub async fn fetch_provider_credits(
                 return base_info(
                     false,
                     "unsupported",
-                    "Pro zobrazení zůstatku přidejte balance_url a balance_path do JSON konfigurace.".into(),
+                    "Add balance_url and balance_path to config JSON to display credits.".into(),
                 );
             }
             match fetch_custom_http_balance(http, &cfg, secret, provider.allowed_host.as_deref()).await {
@@ -1075,7 +1075,7 @@ pub async fn fetch_provider_credits(
                     } else {
                         format!("{} {unit}", format_compact_number(amount))
                     };
-                    let mut info = base_info(true, "ok", format!("Zůstatek: {badge}"));
+                    let mut info = base_info(true, "ok", format!("Balance: {badge}"));
                     info.remaining = Some(amount);
                     info.unit = Some(unit);
                     info.badge_text = Some(badge);
@@ -1085,12 +1085,12 @@ pub async fn fetch_provider_credits(
             }
         }
         ProviderKind::LocalAcestep | ProviderKind::ComfyuiLocal | ProviderKind::LocalCli => {
-            base_info(false, "ok", "Lokální běh zdarma — bez kreditů.".into())
+            base_info(false, "ok", "Local free execution — no credits used.".into())
         }
         ProviderKind::FalAi | ProviderKind::Replicate | ProviderKind::GoogleLyria => base_info(
             false,
             "unsupported",
-            "Běžný API klíč tohoto poskytovatele nevrací zůstatek — použijte odkaz Billing.".into(),
+            "Standard API key does not expose wallet balance — use the Billing link.".into(),
         ),
     }
 }

@@ -206,7 +206,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
 
               <label className="block">
-                <span className="text-[11px] text-[#9AA3B2]">Název (EN)</span>
+                <span className="text-[11px] text-[#9AA3B2]">{lang === 'cs' ? 'Název (EN)' : 'Title (EN)'}</span>
                 <input
                   value={titleEn}
                   onChange={(e) => setTitleEn(e.target.value)}
@@ -215,7 +215,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </label>
 
               <label className="block">
-                <span className="text-[11px] text-[#9AA3B2]">Název (CS)</span>
+                <span className="text-[11px] text-[#9AA3B2]">{lang === 'cs' ? 'Název (CS)' : 'Title (CS)'}</span>
                 <input
                   value={titleCs}
                   onChange={(e) => setTitleCs(e.target.value)}
@@ -225,7 +225,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
               <div className="grid grid-cols-2 gap-2">
                 <label>
-                  <span className="text-[11px] text-[#9AA3B2]">Žánr</span>
+                  <span className="text-[11px] text-[#9AA3B2]">{lang === 'cs' ? 'Žánr' : 'Genre'}</span>
                   <select
                     value={genre}
                     onChange={(e) => setGenre(e.target.value)}
@@ -239,7 +239,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   </select>
                 </label>
                 <label>
-                  <span className="text-[11px] text-[#9AA3B2]">Nálada</span>
+                  <span className="text-[11px] text-[#9AA3B2]">{lang === 'cs' ? 'Nálada' : 'Mood'}</span>
                   <input
                     value={mood}
                     onChange={(e) => setMood(e.target.value)}
@@ -249,7 +249,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
 
               <label className="block">
-                <span className="text-[11px] text-[#9AA3B2]">Tagy</span>
+                <span className="text-[11px] text-[#9AA3B2]">{lang === 'cs' ? 'Tagy' : 'Tags'}</span>
                 <input
                   value={tagsText}
                   onChange={(e) => setTagsText(e.target.value)}
@@ -308,7 +308,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       onClick={async () => {
                         try {
                           const dst = await desktopApi.exportTakeCopy(take.id);
-                          setNotice(`Exportováno: ${dst}`);
+                          setNotice(lang === 'cs' ? `Exportováno: ${dst}` : `Exported: ${dst}`);
                         } catch (e) {
                           setNotice(e instanceof Error ? e.message : String(e));
                         }

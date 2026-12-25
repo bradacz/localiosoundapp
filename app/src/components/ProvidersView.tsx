@@ -39,17 +39,23 @@ interface ProvidersViewProps {
   onTestLlm: (id: string) => Promise<ConnectionTestResult>;
 }
 
-const PROVIDER_TEMPLATES: { kind: ProviderKind; label: string; group: string; defaultUrl: string; defaultModel: string }[] = [
-  { kind: 'runpod_serverless', label: 'Vlastní RunPod Serverless', group: 'BYOK Cloud', defaultUrl: 'https://api.runpod.ai', defaultModel: 'ace-step-1.5-xl-turbo' },
-  { kind: 'fal_ai', label: 'fal.ai', group: 'BYOK Cloud', defaultUrl: 'https://queue.fal.run', defaultModel: 'fal-ai/ace-step' },
-  { kind: 'replicate', label: 'Replicate', group: 'BYOK Cloud', defaultUrl: 'https://api.replicate.com', defaultModel: 'lucataco/ace-step' },
-  { kind: 'google_lyria', label: 'Google Vertex / Lyria', group: 'BYOK Cloud', defaultUrl: 'https://us-central1-aiplatform.googleapis.com', defaultModel: 'lyria-002' },
-  { kind: 'elevenlabs_music', label: 'ElevenLabs Music', group: 'BYOK Cloud', defaultUrl: 'https://api.elevenlabs.io/v1/music', defaultModel: 'eleven-music-v1' },
-  { kind: 'suno_gateway', label: 'Suno / Udio Gateway', group: 'BYOK Cloud', defaultUrl: 'https://api.example.com', defaultModel: 'suno-v4' },
-  { kind: 'local_acestep', label: 'Lokální ACE-Step (Mac MPS/MLX)', group: 'Lokální AI', defaultUrl: 'http://127.0.0.1:8000', defaultModel: 'ace-step-1.5-xl-turbo' },
-  { kind: 'comfyui_local', label: 'Lokální ComfyUI (WebSocket)', group: 'Lokální AI', defaultUrl: 'http://127.0.0.1:8188', defaultModel: 'comfyui-workflow' },
-  { kind: 'local_cli', label: 'Lokální CLI / Skript', group: 'Lokální AI', defaultUrl: '', defaultModel: 'local-script' },
-  { kind: 'custom_http', label: 'Univerzální Custom HTTP Adapter', group: 'Custom', defaultUrl: 'https://api.example.com/generate', defaultModel: 'custom-model' },
+const PROVIDER_TEMPLATES: {
+  kind: ProviderKind;
+  label: { cs: string; en: string };
+  group: { cs: string; en: string };
+  defaultUrl: string;
+  defaultModel: string;
+}[] = [
+  { kind: 'runpod_serverless', label: { cs: 'Vlastní RunPod Serverless', en: 'Custom RunPod Serverless' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://api.runpod.ai', defaultModel: 'ace-step-1.5-xl-turbo' },
+  { kind: 'fal_ai', label: { cs: 'fal.ai', en: 'fal.ai' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://queue.fal.run', defaultModel: 'fal-ai/ace-step' },
+  { kind: 'replicate', label: { cs: 'Replicate', en: 'Replicate' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://api.replicate.com', defaultModel: 'lucataco/ace-step' },
+  { kind: 'google_lyria', label: { cs: 'Google Vertex / Lyria', en: 'Google Vertex / Lyria' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://us-central1-aiplatform.googleapis.com', defaultModel: 'lyria-002' },
+  { kind: 'elevenlabs_music', label: { cs: 'ElevenLabs Music', en: 'ElevenLabs Music' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://api.elevenlabs.io/v1/music', defaultModel: 'eleven-music-v1' },
+  { kind: 'suno_gateway', label: { cs: 'Suno / Udio Gateway', en: 'Suno / Udio Gateway' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://api.example.com', defaultModel: 'suno-v4' },
+  { kind: 'local_acestep', label: { cs: 'Lokální ACE-Step (MPS/MLX/CUDA)', en: 'Local ACE-Step (MPS/MLX/CUDA)' }, group: { cs: 'Lokální AI', en: 'Local AI' }, defaultUrl: 'http://127.0.0.1:8000', defaultModel: 'ace-step-1.5-xl-turbo' },
+  { kind: 'comfyui_local', label: { cs: 'Lokální ComfyUI (WebSocket)', en: 'Local ComfyUI (WebSocket)' }, group: { cs: 'Lokální AI', en: 'Local AI' }, defaultUrl: 'http://127.0.0.1:8188', defaultModel: 'comfyui-workflow' },
+  { kind: 'local_cli', label: { cs: 'Lokální CLI / Skript', en: 'Local CLI / Script' }, group: { cs: 'Lokální AI', en: 'Local AI' }, defaultUrl: '', defaultModel: 'local-script' },
+  { kind: 'custom_http', label: { cs: 'Univerzální Custom HTTP Adapter', en: 'Universal Custom HTTP Adapter' }, group: { cs: 'Custom', en: 'Custom' }, defaultUrl: 'https://api.example.com/generate', defaultModel: 'custom-model' },
 ];
 
 const LLM_TEMPLATES: { kind: string; label: string; defaultUrl: string; defaultModel: string }[] = [
@@ -82,7 +88,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
   const [testResults, setTestResults] = useState<Record<string, ConnectionTestResult>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
   const [kind, setKind] = useState<ProviderKind>('runpod_serverless');
-  const [name, setName] = useState('Můj RunPod ACE-Step');
+  const [name, setName] = useState(lang === 'cs' ? 'Můj RunPod ACE-Step' : 'My RunPod ACE-Step');
   const [baseUrl, setBaseUrl] = useState('https://api.runpod.ai');
   const [modelId, setModelId] = useState('ace-step-1.5-xl-turbo');
   const [endpointId, setEndpointId] = useState('');
@@ -116,7 +122,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
     const tpl = PROVIDER_TEMPLATES.find((t) => t.kind === tplKind);
     setKind(tplKind);
     if (tpl) {
-      setName(tpl.label);
+      setName(tpl.label[lang]);
       setBaseUrl(tpl.defaultUrl);
       setModelId(tpl.defaultModel);
     }
@@ -325,7 +331,20 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                           <span className="flex items-center gap-1.5 flex-wrap">
                             <Coins className={`w-3.5 h-3.5 shrink-0 ${cred.status === 'error' ? 'text-rose-400' : cred.badge_text ? 'text-emerald-400' : 'text-[#687283]'}`} />
                             <span className={cred.status === 'error' ? 'text-rose-300' : cred.badge_text ? 'text-emerald-300 font-mono' : ''}>
-                              {cred.badge_text || cred.message}
+                              {cred.badge_text ||
+                                (cred.status === 'not_configured'
+                                  ? lang === 'cs'
+                                    ? 'Pro zobrazení kreditů připojte účet / API klíč.'
+                                    : 'Connect account / API key to view credits.'
+                                  : cred.status === 'unsupported'
+                                    ? lang === 'cs'
+                                      ? 'API klíč nevrací zůstatek — použijte Billing.'
+                                      : 'API key does not expose balance — see Billing.'
+                                    : cred.status === 'ok'
+                                      ? lang === 'cs'
+                                        ? 'Lokální běh zdarma — bez kreditů.'
+                                        : 'Local free run — no credits used.'
+                                      : cred.message)}
                             </span>
                             <span className="text-[10.5px] font-mono text-[#687283]">
                               · {cred.local_take_count} takes ({Math.round(cred.local_total_sec / 60)}m)
@@ -378,7 +397,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <label className="block">
-            <span className="text-[11px] text-[#9AA3B2]">Typ poskytovatele</span>
+            <span className="text-[11px] text-[#9AA3B2]">{lang === 'cs' ? 'Typ poskytovatele' : 'Provider type'}</span>
             <select
               value={kind}
               onChange={(e) => selectTemplate(e.target.value as ProviderKind)}
@@ -386,13 +405,13 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
             >
               {PROVIDER_TEMPLATES.map((tpl) => (
                 <option key={tpl.kind} value={tpl.kind}>
-                  [{tpl.group}] {tpl.label}
+                  [{tpl.group[lang]}] {tpl.label[lang]}
                 </option>
               ))}
             </select>
           </label>
           <label className="block">
-            <span className="text-[11px] text-[#9AA3B2]">Název</span>
+            <span className="text-[11px] text-[#9AA3B2]">{lang === 'cs' ? 'Název' : 'Name'}</span>
             <input
               value={name}
               onChange={(e) => setName(e.target.value)}
@@ -400,7 +419,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
             />
           </label>
           <label className="block">
-            <span className="text-[11px] text-[#9AA3B2]">Base URL / Cesta ke skriptu</span>
+            <span className="text-[11px] text-[#9AA3B2]">{lang === 'cs' ? 'Base URL / Cesta ke skriptu' : 'Base URL / Script path'}</span>
             <input
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
@@ -427,7 +446,9 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
             </label>
           )}
           <label className="block">
-            <span className="text-[11px] text-[#9AA3B2]">API Klíč (uloží se do OS Keychainu)</span>
+            <span className="text-[11px] text-[#9AA3B2]">
+              {lang === 'cs' ? 'API Klíč (uloží se do OS Keychainu)' : 'API Key (stored in OS Keychain)'}
+            </span>
             <input
               type="password"
               value={apiKey}
@@ -498,7 +519,10 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
       {/* Blueprint Import / Export */}
       <section className="bg-[#111318] border border-white/[0.08] rounded-xl p-5 space-y-2.5">
         <h2 className="text-[13.5px] font-semibold text-white flex items-center gap-2">
-          <Upload className="w-4 h-4 text-[#FF8A3D]" /> Provider Blueprint JSON (import/export bez klíčů)
+          <Upload className="w-4 h-4 text-[#FF8A3D]" />{' '}
+          {lang === 'cs'
+            ? 'Provider Blueprint JSON (import/export bez klíčů)'
+            : 'Provider Blueprint JSON (secret-free import/export)'}
         </h2>
         <textarea
           rows={4}
@@ -513,14 +537,18 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
           onClick={async () => {
             try {
               await onImportBlueprint(blueprintText);
-              setMsg('Blueprint byl úspěšně naimportován (v režimu private_library_only).');
+              notify(
+                lang === 'cs'
+                  ? 'Blueprint byl úspěšně naimportován (v režimu private_library_only).'
+                  : 'Blueprint imported successfully (private_library_only mode).',
+              );
             } catch (e) {
-              setMsg(e instanceof Error ? e.message : String(e));
+              notify(e instanceof Error ? e.message : String(e), 'error');
             }
           }}
           className="px-3.5 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/[0.12] disabled:opacity-40 text-[12px] text-white"
         >
-          Importovat Blueprint
+          {lang === 'cs' ? 'Importovat Blueprint' : 'Import Blueprint'}
         </button>
       </section>
 
@@ -588,7 +616,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
               </option>
             ))}
           </select>
-          <input value={llmName} onChange={(e) => setLlmName(e.target.value)} placeholder="Název" className="bg-[#090A0D] border border-white/[0.08] rounded px-2 py-1.5 text-[12px] text-white" />
+          <input value={llmName} onChange={(e) => setLlmName(e.target.value)} placeholder={lang === 'cs' ? 'Název' : 'Name'} className="bg-[#090A0D] border border-white/[0.08] rounded px-2 py-1.5 text-[12px] text-white" />
           <input value={llmUrl} onChange={(e) => setLlmUrl(e.target.value)} placeholder="Base URL" className="bg-[#090A0D] border border-white/[0.08] rounded px-2 py-1.5 text-[12px] font-mono text-white" />
           <input value={llmModel} onChange={(e) => setLlmModel(e.target.value)} placeholder="Model" className="bg-[#090A0D] border border-white/[0.08] rounded px-2 py-1.5 text-[12px] font-mono text-white" />
         </div>
@@ -597,7 +625,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
             type="password"
             value={llmKey}
             onChange={(e) => setLlmKey(e.target.value)}
-            placeholder="API klíč (volitelné pro lokální)"
+            placeholder={lang === 'cs' ? 'API klíč (volitelné pro lokální)' : 'API key (optional for local)'}
             className="flex-1 bg-[#090A0D] border border-white/[0.08] rounded px-2.5 py-1.5 text-[12px] font-mono text-white"
           />
           <button

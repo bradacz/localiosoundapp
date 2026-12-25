@@ -79,7 +79,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ lang, allTakes, onPlay
           {(
             [
               ['local', lang === 'cs' ? `Lokální (${allTakes.length})` : `Local (${allTakes.length})`],
-              ['approved', lang === 'cs' ? `Schválené (${allTakes.filter((t) => t.approved).length})` : `Approved`],
+              ['approved', lang === 'cs' ? `Vybrané (${allTakes.filter((t) => t.approved).length})` : `Kept (${allTakes.filter((t) => t.approved).length})`],
               ['cloud', 'Cloud Social Library'],
             ] as const
           ).map(([id, label]) => (
@@ -202,7 +202,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ lang, allTakes, onPlay
                 </div>
               </div>
               <div className="flex items-center gap-2 text-[11px] font-mono">
-                {t.approved && <span className="text-emerald-400">★ Approved</span>}
+                {t.approved && <span className="text-emerald-400">{lang === 'cs' ? '★ Vybráno' : '★ Kept'}</span>}
                 {t.published_track_id && <span className="text-sky-300">{t.review_status || 'Published'}</span>}
               </div>
             </div>

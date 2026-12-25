@@ -282,7 +282,7 @@ const previewState = {
     {
       id: 'prov_local_acestep',
       kind: 'local_acestep',
-      name: 'Lokální ACE-Step (Mac MPS/MLX)',
+      name: 'Local ACE-Step (MPS/MLX)',
       enabled: true,
       is_default: false,
       base_url: 'http://127.0.0.1:8000',
@@ -389,7 +389,7 @@ const previewState = {
     {
       id: 'llm_ollama_local',
       kind: 'ollama',
-      name: 'Ollama (Lokální)',
+      name: 'Ollama (Local)',
       enabled: true,
       is_default: true,
       base_url: 'http://127.0.0.1:11434',
@@ -648,7 +648,7 @@ export const desktopApi = {
       ok: true,
       latency_ms: 42,
       status_code: 200,
-      message: 'Preview režim: simulovaný test OK.',
+      message: 'Preview mode: simulated connection test OK.',
     })),
   getProviderCredits: (provider_id: string) =>
     call<ProviderCreditsInfo>('get_provider_credits', { provider_id }, () => {
@@ -661,15 +661,15 @@ export const desktopApi = {
           provider_id,
           supported: true,
           status: 'ok',
-          badge_text: '42 kr.',
+          badge_text: '42 cr.',
           remaining: 42,
           limit: null,
           unit: 'credits',
-          billing_url: 'https://localiosound.com/cs/ucet/',
+          billing_url: 'https://localiosound.com/account/',
           local_take_count: localTakes.length,
           local_total_sec: localSec,
           checked_at: now,
-          message: 'Pro · 42 kreditů k dispozici (preview)',
+          message: 'Pro · 42 credits available (preview)',
         };
       }
       if (prov?.kind === 'runpod_serverless') {
@@ -685,7 +685,7 @@ export const desktopApi = {
           local_take_count: localTakes.length,
           local_total_sec: localSec,
           checked_at: now,
-          message: 'Zůstatek RunPod: $12.40 (preview)',
+          message: 'RunPod balance: $12.40 (preview)',
         };
       }
       return {
@@ -700,7 +700,7 @@ export const desktopApi = {
         local_take_count: localTakes.length,
         local_total_sec: localSec,
         checked_at: now,
-        message: 'Lokální běh zdarma — bez kreditů.',
+        message: 'Local free run — no credits used.',
       };
     }),
   setProviderSecret: (id: string, secret: string) =>
@@ -755,7 +755,7 @@ export const desktopApi = {
       ok: true,
       latency_ms: 28,
       status_code: 200,
-      message: 'Preview režim: LLM připraven.',
+      message: 'Preview mode: LLM ready.',
     })),
 
   copilotEnhancePrompt: (args: {
