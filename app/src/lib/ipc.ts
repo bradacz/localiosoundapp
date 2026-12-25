@@ -13,6 +13,7 @@ import type {
   MyDesktopTrack,
   PkceStartInfo,
   ProjectPackResult,
+  ProviderCreditsInfo,
   ProviderKind,
   ProviderView,
   SecretStatus,
@@ -649,6 +650,59 @@ export const desktopApi = {
       status_code: 200,
       message: 'Preview režim: simulovaný test OK.',
     })),
+  getProviderCredits: (provider_id: string) =>
+    call<ProviderCreditsInfo>('get_provider_credits', { provider_id }, () => {
+      const localTakes = previewState.takes.filter((t) => t.provider_id === provider_id);
+      const localSec = localTakes.reduce((sum, t) => sum + t.duration_sec, 0);
+      const prov = previewState.providers.find((p) => p.id === provider_id);
+      const now = new Date().toISOString();
+      if (prov?.kind === 'localiosound_cloud') {
+        return {
+          provider_id,
+          supported: true,
+          status: 'ok',
+          badge_text: '42 kr.',
+          remaining: 42,
+          limit: null,
+          unit: 'credits',
+          billing_url: 'https://localiosound.com/cs/ucet/',
+          local_take_count: localTakes.length,
+          local_total_sec: localSec,
+          checked_at: now,
+          message: 'Pro · 42 kreditů k dispozici (preview)',
+        };
+      }
+      if (prov?.kind === 'runpod_serverless') {
+        return {
+          provider_id,
+          supported: true,
+          status: 'ok',
+          badge_text: '$12.40',
+          remaining: 12.4,
+          limit: null,
+          unit: 'USD',
+          billing_url: 'https://www.runpod.io/console/user/billing',
+          local_take_count: localTakes.length,
+          local_total_sec: localSec,
+          checked_at: now,
+          message: 'Zůstatek RunPod: $12.40 (preview)',
+        };
+      }
+      return {
+        provider_id,
+        supported: false,
+        status: 'ok',
+        badge_text: null,
+        remaining: null,
+        limit: null,
+        unit: null,
+        billing_url: null,
+        local_take_count: localTakes.length,
+        local_total_sec: localSec,
+        checked_at: now,
+        message: 'Lokální běh zdarma — bez kreditů.',
+      };
+    }),
   setProviderSecret: (id: string, secret: string) =>
     call<SecretStatus>('set_provider_secret', { id, secret }, () => ({
       configured: true,

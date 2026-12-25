@@ -285,6 +285,22 @@ pub struct ConnectionTestResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderCreditsInfo {
+    pub provider_id: String,
+    pub supported: bool,
+    pub status: String, // "ok" | "not_configured" | "unsupported" | "error"
+    pub badge_text: Option<String>,
+    pub remaining: Option<f64>,
+    pub limit: Option<f64>,
+    pub unit: Option<String>,
+    pub billing_url: Option<String>,
+    pub local_take_count: i64,
+    pub local_total_sec: i64,
+    pub checked_at: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderBlueprint {
     pub schema_version: u32,
     pub kind: ProviderKind,

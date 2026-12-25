@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { CheckCircle2, Cpu, Download, KeyRound, Pencil, Plus, Trash2, Upload, XCircle } from 'lucide-react';
-import type { ConnectionTestResult, LlmView, ProviderKind, ProviderView } from '../types';
+import { CheckCircle2, Coins, Cpu, Download, ExternalLink, KeyRound, Pencil, Plus, RefreshCw, Trash2, Upload, XCircle } from 'lucide-react';
+import type { ConnectionTestResult, LlmView, ProviderCreditsInfo, ProviderKind, ProviderView } from '../types';
 import type { Lang } from '../i18n/strings';
 
 interface ProvidersViewProps {
@@ -21,6 +21,10 @@ interface ProvidersViewProps {
   onDeleteProvider: (id: string) => Promise<void>;
   onDeleteProviderSecret: (id: string) => Promise<void>;
   onTestProvider: (id: string) => Promise<ConnectionTestResult>;
+  creditsByProvider?: Record<string, ProviderCreditsInfo>;
+  loadingCreditsId?: string | null;
+  onFetchCredits?: (id: string) => Promise<void>;
+  onOpenExternalUrl?: (url: string) => void;
   onExportBlueprint: (id: string) => Promise<string>;
   onImportBlueprint: (json: string) => Promise<void>;
   onSaveLlm: (input: {
@@ -65,6 +69,10 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
   onDeleteProvider,
   onDeleteProviderSecret,
   onTestProvider,
+  creditsByProvider = {},
+  loadingCreditsId = null,
+  onFetchCredits,
+  onOpenExternalUrl,
   onExportBlueprint,
   onImportBlueprint,
   onSaveLlm,
@@ -121,6 +129,9 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
             submit_url: 'https://api.example.com/generate',
             body_template: '{"prompt":"{{prompt}}","duration_sec":{{duration_sec}},"bpm":{{bpm}},"seed":{{seed}}}',
             audio_url_path: 'audio_url',
+            balance_url: 'https://api.example.com/balance',
+            balance_path: 'data.credits_remaining',
+            balance_unit: 'credits',
             is_local: false,
           },
           null,
@@ -294,6 +305,64 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                     </span>
                   </div>
                 )}
+
+                {(() => {
+                  const cred = creditsByProvider[p.id];
+                  const defaultBillingUrl: Record<string, string> = {
+                    localiosound_cloud: 'https://localiosound.com/cs/ucet/',
+                    runpod_serverless: 'https://www.runpod.io/console/user/billing',
+                    elevenlabs_music: 'https://elevenlabs.io/app/subscription',
+                    fal_ai: 'https://fal.ai/dashboard/billing',
+                    replicate: 'https://replicate.com/account/billing',
+                    google_lyria: 'https://console.cloud.google.com/billing',
+                  };
+                  const billingUrl = cred?.billing_url || defaultBillingUrl[p.kind] || null;
+                  const loading = loadingCreditsId === p.id;
+                  return (
+                    <div className="pt-2 border-t border-white/[0.06] flex items-center justify-between gap-2 flex-wrap">
+                      <div className="text-[11px] text-[#9AA3B2] min-w-0 flex-1">
+                        {cred ? (
+                          <span className="flex items-center gap-1.5 flex-wrap">
+                            <Coins className={`w-3.5 h-3.5 shrink-0 ${cred.status === 'error' ? 'text-rose-400' : cred.badge_text ? 'text-emerald-400' : 'text-[#687283]'}`} />
+                            <span className={cred.status === 'error' ? 'text-rose-300' : cred.badge_text ? 'text-emerald-300 font-mono' : ''}>
+                              {cred.badge_text || cred.message}
+                            </span>
+                            <span className="text-[10.5px] font-mono text-[#687283]">
+                              · {cred.local_take_count} takes ({Math.round(cred.local_total_sec / 60)}m)
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="text-[10.5px] text-[#687283]">
+                            {lang === 'cs' ? 'Kredity a lokální využití' : 'Credits & local usage'}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {onFetchCredits && (
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() => void onFetchCredits(p.id)}
+                            className="flex items-center gap-1 px-2 py-1 rounded bg-white/[0.05] hover:bg-white/[0.1] disabled:opacity-40 text-[10.5px] text-white"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+                            {lang === 'cs' ? 'Kredity' : 'Credits'}
+                          </button>
+                        )}
+                        {billingUrl && onOpenExternalUrl && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenExternalUrl(billingUrl)}
+                            className="flex items-center gap-1 px-2 py-1 rounded bg-white/[0.05] hover:bg-white/[0.1] text-[10.5px] text-[#9AA3B2] hover:text-white"
+                          >
+                            Billing
+                            <ExternalLink className="w-2.5 h-2.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             );
           })}

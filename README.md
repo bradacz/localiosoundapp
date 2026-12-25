@@ -124,7 +124,7 @@ flowchart LR
   end
 
   subgraph CORE["Native Backend — src-tauri/ (Tauri 2 + Rust)"]
-    CMD["67 Tauri IPC Commands<br/>(rename_all = snake_case)"]
+    CMD["68 Tauri IPC Commands<br/>(rename_all = snake_case)"]
     DB[("SQLite<br/>studio.db")]
     SEC["OS Keychain Vault<br/>(keyring v3)"]
     DSP["Pure-Rust Audio DSP & Style<br/>Chroma · Drift · EQ · Loop · Stems<br/>RIFF Art. 50 · SHA-256"]

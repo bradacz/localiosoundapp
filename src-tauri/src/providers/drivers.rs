@@ -1,10 +1,11 @@
 use crate::audio::{extend_wav_native, inpaint_wav_native, make_seamless_loop_wav, synthesize_demo_wav_styled};
 use crate::db::ProviderConfigRecord;
-use crate::providers::custom_http::{execute_custom_http, test_custom_http, CustomHttpConfig};
+use crate::providers::custom_http::{execute_custom_http, fetch_custom_http_balance, test_custom_http, CustomHttpConfig};
 use crate::providers::security::validate_provider_url;
-use crate::providers::types::{ConnectionTestResult, GenerateTrackOutput, GenerateTrackRequest, ProviderKind};
+use crate::providers::types::{ConnectionTestResult, GenerateTrackOutput, GenerateTrackRequest, ProviderCreditsInfo, ProviderKind};
 use crate::secrets::redact_secrets;
 use base64::Engine;
+use chrono::Utc;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -802,5 +803,278 @@ pub async fn execute_generation(
             )
             .await
         }
+    }
+}
+
+pub fn billing_url_for_kind(kind: &ProviderKind) -> Option<&'static str> {
+    match kind {
+        ProviderKind::LocaliosoundCloud => Some("https://localiosound.com/cs/ucet/"),
+        ProviderKind::RunpodServerless => Some("https://www.runpod.io/console/user/billing"),
+        ProviderKind::ElevenlabsMusic => Some("https://elevenlabs.io/app/subscription"),
+        ProviderKind::FalAi => Some("https://fal.ai/dashboard/billing"),
+        ProviderKind::Replicate => Some("https://replicate.com/account/billing"),
+        ProviderKind::GoogleLyria => Some("https://console.cloud.google.com/billing"),
+        _ => None,
+    }
+}
+
+pub fn parse_elevenlabs_subscription_json(v: &Value) -> Option<(f64, f64)> {
+    let used = v.get("character_count").and_then(|x| x.as_f64())?;
+    let limit = v.get("character_limit").and_then(|x| x.as_f64())?;
+    Some(((limit - used).max(0.0), limit.max(0.0)))
+}
+
+pub fn parse_runpod_balance_json(v: &Value) -> Option<f64> {
+    v.pointer("/data/myself/clientBalance")
+        .and_then(|x| x.as_f64())
+}
+
+pub fn format_compact_number(n: f64) -> String {
+    if n >= 1_000_000.0 {
+        format!("{:.1}M", n / 1_000_000.0)
+    } else if n >= 1_000.0 {
+        let k = n / 1_000.0;
+        if (k.fract()).abs() < 0.05 {
+            format!("{k:.0}k")
+        } else {
+            format!("{k:.1}k")
+        }
+    } else if n.fract().abs() < 0.005 {
+        format!("{n:.0}")
+    } else {
+        format!("{n:.2}")
+    }
+}
+
+pub async fn fetch_provider_credits(
+    http: &reqwest::Client,
+    provider: &ProviderConfigRecord,
+    secret: Option<&str>,
+    cloud_token: Option<&str>,
+    local_take_count: i64,
+    local_total_sec: i64,
+) -> ProviderCreditsInfo {
+    let checked_at = Utc::now().to_rfc3339();
+    let billing_url = billing_url_for_kind(&provider.kind).map(String::from);
+
+    let base_info = |supported: bool, status: &str, message: String| ProviderCreditsInfo {
+        provider_id: provider.id.clone(),
+        supported,
+        status: status.to_string(),
+        badge_text: None,
+        remaining: None,
+        limit: None,
+        unit: None,
+        billing_url: billing_url.clone(),
+        local_take_count,
+        local_total_sec,
+        checked_at: checked_at.clone(),
+        message,
+    };
+
+    match provider.kind {
+        ProviderKind::LocaliosoundCloud => {
+            let Some(token) = cloud_token.filter(|s| !s.trim().is_empty()) else {
+                return base_info(
+                    true,
+                    "not_configured",
+                    "Pro zobrazení kreditů se přihlaste v Nastavení.".into(),
+                );
+            };
+            let base = provider
+                .base_url
+                .as_deref()
+                .unwrap_or("https://localiosound.com")
+                .trim_end_matches('/');
+            let url = format!("{base}/api/v1/desktop/me");
+            match http
+                .get(&url)
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                    Ok(v) => {
+                        let bal = v["creditsBalance"].as_f64().unwrap_or(0.0);
+                        let plan_name = v["plan"]["name"].as_str().unwrap_or("Plan");
+                        let mut info = base_info(
+                            true,
+                            "ok",
+                            format!("{plan_name} · {} kreditů k dispozici", format_compact_number(bal)),
+                        );
+                        info.remaining = Some(bal);
+                        info.unit = Some("credits".into());
+                        info.badge_text = Some(format!("{} kr.", format_compact_number(bal)));
+                        info
+                    }
+                    Err(e) => base_info(true, "error", format!("Chyba čtení zůstatku: {e}")),
+                },
+                Ok(resp) => base_info(
+                    true,
+                    "error",
+                    format!("LocalioSound Cloud vrátil HTTP {}", resp.status().as_u16()),
+                ),
+                Err(e) => base_info(true, "error", format!("Nelze načíst kredity: {e}")),
+            }
+        }
+        ProviderKind::ElevenlabsMusic => {
+            let Some(key) = secret.filter(|s| !s.trim().is_empty()) else {
+                return base_info(
+                    true,
+                    "not_configured",
+                    "Chybí ElevenLabs API klíč v OS Keychainu.".into(),
+                );
+            };
+            match http
+                .get("https://api.elevenlabs.io/v1/user/subscription")
+                .header("xi-api-key", key)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                    Ok(v) => match parse_elevenlabs_subscription_json(&v) {
+                        Some((rem, limit)) => {
+                            let rem_fmt = format_compact_number(rem);
+                            let lim_fmt = format_compact_number(limit);
+                            let tier = v["tier"].as_str().unwrap_or("ElevenLabs");
+                            let mut info = base_info(
+                                true,
+                                "ok",
+                                format!("{tier} · zbývá {rem_fmt} / {lim_fmt} kreditů"),
+                            );
+                            info.remaining = Some(rem);
+                            info.limit = Some(limit);
+                            info.unit = Some("credits".into());
+                            info.badge_text = Some(format!("{rem_fmt} / {lim_fmt}"));
+                            info
+                        }
+                        None => base_info(
+                            true,
+                            "error",
+                            "ElevenLabs odpověď neobsahuje character_count/character_limit.".into(),
+                        ),
+                    },
+                    Err(e) => base_info(true, "error", format!("Chyba parsování ElevenLabs: {e}")),
+                },
+                Ok(resp) => base_info(
+                    true,
+                    "error",
+                    format!("ElevenLabs HTTP {} (zkontrolujte oprávnění user_read)", resp.status().as_u16()),
+                ),
+                Err(e) => base_info(
+                    true,
+                    "error",
+                    format!("ElevenLabs nedostupné: {}", redact_secrets(&e.to_string(), &[key])),
+                ),
+            }
+        }
+        ProviderKind::RunpodServerless => {
+            let Some(key) = secret.filter(|s| !s.trim().is_empty()) else {
+                return base_info(
+                    true,
+                    "not_configured",
+                    "Chybí RunPod API klíč v OS Keychainu.".into(),
+                );
+            };
+            match http
+                .post("https://api.runpod.io/graphql")
+                .bearer_auth(key)
+                .json(&json!({ "query": "query { myself { clientBalance currentSpendPerHr } }" }))
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                    Ok(v) => match parse_runpod_balance_json(&v) {
+                        Some(bal) => {
+                            let spend = v.pointer("/data/myself/currentSpendPerHr").and_then(|x| x.as_f64());
+                            let spend_note = spend
+                                .filter(|s| *s > 0.0)
+                                .map(|s| format!(" · aktuálně ${s:.2}/hod"))
+                                .unwrap_or_default();
+                            let mut info = base_info(
+                                true,
+                                "ok",
+                                format!("Zůstatek RunPod: ${bal:.2}{spend_note}"),
+                            );
+                            info.remaining = Some(bal);
+                            info.unit = Some("USD".into());
+                            info.badge_text = Some(format!("${bal:.2}"));
+                            info
+                        }
+                        None => base_info(
+                            true,
+                            "error",
+                            "RunPod odpověď neobsahuje clientBalance (ověřte API klíč).".into(),
+                        ),
+                    },
+                    Err(e) => base_info(true, "error", format!("Chyba parsování RunPod: {e}")),
+                },
+                Ok(resp) => base_info(true, "error", format!("RunPod HTTP {}", resp.status().as_u16())),
+                Err(e) => base_info(
+                    true,
+                    "error",
+                    format!("RunPod nedostupné: {}", redact_secrets(&e.to_string(), &[key])),
+                ),
+            }
+        }
+        ProviderKind::CustomHttp | ProviderKind::SunoGateway => {
+            let cfg: CustomHttpConfig = serde_json::from_str(&provider.config_json).unwrap_or_default();
+            if cfg.balance_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
+                || cfg.balance_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
+            {
+                return base_info(
+                    false,
+                    "unsupported",
+                    "Pro zobrazení zůstatku přidejte balance_url a balance_path do JSON konfigurace.".into(),
+                );
+            }
+            match fetch_custom_http_balance(http, &cfg, secret, provider.allowed_host.as_deref()).await {
+                Ok((amount, unit)) => {
+                    let badge = if unit.eq_ignore_ascii_case("USD") {
+                        format!("${amount:.2}")
+                    } else {
+                        format!("{} {unit}", format_compact_number(amount))
+                    };
+                    let mut info = base_info(true, "ok", format!("Zůstatek: {badge}"));
+                    info.remaining = Some(amount);
+                    info.unit = Some(unit);
+                    info.badge_text = Some(badge);
+                    info
+                }
+                Err(err) => base_info(true, "error", err),
+            }
+        }
+        ProviderKind::LocalAcestep | ProviderKind::ComfyuiLocal | ProviderKind::LocalCli => {
+            base_info(false, "ok", "Lokální běh zdarma — bez kreditů.".into())
+        }
+        ProviderKind::FalAi | ProviderKind::Replicate | ProviderKind::GoogleLyria => base_info(
+            false,
+            "unsupported",
+            "Běžný API klíč tohoto poskytovatele nevrací zůstatek — použijte odkaz Billing.".into(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_elevenlabs_and_runpod_balances() {
+        let el = json!({ "character_count": 11500, "character_limit": 30000 });
+        assert_eq!(parse_elevenlabs_subscription_json(&el), Some((18500.0, 30000.0)));
+        assert_eq!(format_compact_number(18500.0), "18.5k");
+        assert_eq!(format_compact_number(30000.0), "30k");
+
+        let rp = json!({ "data": { "myself": { "clientBalance": 12.345 } } });
+        assert_eq!(parse_runpod_balance_json(&rp), Some(12.345));
+
+        assert!(billing_url_for_kind(&ProviderKind::RunpodServerless).is_some());
+        assert!(billing_url_for_kind(&ProviderKind::ElevenlabsMusic).is_some());
+        assert!(billing_url_for_kind(&ProviderKind::FalAi).is_some());
+        assert!(billing_url_for_kind(&ProviderKind::LocalAcestep).is_none());
     }
 }

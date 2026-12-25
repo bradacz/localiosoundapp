@@ -27,7 +27,7 @@ localiosoundapp/
 │   ├── tauri.conf.json         # Base config (unsigned local builds work out of the box)
 │   ├── tauri.updater.conf.json # CI overlay enabling createUpdaterArtifacts: true
 │   └── src/
-│       ├── main.rs             # App bootstrap + 67 registered IPC commands
+│       ├── main.rs             # App bootstrap + 68 registered IPC commands
 │       ├── db.rs               # Local SQLite (studio.db) + forward-compatible migrations
 │       ├── secrets.rs          # Native OS Keychain (keyring v3) + write-through cache
 │       ├── audio.rs            # Pure-Rust DSP: loop, extend, inpaint, EQ, stems, QA
@@ -46,7 +46,7 @@ localiosoundapp/
 
 ---
 
-## 2. Tauri IPC Command Reference (67 Commands)
+## 2. Tauri IPC Command Reference (68 Commands)
 
 All multi-argument commands use `#[tauri::command(rename_all = "snake_case")]`.
 
@@ -55,7 +55,7 @@ All multi-argument commands use `#[tauri::command(rename_all = "snake_case")]`.
 | **Sessions & Takes** (9) | `list_sessions`, `create_session`, `update_session`, `delete_session`, `list_takes`, `generate_track`, `update_take`, `approve_take`, `delete_take` |
 | **Social Cuts** (3) | `create_social_cut`, `delete_cut`, `list_cuts` |
 | **Style DNA & Studio DSP** (10) | `get_session_style_dna`, `save_session_style_dna`, `extract_style_dna_from_take`, `pin_style_anchor`, `inpaint_take`, `extend_take`, `create_seamless_loop`, `apply_mastering_chain`, `separate_take_stems`, `export_project_sound_pack` |
-| **AI Music Providers** (8) | `list_providers`, `save_provider`, `delete_provider`, `test_provider`, `set_provider_secret`, `delete_provider_secret`, `export_provider_blueprint`, `import_provider_blueprint` |
+| **AI Music Providers** (9) | `list_providers`, `save_provider`, `delete_provider`, `test_provider`, `get_provider_credits`, `set_provider_secret`, `delete_provider_secret`, `export_provider_blueprint`, `import_provider_blueprint` |
 | **LLM Co-pilot** (7) | `list_llms`, `save_llm`, `delete_llm`, `test_llm`, `copilot_enhance_prompt`, `copilot_draft_lyrics`, `copilot_suggest_metadata` |
 | **Cloud Auth & Sync** (12) | `auth_begin_pkce`, `auth_exchange_code`, `auth_logout`, `account_me`, `get_cloud_url`, `open_external_url`, `list_desktop_devices`, `revoke_desktop_device_cmd`, `fetch_my_desktop_tracks_cmd`, `download_authed_audio`, `publish_track`, `retry_upload_item` |
 | **Library & Curator** (5) | `list_upload_queue`, `fetch_cloud_library_cmd`, `curator_list_queue`, `curator_review_track`, `curator_revoke_track` |
@@ -90,6 +90,7 @@ All subprocess invocations of `ffmpeg`, `ffprobe`, `powershell`, and `cmd` on Wi
 - **OAuth PKCE S256:** Optional cloud sign-in uses a random loopback port with strict `state` verification, `/favicon.ico` filtering, automatic window focus, and best-effort server-side device revocation on logout.
 - **Signed Auto-Updates (Ed25519):** Release builds compile in the Bunny.net HTTPS endpoint and public key (`LOCALIOSOUND_UPDATER_ENDPOINT`, `LOCALIOSOUND_UPDATER_PUBKEY`). `tauri-plugin-updater` cryptographically verifies every downloaded payload before installing and restarting.
 - **EU AI Act Art. 50 Metadata:** Generated WAV files carry RIFF provenance metadata and SHA-256 digests.
+- **Live Credits & Balance Display (`get_provider_credits`):** Fetches remaining credits directly in `TopBar` and `ProvidersView` for **LocalioSound Cloud** (`/api/v1/desktop/me`), **ElevenLabs** (`/v1/user/subscription`), **RunPod** GraphQL (`clientBalance`), and **Custom HTTP / Suno Gateway** (`balance_url`, `balance_path`, `balance_unit`), with automatic refresh after generation. Providers whose API keys do not expose billing balances display local SQLite usage stats (`takes` + minutes) and a quick **Billing ↗** link.
 
 ---
 

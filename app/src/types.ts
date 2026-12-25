@@ -107,6 +107,21 @@ export interface ProviderView {
   updated_at: string;
 }
 
+export interface ProviderCreditsInfo {
+  provider_id: string;
+  supported: boolean;
+  status: 'ok' | 'not_configured' | 'unsupported' | 'error' | string;
+  badge_text: string | null;
+  remaining: number | null;
+  limit: number | null;
+  unit: string | null;
+  billing_url: string | null;
+  local_take_count: number;
+  local_total_sec: number;
+  checked_at: string;
+  message: string;
+}
+
 export interface LlmView {
   id: string;
   kind: 'ollama' | 'lm_studio' | 'openai' | 'anthropic' | 'google_gemini' | 'openai_compatible' | string;

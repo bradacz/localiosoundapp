@@ -25,6 +25,9 @@ pub struct CustomHttpConfig {
     pub poll_interval_ms: Option<u64>,
     pub max_poll_attempts: Option<u32>,
     pub is_local: Option<bool>,
+    pub balance_url: Option<String>,
+    pub balance_path: Option<String>,
+    pub balance_unit: Option<String>,
 }
 
 pub fn render_template(template: &str, req: &GenerateTrackRequest, job_id: Option<&str>) -> String {
@@ -321,6 +324,57 @@ async fn extract_audio_from_json(
     })
 }
 
+pub fn extract_balance_value(root: &Value, path: &str) -> Option<f64> {
+    let val = extract_json_path(root, path)?;
+    val.as_f64()
+        .or_else(|| val.as_i64().map(|n| n as f64))
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+}
+
+pub async fn fetch_custom_http_balance(
+    http: &reqwest::Client,
+    cfg: &CustomHttpConfig,
+    secret: Option<&str>,
+    allowed_host: Option<&str>,
+) -> Result<(f64, String), String> {
+    let raw_url = cfg
+        .balance_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Chybí balance_url v konfiguraci providera.".to_string())?;
+    let path = cfg
+        .balance_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Chybí balance_path v konfiguraci providera.".to_string())?;
+    let valid_url = validate_provider_url(raw_url, cfg.is_local.unwrap_or(false), allowed_host)?;
+    let req = apply_auth(http.get(valid_url).timeout(Duration::from_secs(10)), cfg, secret);
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| {
+            secret
+                .map(|s| redact_secrets(&e.to_string(), &[s]))
+                .unwrap_or_else(|| e.to_string())
+        })?;
+    if !resp.status().is_success() {
+        return Err(format!("Balance endpoint vrátil HTTP {}", resp.status().as_u16()));
+    }
+    let body: Value = resp.json().await.map_err(|e| format!("Neplatný JSON z balance_url: {e}"))?;
+    let amount = extract_balance_value(&body, path)
+        .ok_or_else(|| format!("Pole '{path}' nebylo nalezeno nebo není číslo."))?;
+    let unit = cfg
+        .balance_unit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("credits")
+        .to_string();
+    Ok((amount, unit))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,5 +428,16 @@ mod tests {
             extract_json_path(&sample, "state").and_then(|v| v.as_str()),
             Some("completed")
         );
+    }
+
+    #[test]
+    fn extracts_balance_number_and_string() {
+        let sample = serde_json::json!({
+            "wallet": { "remaining": 128.5 },
+            "credits_str": "42"
+        });
+        assert_eq!(extract_balance_value(&sample, "wallet.remaining"), Some(128.5));
+        assert_eq!(extract_balance_value(&sample, "credits_str"), Some(42.0));
+        assert_eq!(extract_balance_value(&sample, "wallet.missing"), None);
     }
 }

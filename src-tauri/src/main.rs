@@ -14,10 +14,10 @@ use style::{compose_styled_prompt, compute_style_drift, extract_audio_fingerprin
 use chrono::Utc;
 use db::{LlmConfigRecord, ProviderConfigRecord, SessionRecord, StorageStats, StudioDb, TakeCutRecord, TakeRecord, UploadQueueRecord};
 use media::{check_media_tools as detect_media_tools, default_video_output_path, execute_offline_video_mix, export_take_copy as do_export_take_copy, pick_local_video_file, probe_video, reveal_in_finder as do_reveal_in_finder, trim_audio_with_ffmpeg, MediaToolsStatus, VideoMixCommandOptions, VideoMixResult, VideoProbeResult};
-use providers::drivers::{execute_generation, test_provider_connection};
+use providers::drivers::{execute_generation, fetch_provider_credits, test_provider_connection};
 use providers::llm::{draft_lyrics, enhance_prompt, suggest_metadata, test_llm_connection, SuggestedMetadata};
 use providers::security::build_safe_http_client;
-use providers::types::{default_capabilities, default_distribution_rights, provider_origin_tag, ConnectionTestResult, GenerateTrackRequest, ProviderBlueprint, ProviderKind};
+use providers::types::{default_capabilities, default_distribution_rights, provider_origin_tag, ConnectionTestResult, GenerateTrackRequest, ProviderBlueprint, ProviderCreditsInfo, ProviderKind};
 use secrets::{get_secret, llm_secret_key, provider_secret_key, secret_status, set_secret, delete_secret, SecretStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -619,6 +619,34 @@ async fn test_provider(state: State<'_, AppState>, id: String) -> Result<Connect
         .ok_or("Provider nenalezen.")?;
     let secret = get_secret(&provider_secret_key(&id)).ok().flatten();
     Ok(test_provider_connection(&state.http, &provider, secret.as_deref()).await)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn get_provider_credits(
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> Result<ProviderCreditsInfo, String> {
+    let (provider, local_take_count, local_total_sec) = {
+        let db = state.db.lock().map_err(|_| "DB lock")?;
+        let provider = db.get_provider(&provider_id)?.ok_or("Provider nenalezen.")?;
+        let (cnt, dur) = db.provider_usage_stats(&provider_id).unwrap_or((0, 0));
+        (provider, cnt, dur)
+    };
+    let secret = get_secret(&provider_secret_key(&provider_id)).ok().flatten();
+    let cloud_token = if matches!(provider.kind, ProviderKind::LocaliosoundCloud) {
+        get_valid_access_token(&state.http, &state.cloud_url).await.ok()
+    } else {
+        None
+    };
+    Ok(fetch_provider_credits(
+        &state.http,
+        &provider,
+        secret.as_deref(),
+        cloud_token.as_deref(),
+        local_take_count,
+        local_total_sec,
+    )
+    .await)
 }
 
 #[tauri::command]
@@ -1629,6 +1657,7 @@ fn main() {
             save_provider,
             delete_provider,
             test_provider,
+            get_provider_credits,
             set_provider_secret,
             delete_provider_secret,
             export_provider_blueprint,

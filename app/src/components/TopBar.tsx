@@ -1,8 +1,8 @@
 import React from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Command, Moon, PanelRightClose, PanelRightOpen, Sparkles, Sun } from 'lucide-react';
+import { Command, Moon, PanelRightClose, PanelRightOpen, RefreshCw, Sparkles, Sun } from 'lucide-react';
 import { isTauriRuntime } from '../lib/ipc';
-import type { ProviderView, SessionRecord } from '../types';
+import type { ProviderCreditsInfo, ProviderView, SessionRecord } from '../types';
 import { STRINGS, type Lang } from '../i18n/strings';
 
 interface TopBarProps {
@@ -15,6 +15,9 @@ interface TopBarProps {
   providers: ProviderView[];
   activeProviderId: string;
   onSelectProvider: (id: string) => void;
+  activeProviderCredits?: ProviderCreditsInfo | null;
+  loadingCredits?: boolean;
+  onRefreshCredits?: () => void;
   onOpenCommand: () => void;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
@@ -37,6 +40,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   providers,
   activeProviderId,
   onSelectProvider,
+  activeProviderCredits = null,
+  loadingCredits = false,
+  onRefreshCredits,
   onOpenCommand,
   inspectorOpen,
   onToggleInspector,
@@ -97,9 +103,34 @@ export const TopBar: React.FC<TopBarProps> = ({
               </option>
             ))}
           </select>
-          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#FF5A36]/15 text-[#FF8A3D] whitespace-nowrap">
-            {billingBadge(activeProvider, lang)}
-          </span>
+          <button
+            type="button"
+            onClick={() => onRefreshCredits?.()}
+            disabled={!onRefreshCredits || loadingCredits}
+            title={
+              activeProviderCredits
+                ? `${activeProviderCredits.message}${activeProviderCredits.local_take_count > 0 ? ` · ${activeProviderCredits.local_take_count} takes` : ''}`
+                : lang === 'cs'
+                  ? 'Obnovit kredity'
+                  : 'Refresh credits'
+            }
+            className={`text-[10px] font-mono px-1.5 py-0.5 rounded whitespace-nowrap flex items-center gap-1 transition ${
+              activeProviderCredits?.status === 'error'
+                ? 'bg-rose-500/15 text-rose-300'
+                : activeProviderCredits?.status === 'ok' && activeProviderCredits.badge_text
+                  ? 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                  : 'bg-[#FF5A36]/15 text-[#FF8A3D] hover:bg-[#FF5A36]/25'
+            }`}
+          >
+            <span>
+              {activeProviderCredits?.status === 'ok' && activeProviderCredits.badge_text
+                ? activeProviderCredits.badge_text
+                : billingBadge(activeProvider, lang)}
+            </span>
+            {onRefreshCredits && (
+              <RefreshCw className={`w-2.5 h-2.5 ${loadingCredits ? 'animate-spin' : 'opacity-70'}`} />
+            )}
+          </button>
         </div>
 
         {/* Theme Toggle */}

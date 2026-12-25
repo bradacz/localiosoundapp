@@ -946,6 +946,16 @@ impl StudioDb {
         Ok(self.list_providers()?.into_iter().find(|p| p.id == id))
     }
 
+    pub fn provider_usage_stats(&self, provider_id: &str) -> Result<(i64, i64), String> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(duration_sec), 0) FROM takes WHERE provider_id = ?1",
+                params![provider_id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .map_err(|e| e.to_string())
+    }
+
     pub fn save_provider(&self, p: &ProviderConfigRecord) -> Result<(), String> {
         let kind_str = serde_json::to_value(&p.kind)
             .ok()

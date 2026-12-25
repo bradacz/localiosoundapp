@@ -22,6 +22,7 @@ import type {
   CuratorQueueItem,
   LlmView,
   NavSection,
+  ProviderCreditsInfo,
   ProviderView,
   SessionRecord,
   SessionStyleDna,
@@ -99,6 +100,8 @@ export const App: React.FC = () => {
   const [updateProgress, setUpdateProgress] = useState<AppUpdateProgressEvent | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [creditsByProvider, setCreditsByProvider] = useState<Record<string, ProviderCreditsInfo>>({});
+  const [loadingCreditsId, setLoadingCreditsId] = useState<string | null>(null);
 
   const [prompt, setPrompt] = useState('');
   const [forkTake, setForkTake] = useState<TakeRecord | null>(null);
@@ -158,6 +161,24 @@ export const App: React.FC = () => {
       setCuratorItems([]);
     }
   }, []);
+
+  const refreshProviderCredits = useCallback(async (providerId: string) => {
+    if (!providerId) return;
+    setLoadingCreditsId(providerId);
+    try {
+      const info = await desktopApi.getProviderCredits(providerId);
+      setCreditsByProvider((prev) => ({ ...prev, [providerId]: info }));
+    } catch {
+      /* ignore silent credit fetch errors */
+    } finally {
+      setLoadingCreditsId((cur) => (cur === providerId ? null : cur));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!activeProviderId) return;
+    void refreshProviderCredits(activeProviderId);
+  }, [activeProviderId, account?.user.id, refreshProviderCredits]);
 
   useEffect(() => {
     void refreshCore();
@@ -444,6 +465,8 @@ export const App: React.FC = () => {
       }
       setForkTake(null);
       await refreshCore();
+      void refreshProviderCredits(activeProviderId);
+      if (activeProvider?.kind === 'localiosound_cloud') void refreshAccount();
       window.setTimeout(() => streamEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
@@ -498,6 +521,8 @@ export const App: React.FC = () => {
         }
       }
       await refreshCore();
+      void refreshProviderCredits(activeProviderId);
+      if (activeProvider?.kind === 'localiosound_cloud') void refreshAccount();
       showToast(
         lang === 'cs'
           ? `Motif Pack vygenerován (${roles.length} skladeb).`
@@ -636,6 +661,9 @@ export const App: React.FC = () => {
             setActiveProviderId(id);
             if (activeSessionId) void desktopApi.updateSession({ id: activeSessionId, active_provider_id: id });
           }}
+          activeProviderCredits={creditsByProvider[activeProviderId] ?? null}
+          loadingCredits={loadingCreditsId === activeProviderId}
+          onRefreshCredits={() => void refreshProviderCredits(activeProviderId)}
           onOpenCommand={() => setCommandOpen(true)}
           inspectorOpen={inspectorOpen}
           onToggleInspector={() => setInspectorOpen((o) => !o)}
@@ -876,6 +904,10 @@ export const App: React.FC = () => {
                 await refreshCore();
               }}
               onTestProvider={(id) => desktopApi.testProvider(id)}
+              creditsByProvider={creditsByProvider}
+              loadingCreditsId={loadingCreditsId}
+              onFetchCredits={refreshProviderCredits}
+              onOpenExternalUrl={(url) => void desktopApi.openExternalUrl(url)}
               onExportBlueprint={(id) => desktopApi.exportBlueprint(id)}
               onImportBlueprint={async (json) => {
                 await desktopApi.importBlueprint(json);
