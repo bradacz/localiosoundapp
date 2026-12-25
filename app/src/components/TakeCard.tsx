@@ -235,7 +235,7 @@ export const TakeCard: React.FC<TakeCardProps> = ({
             <button
               type="button"
               onClick={() => void desktopApi.revealInFinder(take.file_path!)}
-              title="Finder"
+              title={lang === 'cs' ? 'Zobrazit ve složce' : 'Show in folder'}
               className="p-1 rounded bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.07] text-[#9AA3B2] hover:text-white transition"
             >
               <FolderOpen className="w-3 h-3" />

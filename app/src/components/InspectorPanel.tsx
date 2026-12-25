@@ -72,6 +72,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [attestLicense, setAttestLicense] = useState(false);
   const [cutDuration, setCutDuration] = useState(30);
   const [cutStart, setCutStart] = useState(0);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [inpaintStart, setInpaintStart] = useState(2);
   const [inpaintEnd, setInpaintEnd] = useState(8);
   const [inpaintPrompt, setInpaintPrompt] = useState('');
@@ -94,6 +95,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     setTagsText(take.tags.join(', '));
     setVoiceoverSafe(take.voiceover_safe);
     setCutStart(0);
+    setConfirmDelete(false);
     setCutDuration(Math.min(30, take.duration_sec));
     setInpaintStart(Math.min(2, Math.max(0, take.duration_sec - 2)));
     setInpaintEnd(Math.min(take.duration_sec, Math.max(4, Math.round(take.duration_sec * 0.45))));
@@ -294,7 +296,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <>
                     <button
                       type="button"
-                      title={lang === 'cs' ? 'Zobrazit ve Finderu' : 'Reveal in Finder'}
+                      title={lang === 'cs' ? 'Zobrazit ve složce' : 'Show in folder'}
                       onClick={() => void desktopApi.revealInFinder(take.file_path!)}
                       className="px-2 py-1.5 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[#9AA3B2] hover:text-white"
                     >
@@ -317,17 +319,36 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     </button>
                   </>
                 )}
-                <button
-                  type="button"
-                  title={lang === 'cs' ? 'Smazat pokus' : 'Delete take'}
-                  onClick={async () => {
-                    if (!confirm(lang === 'cs' ? 'Smazat tento lokální pokus?' : 'Delete this local take?')) return;
-                    await onDeleteTake(take.id);
-                  }}
-                  className="px-2 py-1.5 rounded-md bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-rose-300"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+                {confirmDelete ? (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setConfirmDelete(false);
+                        await onDeleteTake(take.id);
+                      }}
+                      className="px-2 py-1.5 rounded-md bg-rose-500/25 hover:bg-rose-500/35 border border-rose-500/50 text-[11px] font-medium text-rose-200"
+                    >
+                      {lang === 'cs' ? 'Smazat?' : 'Delete?'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(false)}
+                      className="px-1.5 py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-[#9AA3B2]"
+                    >
+                      ×
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    title={lang === 'cs' ? 'Smazat pokus' : 'Delete take'}
+                    onClick={() => setConfirmDelete(true)}
+                    className="px-2 py-1.5 rounded-md bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-rose-300"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
             </section>
 
@@ -846,7 +867,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                               type="button"
                               onClick={() => void desktopApi.revealInFinder(st.file_path)}
                               className="p-1 rounded bg-white/[0.06] text-[#9AA3B2] hover:text-white"
-                              title="Finder"
+                              title={lang === 'cs' ? 'Zobrazit ve složce' : 'Show in folder'}
                             >
                               <FolderOpen className="w-2.5 h-2.5" />
                             </button>

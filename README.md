@@ -12,7 +12,7 @@ Generate music with your own AI models or cloud keys, lock project-wide **Style 
 [![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-native-111827)](#prerequisites)
 [![EU AI Act](https://img.shields.io/badge/EU%20AI%20Act-Art.%2050%20metadata-10B981)](#compliance--security)
 
-[Features](#-features) · [Screenshots](#-screenshots) · [Architecture](#-architecture) · [AI Providers](#-ai-engine-hub-11-providers--6-co-pilot-llms) · [Video Mix (FFmpeg)](#-offline-video-mix-ffmpeg) · [Quick Start](#-quick-start) · [Shortcuts](#-keyboard-shortcuts) · [Český souhrn](#-český-souhrn)
+[Features](#-features) · [Screenshots](#-screenshots) · [Architecture](ARCHITECTURE.md) · [AI Providers](#-ai-engine-hub-11-providers--6-co-pilot-llms) · [Video Mix (FFmpeg)](#-offline-video-mix-ffmpeg) · [Quick Start](#-quick-start) · [Releasing](RELEASING.md) · [Český souhrn](#-český-souhrn)
 
 <br />
 
@@ -124,7 +124,7 @@ flowchart LR
   end
 
   subgraph CORE["Native Backend — src-tauri/ (Tauri 2 + Rust)"]
-    CMD["64 Tauri IPC Commands<br/>(rename_all = snake_case)"]
+    CMD["67 Tauri IPC Commands<br/>(rename_all = snake_case)"]
     DB[("SQLite<br/>studio.db")]
     SEC["OS Keychain Vault<br/>(keyring v3)"]
     DSP["Pure-Rust Audio DSP & Style<br/>Chroma · Drift · EQ · Loop · Stems<br/>RIFF Art. 50 · SHA-256"]
@@ -231,7 +231,7 @@ Automated cross-platform releases are published to **Bunny.net Storage + Pull Zo
 - **Windows**: `.msi` & `.exe` (NSIS, `x86_64-pc-windows-msvc`)
 - **Linux**: `.AppImage` & `.deb` (`x86_64-unknown-linux-gnu`)
 
-See **[RELEASING.md](RELEASING.md)** for Bunny.net Storage setup, Ed25519 key generation, and required GitHub Variables/Secrets.
+See **[RELEASING.md](RELEASING.md)** for the live Bunny.net configuration (`https://releases.localiosound.com`), Ed25519 signing keys, and GitHub Variables/Secrets. Full architecture, IPC command list, and cross-platform matrix are documented in **[ARCHITECTURE.md](ARCHITECTURE.md)**.
 
 ---
 

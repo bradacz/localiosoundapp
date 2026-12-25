@@ -2,9 +2,17 @@
 
 LocalioSound Studio distributes cross-platform installers and signed **Tauri 2 in-app auto-updates** directly from **Bunny.net Storage + Pull Zone CDN**.
 
+### Live Production Infrastructure (Configured)
+- **GitHub Repository:** `https://github.com/bradacz/localiosoundapp` (`PUBLIC` — free GitHub Actions for macOS, Windows, and Linux)
+- **Storage Zone:** `localiosound-releases` (region `DE` / Frankfurt, host `storage.bunnycdn.com`)
+- **Pull Zone CDN:** `localiosound-releases.b-cdn.net`
+- **Custom Domain:** `https://releases.localiosound.com` (Cloudflare DNS-only `CNAME`, Bunny Free Let's Encrypt SSL + Force SSL enabled)
+- **GitHub Variables & Secrets:** all configured (`BUNNY_CDN_URL`, `BUNNY_STORAGE_ZONE`, `BUNNY_STORAGE_HOST`, `TAURI_UPDATER_PUBKEY`, `BUNNY_STORAGE_ACCESS_KEY`, `BUNNY_API_KEY`, `TAURI_SIGNING_PRIVATE_KEY`)
+- **Signing Key Backup:** private key stored locally at `~/.tauri/localiosound.key` (`0600`) — keep a secure offline backup!
+
 ---
 
-## 1. Bunny.net Storage & Pull Zone Setup
+## 1. Bunny.net Storage & Pull Zone Setup (Reference)
 
 1. Create a **Storage Zone** in Bunny.net (e.g., `localiosound-releases`), choosing your primary region (e.g., Frankfurt `DE` → host `storage.bunnycdn.com`, or region-specific host like `ny.storage.bunnycdn.com`).
 2. Create a **Pull Zone** linked to that Storage Zone.

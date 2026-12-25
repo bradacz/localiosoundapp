@@ -86,7 +86,7 @@ export const VideoMixPanel: React.FC<VideoMixPanelProps> = ({
       const path = await desktopApi.pickLocalVideo();
       if (!path) return;
       setVideoPath(path);
-      setVideoName(path.split('/').pop() || path);
+      setVideoName(path.split(/[\\/]/).pop() || path);
       const url = mediaUrlFromPath(path);
       setVideoUrl(url);
       if (tools?.ffprobe_found) {
@@ -165,9 +165,17 @@ export const VideoMixPanel: React.FC<VideoMixPanelProps> = ({
           <>
             <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
             <span>
-              {lang === 'cs'
-                ? 'FFmpeg nenalezen (pro export: brew install ffmpeg)'
-                : 'FFmpeg not found (run: brew install ffmpeg)'}
+              {(() => {
+                const cmd =
+                  tools?.platform === 'windows'
+                    ? 'winget install Gyan.FFmpeg'
+                    : tools?.platform === 'linux'
+                      ? 'sudo apt install ffmpeg'
+                      : 'brew install ffmpeg';
+                return lang === 'cs'
+                  ? `FFmpeg nenalezen (pro export: ${cmd})`
+                  : `FFmpeg not found (run: ${cmd})`;
+              })()}
             </span>
           </>
         )}
@@ -186,7 +194,7 @@ export const VideoMixPanel: React.FC<VideoMixPanelProps> = ({
               onClick={() => void handleNativePick()}
               className="px-2.5 py-1 rounded-md bg-[#FF5A36]/20 hover:bg-[#FF5A36]/30 border border-[#FF5A36]/40 text-[11px] font-medium text-[#FF8A3D]"
             >
-              {lang === 'cs' ? 'Vybrat z Macu…' : 'Choose file…'}
+              {lang === 'cs' ? 'Vybrat video…' : 'Choose video…'}
             </button>
           )}
           <label className="px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-[#C4CBD6] cursor-pointer">
@@ -399,7 +407,7 @@ export const VideoMixPanel: React.FC<VideoMixPanelProps> = ({
             className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-white/[0.08] hover:bg-white/[0.14] text-[11.5px] text-white"
           >
             <FolderOpen className="w-3.5 h-3.5" />
-            {lang === 'cs' ? 'Zobrazit ve Finderu' : 'Reveal in Finder'}
+            {lang === 'cs' ? 'Zobrazit ve složce' : 'Show in folder'}
           </button>
         </div>
       )}

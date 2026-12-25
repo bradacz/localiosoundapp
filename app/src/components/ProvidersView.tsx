@@ -48,6 +48,15 @@ const PROVIDER_TEMPLATES: { kind: ProviderKind; label: string; group: string; de
   { kind: 'custom_http', label: 'Univerzální Custom HTTP Adapter', group: 'Custom', defaultUrl: 'https://api.example.com/generate', defaultModel: 'custom-model' },
 ];
 
+const LLM_TEMPLATES: { kind: string; label: string; defaultUrl: string; defaultModel: string }[] = [
+  { kind: 'ollama', label: 'Ollama (Local)', defaultUrl: 'http://127.0.0.1:11434', defaultModel: 'qwen2.5:7b' },
+  { kind: 'lm_studio', label: 'LM Studio (Local)', defaultUrl: 'http://127.0.0.1:1234', defaultModel: 'local-model' },
+  { kind: 'openai', label: 'OpenAI', defaultUrl: 'https://api.openai.com', defaultModel: 'gpt-4.1-mini' },
+  { kind: 'anthropic', label: 'Anthropic', defaultUrl: 'https://api.anthropic.com', defaultModel: 'claude-3-5-sonnet-latest' },
+  { kind: 'google_gemini', label: 'Google Gemini', defaultUrl: 'https://generativelanguage.googleapis.com', defaultModel: 'gemini-2.5-flash' },
+  { kind: 'openai_compatible', label: 'OpenAI-compatible', defaultUrl: 'https://api.openai.com', defaultModel: 'gpt-4.1-mini' },
+];
+
 export const ProvidersView: React.FC<ProvidersViewProps> = ({
   lang,
   providers,
@@ -78,6 +87,22 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
   const [llmModel, setLlmModel] = useState('qwen2.5:7b');
   const [llmKey, setLlmKey] = useState('');
   const [msg, setMsg] = useState<string | null>(null);
+  const [msgType, setMsgType] = useState<'info' | 'error'>('info');
+
+  const notify = (text: string, type: 'info' | 'error' = 'info') => {
+    setMsg(text);
+    setMsgType(type);
+  };
+
+  const selectLlmTemplate = (nextKind: string) => {
+    const tpl = LLM_TEMPLATES.find((t) => t.kind === nextKind);
+    setLlmKind(nextKind);
+    if (tpl) {
+      setLlmName(tpl.label);
+      setLlmUrl(tpl.defaultUrl);
+      setLlmModel(tpl.defaultModel);
+    }
+  };
 
   const selectTemplate = (tplKind: ProviderKind) => {
     const tpl = PROVIDER_TEMPLATES.find((t) => t.kind === tplKind);
@@ -116,13 +141,19 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
         </h1>
         <p className="text-[13px] text-[#9AA3B2] mt-1">
           {lang === 'cs'
-            ? 'Všechny API klíče se ukládají výhradně do zabezpečeného OS Keychainu (macOS Keychain) a nikdy neopouští počítač směrem na LocalioSound.'
-            : 'All API keys are stored exclusively in the OS Keychain and never sent to LocalioSound servers.'}
+            ? 'Všechny API klíče se ukládají výhradně do zabezpečeného OS Keychainu (macOS Keychain / Windows Credential Manager / Linux Secret Service) a nikdy neopouští počítač směrem na LocalioSound.'
+            : 'All API keys are stored exclusively in your native OS keychain (macOS Keychain / Windows Credential Manager / Linux Secret Service) and never sent to LocalioSound servers.'}
         </p>
       </header>
 
       {msg && (
-        <div className="px-3.5 py-2 rounded-lg bg-[#FF5A36]/12 border border-[#FF5A36]/30 text-[12.5px] text-[#FF8A3D]">
+        <div
+          className={`px-3.5 py-2 rounded-lg border text-[12.5px] ${
+            msgType === 'error'
+              ? 'bg-rose-500/12 border-rose-500/30 text-rose-300'
+              : 'bg-[#FF5A36]/12 border-[#FF5A36]/30 text-[#FF8A3D]'
+          }`}
+        >
           {msg}
         </div>
       )}
@@ -192,8 +223,12 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                       <button
                         type="button"
                         onClick={async () => {
-                          await onDeleteProviderSecret(p.id);
-                          setMsg(lang === 'cs' ? 'API klíč byl smazán z Keychainu.' : 'API key deleted from Keychain.');
+                          try {
+                            await onDeleteProviderSecret(p.id);
+                            notify(lang === 'cs' ? 'API klíč byl smazán z Keychainu.' : 'API key deleted from Keychain.');
+                          } catch (e) {
+                            notify(e instanceof Error ? e.message : String(e), 'error');
+                          }
                         }}
                         className="px-1.5 py-1 rounded bg-amber-500/10 hover:bg-amber-500/20 text-[10.5px] text-amber-300"
                         title={lang === 'cs' ? 'Smazat API klíč' : 'Delete API key'}
@@ -204,8 +239,12 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                     <button
                       type="button"
                       onClick={async () => {
-                        const r = await onTestProvider(p.id);
-                        setTestResults((prev) => ({ ...prev, [p.id]: r }));
+                        try {
+                          const r = await onTestProvider(p.id);
+                          setTestResults((prev) => ({ ...prev, [p.id]: r }));
+                        } catch (e) {
+                          notify(e instanceof Error ? e.message : String(e), 'error');
+                        }
                       }}
                       className="px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.1] text-[11px] text-white"
                     >
@@ -214,9 +253,13 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                     <button
                       type="button"
                       onClick={async () => {
-                        const json = await onExportBlueprint(p.id);
-                        setBlueprintText(json);
-                        setMsg('Blueprint JSON zobrazen níže (bez tajných klíčů).');
+                        try {
+                          const json = await onExportBlueprint(p.id);
+                          setBlueprintText(json);
+                          notify(lang === 'cs' ? 'Blueprint JSON zobrazen níže (bez tajných klíčů).' : 'Blueprint JSON shown below (secrets excluded).');
+                        } catch (e) {
+                          notify(e instanceof Error ? e.message : String(e), 'error');
+                        }
                       }}
                       className="p-1 rounded bg-white/[0.05] hover:bg-white/[0.1] text-[#9AA3B2]"
                       title="Export Blueprint"
@@ -226,7 +269,14 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                     {p.id !== 'prov_localiosound_cloud' && (
                       <button
                         type="button"
-                        onClick={() => void onDeleteProvider(p.id)}
+                        onClick={async () => {
+                          try {
+                            await onDeleteProvider(p.id);
+                            notify(lang === 'cs' ? `Poskytovatel '${p.name}' odstraněn.` : `Provider '${p.name}' removed.`);
+                          } catch (e) {
+                            notify(e instanceof Error ? e.message : String(e), 'error');
+                          }
+                        }}
                         className="p-1 rounded bg-rose-500/10 hover:bg-rose-500/20 text-rose-300"
                         title="Remove"
                       >
@@ -337,19 +387,23 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
           <button
             type="button"
             onClick={async () => {
-              await onSaveProvider({
-                id: editingId ?? undefined,
-                kind,
-                name,
-                base_url: baseUrl || null,
-                model_id: modelId || null,
-                endpoint_id: endpointId || null,
-                config_json: configJson,
-                api_key: apiKey || undefined,
-              });
-              setApiKey('');
-              setEditingId(null);
-              setMsg(`Poskytovatel '${name}' byl uložen.`);
+              try {
+                await onSaveProvider({
+                  id: editingId ?? undefined,
+                  kind,
+                  name,
+                  base_url: baseUrl || null,
+                  model_id: modelId || null,
+                  endpoint_id: endpointId || null,
+                  config_json: configJson,
+                  api_key: apiKey || undefined,
+                });
+                setApiKey('');
+                setEditingId(null);
+                notify(lang === 'cs' ? `Poskytovatel '${name}' byl uložen.` : `Provider '${name}' saved.`);
+              } catch (e) {
+                notify(e instanceof Error ? e.message : String(e), 'error');
+              }
             }}
             className="px-4 py-2 rounded-lg bg-gradient-to-r from-[#FF5A36] to-[#FF8A3D] text-[12.5px] font-semibold text-white"
           >
@@ -427,8 +481,12 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                 <button
                   type="button"
                   onClick={async () => {
-                    const r = await onTestLlm(l.id);
-                    setTestResults((prev) => ({ ...prev, [l.id]: r }));
+                    try {
+                      const r = await onTestLlm(l.id);
+                      setTestResults((prev) => ({ ...prev, [l.id]: r }));
+                    } catch (e) {
+                      notify(e instanceof Error ? e.message : String(e), 'error');
+                    }
                   }}
                   className="px-2 py-1 rounded bg-white/[0.06] text-[11px] text-white"
                 >
@@ -436,7 +494,14 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => void onDeleteLlm(l.id)}
+                  onClick={async () => {
+                    try {
+                      await onDeleteLlm(l.id);
+                      notify(lang === 'cs' ? `LLM '${l.name}' odstraněno.` : `LLM '${l.name}' removed.`);
+                    } catch (e) {
+                      notify(e instanceof Error ? e.message : String(e), 'error');
+                    }
+                  }}
                   className="p-1 rounded bg-rose-500/10 text-rose-300"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -447,13 +512,12 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-4 gap-2 pt-2 border-t border-white/[0.06]">
-          <select value={llmKind} onChange={(e) => setLlmKind(e.target.value)} className="bg-[#090A0D] border border-white/[0.08] rounded px-2 py-1.5 text-[12px] text-white">
-            <option value="ollama">Ollama (Local)</option>
-            <option value="lm_studio">LM Studio (Local)</option>
-            <option value="openai">OpenAI</option>
-            <option value="anthropic">Anthropic</option>
-            <option value="google_gemini">Google Gemini</option>
-            <option value="openai_compatible">OpenAI-compatible</option>
+          <select value={llmKind} onChange={(e) => selectLlmTemplate(e.target.value)} className="bg-[#090A0D] border border-white/[0.08] rounded px-2 py-1.5 text-[12px] text-white">
+            {LLM_TEMPLATES.map((tpl) => (
+              <option key={tpl.kind} value={tpl.kind}>
+                {tpl.label}
+              </option>
+            ))}
           </select>
           <input value={llmName} onChange={(e) => setLlmName(e.target.value)} placeholder="Název" className="bg-[#090A0D] border border-white/[0.08] rounded px-2 py-1.5 text-[12px] text-white" />
           <input value={llmUrl} onChange={(e) => setLlmUrl(e.target.value)} placeholder="Base URL" className="bg-[#090A0D] border border-white/[0.08] rounded px-2 py-1.5 text-[12px] font-mono text-white" />
@@ -470,13 +534,17 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
           <button
             type="button"
             onClick={async () => {
-              await onSaveLlm({ kind: llmKind, name: llmName, base_url: llmUrl, model_id: llmModel, api_key: llmKey || undefined, is_default: true });
-              setLlmKey('');
-              setMsg(`LLM '${llmName}' uloženo.`);
+              try {
+                await onSaveLlm({ kind: llmKind, name: llmName, base_url: llmUrl, model_id: llmModel, api_key: llmKey || undefined, is_default: true });
+                setLlmKey('');
+                notify(lang === 'cs' ? `LLM '${llmName}' uloženo.` : `LLM '${llmName}' saved.`);
+              } catch (e) {
+                notify(e instanceof Error ? e.message : String(e), 'error');
+              }
             }}
             className="px-3.5 py-1.5 rounded bg-white/[0.08] hover:bg-white/[0.14] text-[12px] font-medium text-white"
           >
-            Přidat LLM
+            {lang === 'cs' ? 'Přidat LLM' : 'Add LLM'}
           </button>
         </div>
       </section>

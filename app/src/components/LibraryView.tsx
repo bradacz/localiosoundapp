@@ -39,12 +39,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ lang, allTakes, onPlay
 
   const loadCloud = async () => {
     setLoading(true);
+    setCloudError(null);
     try {
       const res = await desktopApi.fetchCloudLibrary({
         duration_bucket: bucket === 'all' ? undefined : bucket,
         q: query || undefined,
       });
       setCloudItems(res.items || []);
+    } catch (e) {
+      setCloudError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
     }
@@ -100,6 +103,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ lang, allTakes, onPlay
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && source === 'cloud') void loadCloud();
+            }}
             placeholder={lang === 'cs' ? 'Hledat název, žánr, náladu…' : 'Search title, genre, mood…'}
             className="w-full bg-[#111318] border border-white/[0.08] rounded-lg pl-9 pr-3 py-2 text-[12.5px] text-white placeholder-[#687283] focus:outline-none focus:border-[#FF5A36]/60"
           />

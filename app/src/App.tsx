@@ -61,8 +61,18 @@ function readStoredTheme(): ThemeMode {
   return 'dark';
 }
 
+function readStoredLang(): Lang {
+  try {
+    const val = localStorage.getItem('ls.lang');
+    if (val === 'en' || val === 'cs') return val;
+  } catch {
+    /* ignore */
+  }
+  return 'cs';
+}
+
 export const App: React.FC = () => {
-  const [lang, setLang] = useState<Lang>('cs');
+  const [lang, setLang] = useState<Lang>(readStoredLang);
   const [themeMode, setThemeMode] = useState<ThemeMode>(readStoredTheme);
   const [resolvedTheme, setResolvedTheme] = useState<'dark' | 'light'>(() =>
     typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light' ? 'light' : 'dark',
@@ -152,8 +162,29 @@ export const App: React.FC = () => {
   useEffect(() => {
     void refreshCore();
     void refreshAccount();
+    void desktopApi
+      .getAppSetting('lang')
+      .then((raw) => {
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (parsed === 'cs' || parsed === 'en') setLang(parsed);
+      })
+      .catch(() => {
+        /* ignore */
+      });
     return audioEngine.subscribe(setTransport);
   }, [refreshCore, refreshAccount]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ls.lang', lang);
+    } catch {
+      /* ignore */
+    }
+    void desktopApi.setAppSetting('lang', JSON.stringify(lang)).catch(() => {
+      /* ignore */
+    });
+  }, [lang]);
 
   useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: light)');
@@ -529,7 +560,15 @@ export const App: React.FC = () => {
             : 'Switch to light mode',
       action: () => setThemeMode(resolvedTheme === 'light' ? 'dark' : 'light'),
     },
-    { id: 'toggle-lang', label: `Přepnout jazyk (${lang === 'cs' ? 'EN' : 'CS'})`, action: () => setLang((l) => (l === 'cs' ? 'en' : 'cs')) },
+    {
+      id: 'check-updates',
+      label: lang === 'cs' ? 'Zkontrolovat aktualizace' : 'Check for updates',
+      hint: 'Bunny.net',
+      action: () => {
+        void handleCheckUpdate();
+      },
+    },
+    { id: 'toggle-lang', label: lang === 'cs' ? 'Přepnout jazyk (EN)' : 'Switch language (CS)', action: () => setLang((l) => (l === 'cs' ? 'en' : 'cs')) },
     { id: 'toggle-play', label: 'Play / Pause', hint: 'Space', action: () => audioEngine.toggle() },
   ];
 
@@ -555,6 +594,23 @@ export const App: React.FC = () => {
               setActiveSessionId(s.id);
               setSection('studio');
             });
+        }}
+        onRenameSession={async (id, title) => {
+          await desktopApi.updateSession({ id, title });
+          await refreshCore();
+        }}
+        onDeleteSession={async (id) => {
+          await desktopApi.deleteSession(id);
+          const remaining = sessions.filter((s) => s.id !== id);
+          if (remaining.length > 0) {
+            if (activeSessionId === id) setActiveSessionId(remaining[0].id);
+            await refreshCore();
+          } else {
+            const fresh = await desktopApi.createSession('Session 1', '', activeProviderId);
+            await refreshCore();
+            setActiveSessionId(fresh.id);
+          }
+          setSelectedTakeId(null);
         }}
         account={account}
         hasUpdate={Boolean(updateInfo?.available)}

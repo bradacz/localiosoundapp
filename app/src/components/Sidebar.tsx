@@ -1,14 +1,18 @@
 import React, { useState } from 'react';
 import {
   AudioWaveform,
+  Check,
   Cpu,
   FolderPlus,
   Library,
+  Pencil,
   Search,
   Settings,
+  Trash2,
   UploadCloud,
   User,
   UserCheck,
+  X,
 } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { isTauriRuntime } from '../lib/ipc';
@@ -23,6 +27,8 @@ interface SidebarProps {
   activeSessionId: string | null;
   onSelectSession: (id: string) => void;
   onNewSession: () => void;
+  onRenameSession?: (id: string, title: string) => Promise<void>;
+  onDeleteSession?: (id: string) => Promise<void>;
   account: AccountOverview | null;
   onQuickSignIn: () => void;
   queueCount: number;
@@ -37,6 +43,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   activeSessionId,
   onSelectSession,
   onNewSession,
+  onRenameSession,
+  onDeleteSession,
   account,
   onQuickSignIn,
   queueCount,
@@ -44,6 +52,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const t = STRINGS[lang];
   const [search, setSearch] = useState('');
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const filteredSessions = sessions.filter((s) =>
     s.title.toLowerCase().includes(search.trim().toLowerCase()),
   );
@@ -143,28 +154,134 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="flex-1 overflow-y-auto space-y-0.5 pb-2">
           {filteredSessions.map((s) => {
             const active = section === 'studio' && activeSessionId === s.id;
+            const isEditing = editingId === s.id;
+            const isConfirmingDelete = confirmDeleteId === s.id;
             return (
-              <button
+              <div
                 key={s.id}
-                type="button"
-                onClick={() => {
-                  onSelectSession(s.id);
-                  onSection('studio');
-                }}
-                className={`w-full text-left px-2.5 py-2 rounded-lg transition border ${
+                className={`group rounded-lg transition border px-2.5 py-2 ${
                   active
                     ? 'bg-white/[0.06] border-white/[0.12] text-white'
                     : 'border-transparent text-[#9AA3B2] hover:bg-white/[0.03] hover:text-white'
                 }`}
               >
-                <div className="text-[12.5px] font-medium truncate">{s.title}</div>
-                <div className="text-[10.5px] font-mono text-[#687283] mt-0.5 flex items-center gap-2">
-                  <span>{s.take_count} takes</span>
-                  {s.approved_count > 0 && (
-                    <span className="text-emerald-400">★ {s.approved_count}</span>
-                  )}
-                </div>
-              </button>
+                {isEditing ? (
+                  <div className="flex items-center gap-1">
+                    <input
+                      autoFocus
+                      value={editingTitle}
+                      onChange={(e) => setEditingTitle(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && editingTitle.trim() && onRenameSession) {
+                          void onRenameSession(s.id, editingTitle.trim());
+                          setEditingId(null);
+                        } else if (e.key === 'Escape') {
+                          setEditingId(null);
+                        }
+                      }}
+                      className="flex-1 min-w-0 bg-[#090A0D] border border-[#FF5A36]/60 rounded px-1.5 py-0.5 text-[12px] text-white focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      title={lang === 'cs' ? 'Uložit' : 'Save'}
+                      onClick={() => {
+                        if (editingTitle.trim() && onRenameSession) {
+                          void onRenameSession(s.id, editingTitle.trim());
+                        }
+                        setEditingId(null);
+                      }}
+                      className="p-0.5 rounded text-emerald-400 hover:bg-emerald-500/15"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      title={lang === 'cs' ? 'Zrušit' : 'Cancel'}
+                      onClick={() => setEditingId(null)}
+                      className="p-0.5 rounded text-[#687283] hover:text-white"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex items-start justify-between gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectSession(s.id);
+                        onSection('studio');
+                      }}
+                      className="flex-1 min-w-0 text-left"
+                    >
+                      <div className="text-[12.5px] font-medium truncate">{s.title}</div>
+                      <div className="text-[10.5px] font-mono text-[#687283] mt-0.5 flex items-center gap-2">
+                        <span>{s.take_count} takes</span>
+                        {s.approved_count > 0 && (
+                          <span className="text-emerald-400">★ {s.approved_count}</span>
+                        )}
+                      </div>
+                    </button>
+                    {(onRenameSession || onDeleteSession) && (
+                      <div className={`flex items-center gap-0.5 shrink-0 ${isConfirmingDelete ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'} transition-opacity`}>
+                        {isConfirmingDelete ? (
+                          <>
+                            <button
+                              type="button"
+                              title={lang === 'cs' ? 'Potvrdit smazání' : 'Confirm delete'}
+                              onClick={() => {
+                                setConfirmDeleteId(null);
+                                if (onDeleteSession) void onDeleteSession(s.id);
+                              }}
+                              className="p-1 rounded text-rose-400 bg-rose-500/15 hover:bg-rose-500/25"
+                            >
+                              <Check className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              title={lang === 'cs' ? 'Zrušit' : 'Cancel'}
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="p-1 rounded text-[#9AA3B2] hover:text-white"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            {onRenameSession && (
+                              <button
+                                type="button"
+                                title={lang === 'cs' ? 'Přejmenovat session' : 'Rename session'}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDeleteId(null);
+                                  setEditingId(s.id);
+                                  setEditingTitle(s.title);
+                                }}
+                                className="p-1 rounded text-[#687283] hover:text-white hover:bg-white/[0.08]"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                            )}
+                            {onDeleteSession && (
+                              <button
+                                type="button"
+                                title={lang === 'cs' ? 'Smazat session' : 'Delete session'}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDeleteId(s.id);
+                                }}
+                                className="p-1 rounded text-[#687283] hover:text-rose-400 hover:bg-rose-500/10"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             );
           })}
         </div>

@@ -7,6 +7,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+fn quiet_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaToolsStatus {
     pub ffmpeg_found: bool,
@@ -104,7 +116,7 @@ fn resolve_binary(name: &str, custom_path: Option<&str>) -> Option<PathBuf> {
         if !is_bare && !candidate.exists() {
             continue;
         }
-        if let Ok(out) = Command::new(&candidate).arg("-version").output() {
+        if let Ok(out) = quiet_command(&candidate).arg("-version").output() {
             if out.status.success() {
                 return Some(candidate);
             }
@@ -117,7 +129,7 @@ pub fn check_media_tools(custom_ffmpeg: Option<&str>, custom_ffprobe: Option<&st
     let ffmpeg = resolve_binary("ffmpeg", custom_ffmpeg);
     let ffprobe = resolve_binary("ffprobe", custom_ffprobe);
     let version = ffmpeg.as_ref().and_then(|bin| {
-        let out = Command::new(bin).arg("-version").output().ok()?;
+        let out = quiet_command(bin).arg("-version").output().ok()?;
         let line = String::from_utf8_lossy(&out.stdout)
             .lines()
             .next()
@@ -153,7 +165,7 @@ pub fn probe_video(ffprobe_path: &Path, video_path: &Path) -> Result<VideoProbeR
         return Err("Zdrojové video nebylo nalezeno.".to_string());
     }
     let meta = fs::metadata(video_path).map_err(|e| format!("Cannot read video metadata: {e}"))?;
-    let out = Command::new(ffprobe_path)
+    let out = quiet_command(ffprobe_path)
         .args(["-v", "error", "-show_format", "-show_streams", "-of", "json"])
         .arg(video_path)
         .output()
@@ -373,7 +385,7 @@ pub fn execute_offline_video_mix(
 
     let start = Instant::now();
     let args = build_video_mix_args(&opts);
-    let out = Command::new(ffmpeg_bin)
+    let out = quiet_command(ffmpeg_bin)
         .args(&args)
         .output()
         .map_err(|e| format!("Chyba spuštění FFmpeg: {e}"))?;
@@ -472,11 +484,8 @@ pub fn pick_local_video_file() -> Result<Option<String>, String> {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Select video for offline mix'; $d.Filter = 'Video files (*.mp4;*.mov;*.mkv;*.webm;*.m4v)|*.mp4;*.mov;*.mkv;*.webm;*.m4v|All files (*.*)|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
-        let out = Command::new("powershell")
-            .creation_flags(CREATE_NO_WINDOW)
+        let out = quiet_command("powershell")
             .args(["-NoProfile", "-STA", "-Command", script])
             .output()
             .map_err(|e| format!("Cannot open file picker: {e}"))?;
@@ -588,7 +597,7 @@ pub fn trim_audio_with_ffmpeg(
         fo = fade_out_sec.clamp(0.0, dur * 0.5)
     );
     let comment = format!("ai_generated_audio=true;model={model_revision};standard=eu-ai-act-art50;cut={cut_id}");
-    let out = Command::new(ffmpeg_path)
+    let out = quiet_command(ffmpeg_path)
         .args(["-y", "-nostdin", "-loglevel", "error", "-i"])
         .arg(source_path)
         .args(["-af", &filter, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", "-metadata", &format!("comment={comment}")])
@@ -610,7 +619,7 @@ pub fn transcode_for_library_upload(
     take_id: &str,
 ) -> Result<(), String> {
     let comment = format!("ai_generated_audio=true;model={model_revision};standard=eu-ai-act-art50;take={take_id}");
-    let flac_out = Command::new(ffmpeg_path)
+    let flac_out = quiet_command(ffmpeg_path)
         .args(["-y", "-nostdin", "-loglevel", "error", "-i"])
         .arg(source_path)
         .args([
@@ -624,7 +633,7 @@ pub fn transcode_for_library_upload(
         return Err(format!("FFmpeg FLAC error: {}", String::from_utf8_lossy(&flac_out.stderr)));
     }
 
-    let opus_out = Command::new(ffmpeg_path)
+    let opus_out = quiet_command(ffmpeg_path)
         .args(["-y", "-nostdin", "-loglevel", "error", "-i"])
         .arg(source_path)
         .args(["-ar", "48000", "-ac", "2", "-c:a", "libopus", "-b:a", "128k"])

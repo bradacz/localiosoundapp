@@ -899,6 +899,24 @@ export const desktopApi = {
     voiceover_pocket: boolean;
   }) => call<ProjectPackResult>('export_project_sound_pack', args),
 
+  // App Settings & Persistence
+  getAppSetting: (key: string) =>
+    call<string | null>('get_app_setting', { key }, () => {
+      try {
+        return localStorage.getItem(`ls.setting.${key}`);
+      } catch {
+        return null;
+      }
+    }),
+  setAppSetting: (key: string, value_json: string) =>
+    call<void>('set_app_setting', { key, value_json }, () => {
+      try {
+        localStorage.setItem(`ls.setting.${key}`, value_json);
+      } catch {
+        /* ignore */
+      }
+    }),
+
   // App Auto-Updater (Bunny.net Storage / CDN)
   getAppUpdateInfo: () =>
     call<AppUpdateCheckResult>('get_app_update_info', undefined, () => ({
@@ -909,7 +927,7 @@ export const desktopApi = {
       version: null,
       pub_date: null,
       notes: null,
-      message: 'Browser preview režim — aktualizace běží v desktopové aplikaci.',
+      message: 'Browser preview mode — auto-updates run in the native desktop app.',
     })),
   checkAppUpdate: () =>
     call<AppUpdateCheckResult>('check_app_update', undefined, () => ({
@@ -920,7 +938,7 @@ export const desktopApi = {
       version: null,
       pub_date: null,
       notes: null,
-      message: 'Browser preview režim — aktualizace běží v desktopové aplikaci.',
+      message: 'Browser preview mode — auto-updates run in the native desktop app.',
     })),
   installAppUpdate: () => call<string>('install_app_update'),
   onAppUpdateProgress: async (

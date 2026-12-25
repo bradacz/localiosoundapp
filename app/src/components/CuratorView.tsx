@@ -15,7 +15,7 @@ interface CuratorViewProps {
 }
 
 export const CuratorView: React.FC<CuratorViewProps> = ({ lang, items, onRefresh, onReview, embedded = false }) => {
-  const [note, setNote] = useState('');
+  const [notesById, setNotesById] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [playingId, setPlayingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -128,8 +128,10 @@ export const CuratorView: React.FC<CuratorViewProps> = ({ lang, items, onRefresh
 
             <div className="flex items-center gap-2">
               <input
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
+                value={notesById[item.id] ?? ''}
+                onChange={(e) =>
+                  setNotesById((prev) => ({ ...prev, [item.id]: e.target.value }))
+                }
                 placeholder={lang === 'cs' ? 'Poznámka / důvod zamítnutí…' : 'Review note / rejection reason…'}
                 className="flex-1 bg-[#090A0D] border border-white/[0.08] rounded-md px-2.5 py-1.5 text-[12px] text-white"
               />
@@ -139,15 +141,21 @@ export const CuratorView: React.FC<CuratorViewProps> = ({ lang, items, onRefresh
                 onClick={async () => {
                   setBusyId(item.id);
                   try {
-                    await onReview(item.id, 'approve', note);
-                    setNote('');
+                    await onReview(item.id, 'approve', notesById[item.id] ?? '');
+                    setNotesById((prev) => {
+                      const next = { ...prev };
+                      delete next[item.id];
+                      return next;
+                    });
+                  } catch (e) {
+                    setError(e instanceof Error ? e.message : String(e));
                   } finally {
                     setBusyId(null);
                   }
                 }}
                 className="flex items-center gap-1 px-3 py-1.5 rounded-md bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-[12px] font-medium text-emerald-300"
               >
-                <Check className="w-3.5 h-3.5" /> Schválit
+                <Check className="w-3.5 h-3.5" /> {lang === 'cs' ? 'Schválit' : 'Approve'}
               </button>
               <button
                 type="button"
@@ -155,15 +163,21 @@ export const CuratorView: React.FC<CuratorViewProps> = ({ lang, items, onRefresh
                 onClick={async () => {
                   setBusyId(item.id);
                   try {
-                    await onReview(item.id, 'reject', note);
-                    setNote('');
+                    await onReview(item.id, 'reject', notesById[item.id] ?? '');
+                    setNotesById((prev) => {
+                      const next = { ...prev };
+                      delete next[item.id];
+                      return next;
+                    });
+                  } catch (e) {
+                    setError(e instanceof Error ? e.message : String(e));
                   } finally {
                     setBusyId(null);
                   }
                 }}
                 className="flex items-center gap-1 px-3 py-1.5 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-[12px] font-medium text-rose-300"
               >
-                <X className="w-3.5 h-3.5" /> Zamítnout
+                <X className="w-3.5 h-3.5" /> {lang === 'cs' ? 'Zamítnout' : 'Reject'}
               </button>
             </div>
           </div>
