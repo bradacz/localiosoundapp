@@ -470,9 +470,65 @@ pub fn pick_local_video_file() -> Result<Option<String>, String> {
         }
         return Ok(Some(path));
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     {
-        Ok(None)
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Select video for offline mix'; $d.Filter = 'Video files (*.mp4;*.mov;*.mkv;*.webm;*.m4v)|*.mp4;*.mov;*.mkv;*.webm;*.m4v|All files (*.*)|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
+        let out = Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+            .map_err(|e| format!("Cannot open file picker: {e}"))?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(path));
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let zenity_res = Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--title=Select video for offline mix",
+                "--file-filter=Video files | *.mp4 *.mov *.mkv *.webm *.m4v",
+            ])
+            .output();
+        match zenity_res {
+            Ok(out) => {
+                if !out.status.success() {
+                    return Ok(None);
+                }
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok(if path.is_empty() { None } else { Some(path) });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let kdialog_res = Command::new("kdialog")
+                    .args([
+                        "--getopenfilename",
+                        ".",
+                        "*.mp4 *.mov *.mkv *.webm *.m4v|Video files",
+                    ])
+                    .output();
+                match kdialog_res {
+                    Ok(out) => {
+                        if !out.status.success() {
+                            return Ok(None);
+                        }
+                        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        return Ok(if path.is_empty() { None } else { Some(path) });
+                    }
+                    Err(_) => {
+                        return Err(
+                            "No native file dialog found (install zenity or kdialog, or paste the video file path manually)."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            Err(e) => return Err(format!("Cannot open file picker: {e}")),
+        }
     }
 }
 

@@ -67,18 +67,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside className="w-[244px] shrink-0 bg-[#0D0F14] border-r border-white/[0.07] flex flex-col h-full">
       {/* macOS overlay traffic lights spacer (draggable) */}
-      <div
-        className="h-10 shrink-0 select-none"
-        data-tauri-drag-region
-        onMouseDown={(e) => {
-          if (!isTauriRuntime() || e.button !== 0) return;
-          if (e.detail === 2) {
-            void getCurrentWindow().toggleMaximize();
-          } else {
-            void getCurrentWindow().startDragging();
-          }
-        }}
-      />
+      {typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent) ? (
+        <div
+          className="h-10 shrink-0 select-none"
+          data-tauri-drag-region
+          onMouseDown={(e) => {
+            if (!isTauriRuntime() || e.button !== 0) return;
+            if (e.detail === 2) {
+              void getCurrentWindow().toggleMaximize();
+            } else {
+              void getCurrentWindow().startDragging();
+            }
+          }}
+        />
+      ) : (
+        <div className="h-2 shrink-0" />
+      )}
 
       {/* Main Navigation */}
       <nav className="px-2.5 py-2 space-y-0.5">
