@@ -5,7 +5,10 @@
 LocalioSound Studio is designed as a **local-first** desktop application:
 
 - **OS Keychain Vault:** Provider API keys, LLM keys, and optional cloud tokens are stored exclusively via native OS keystores (`keyring` v3: macOS Keychain, Windows Credential Manager, Linux Secret Service) under the `com.localiolabs.localiosound` service identifier. Raw secrets are never exposed to the JavaScript/WebView layer and are redacted from error messages.
-- **SSRF Guardrails:** Every outbound request made by AI provider drivers and LLM Co-pilots passes through `src-tauri/src/providers/security.rs::validate_provider_url`. Local/loopback hosts are restricted to explicitly local engines (`local_acestep`, `comfyui_local`, `ollama`, `lm_studio`).
+- **SSRF & Same-Origin Guardrails:** Every outbound request made by AI provider drivers and LLM Co-pilots passes through `src-tauri/src/providers/security.rs::validate_provider_url`, blocking private/loopback/link-local/CGNAT IPv4, unique-local/link-local/IPv4-mapped IPv6, embedded URL credentials, and mismatched hosts. Account Bearer tokens are restricted strictly to the configured cloud origin (`validate_same_origin_url`), and URL path identifiers are validated via `validate_path_segment`.
+- **No Shell Injection / Strict CSP:** External browser URLs are parsed and validated (`https://` or local loopback `http://`) and launched without a shell on Windows (`rundll32.exe url.dll,FileProtocolHandler`). WebView CSP enforces `script-src 'self'` with zero inline scripts.
+- **API Key Hygiene:** Google Gemini keys are sent exclusively via the `x-goog-api-key` header (never in query strings), and provider/LLM HTTP errors redact secrets before surfacing to the UI.
+- **Signed Auto-Updates (Ed25519):** Updates downloaded from Bunny.net CDN are cryptographically verified by `tauri-plugin-updater` before installation.
 - **PKCE S256 Sign-In:** Optional cloud authentication uses OAuth PKCE S256 with a local loopback listener that rejects invalid `state` parameters, ignores `/favicon.ico`, and attempts best-effort server-side device revocation upon sign-out.
 - **No Remote Telemetry for Local Sessions:** Local SQLite data (`studio.db`), audio takes, and Style DNA remain on your device unless you explicitly choose to upload an eligible track to LocalioSound Cloud.
 

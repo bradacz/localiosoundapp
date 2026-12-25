@@ -106,6 +106,9 @@ pub fn ensure_wav_ai_act_metadata(wav_bytes: &[u8], model_revision: &str, job_id
         return wav_bytes.to_vec();
     }
     let icmt = build_icmt_chunk(model_revision, job_id);
+    if wav_bytes.len().saturating_add(icmt.len()) > (u32::MAX as usize) {
+        return wav_bytes.to_vec();
+    }
     let mut updated = Vec::with_capacity(wav_bytes.len() + icmt.len());
     updated.extend_from_slice(wav_bytes);
     updated.extend_from_slice(&icmt);
@@ -151,7 +154,11 @@ fn parse_wav_pcm(wav_bytes: &[u8]) -> Option<WavPcmView<'_>> {
             data = Some(&wav_bytes[start..end]);
             break;
         }
-        offset = start + size + (size % 2);
+        let next = start.saturating_add(size).saturating_add(size % 2);
+        if next <= offset {
+            break;
+        }
+        offset = next;
     }
 
     let data = data?;
@@ -1112,5 +1119,15 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_wav_pcm_handles_malformed_huge_chunk_size_without_panic() {
+        let mut bad = vec![0u8; 64];
+        bad[0..4].copy_from_slice(b"RIFF");
+        bad[8..12].copy_from_slice(b"WAVE");
+        bad[12..16].copy_from_slice(b"JUNK");
+        bad[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_wav_pcm(&bad).is_none());
     }
 }

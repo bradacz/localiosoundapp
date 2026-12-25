@@ -1,7 +1,7 @@
 use crate::audio::{extend_wav_native, inpaint_wav_native, make_seamless_loop_wav, synthesize_demo_wav_styled};
 use crate::db::ProviderConfigRecord;
 use crate::providers::custom_http::{execute_custom_http, fetch_custom_http_balance, test_custom_http, CustomHttpConfig};
-use crate::providers::security::validate_provider_url;
+use crate::providers::security::{validate_path_segment, validate_provider_url, validate_same_origin_url};
 use crate::providers::types::{ConnectionTestResult, GenerateTrackOutput, GenerateTrackRequest, ProviderCreditsInfo, ProviderKind};
 use crate::secrets::redact_secrets;
 use base64::Engine;
@@ -401,11 +401,13 @@ pub async fn execute_generation(
             }
         }
         ProviderKind::LocaliosoundCloud => {
-            let token = cloud_token.ok_or_else(|| "Přihlaste se prosím k účtu LocalioSound.".to_string())?;
-            let base = provider.base_url.as_deref().unwrap_or("https://localiosound.com").trim_end_matches('/');
+            let token = cloud_token.ok_or_else(|| "Please sign in to your LocalioSound account.".to_string())?;
+            let raw_base = provider.base_url.as_deref().unwrap_or("https://localiosound.com").trim_end_matches('/');
+            let base_url = validate_provider_url(raw_base, false, provider.allowed_host.as_deref())?;
+            let submit_url = validate_same_origin_url(base_url.as_str(), "/api/v1/music/generations")?;
             let idemp = format!("desk_{}", Uuid::new_v4());
             let submit = http
-                .post(format!("{base}/api/v1/music/generations"))
+                .post(submit_url)
                 .bearer_auth(token)
                 .header("Idempotency-Key", idemp)
                 .json(&json!({
@@ -429,15 +431,20 @@ pub async fn execute_generation(
                 return Err(format_http_error("LocalioSound Cloud", submit, &[token]).await);
             }
             let submitted: Value = submit.json().await.map_err(|e| e.to_string())?;
-            let job_id = submitted["jobId"]
-                .as_str()
-                .ok_or_else(|| "Missing jobId from LocalioSound Cloud.".to_string())?
-                .to_string();
+            let job_id = validate_path_segment(
+                submitted["jobId"]
+                    .as_str()
+                    .ok_or_else(|| "Missing jobId from LocalioSound Cloud.".to_string())?,
+                "jobId",
+                false,
+            )?
+            .to_string();
 
             for _ in 0..120 {
                 tokio::time::sleep(Duration::from_secs(2)).await;
+                let poll_url = validate_same_origin_url(base_url.as_str(), &format!("/api/v1/music/jobs/{job_id}"))?;
                 let st = http
-                    .get(format!("{base}/api/v1/music/jobs/{job_id}"))
+                    .get(poll_url)
                     .bearer_auth(token)
                     .send()
                     .await
@@ -448,9 +455,17 @@ pub async fn execute_generation(
                 let st_json: Value = st.json().await.map_err(|e| e.to_string())?;
                 let state = st_json["state"].as_str().unwrap_or("");
                 if state == "ready" {
-                    let track_id = st_json["trackId"].as_str().ok_or("Missing trackId on ready job.")?;
+                    let track_id = validate_path_segment(
+                        st_json["trackId"].as_str().ok_or("Missing trackId on ready job.")?,
+                        "trackId",
+                        false,
+                    )?;
+                    let audio_url = validate_same_origin_url(
+                        base_url.as_str(),
+                        &format!("/api/v1/library/tracks/{track_id}/audio"),
+                    )?;
                     let audio_resp = http
-                        .get(format!("{base}/api/v1/library/tracks/{track_id}/audio"))
+                        .get(audio_url)
                         .bearer_auth(token)
                         .send()
                         .await
@@ -473,7 +488,11 @@ pub async fn execute_generation(
             Err("LocalioSound Cloud job timed out.".into())
         }
         ProviderKind::RunpodServerless => {
-            let endpoint = provider.endpoint_id.as_deref().ok_or("Chybí RunPod Endpoint ID.")?;
+            let endpoint = validate_path_segment(
+                provider.endpoint_id.as_deref().ok_or("Missing RunPod Endpoint ID.")?,
+                "RunPod Endpoint ID",
+                false,
+            )?;
             let key = secret.ok_or("Chybí RunPod API klíč v OS Keychainu.")?;
             let ref_b64 = read_audio_b64_opt(req.reference_audio_path.as_deref());
             let submit = http
@@ -552,8 +571,12 @@ pub async fn execute_generation(
             Err("RunPod job timed out.".into())
         }
         ProviderKind::FalAi => {
-            let key = secret.ok_or("Chybí fal.ai API klíč v OS Keychainu.")?;
-            let model = provider.model_id.as_deref().unwrap_or("fal-ai/ace-step");
+            let key = secret.ok_or("Missing fal.ai API key in OS Keychain.")?;
+            let model = validate_path_segment(
+                provider.model_id.as_deref().unwrap_or("fal-ai/ace-step"),
+                "fal.ai model",
+                true,
+            )?;
             let submit = http
                 .post(format!("https://queue.fal.run/{model}"))
                 .header("Authorization", format!("Key {key}"))
@@ -918,14 +941,21 @@ pub async fn fetch_provider_credits(
                     "Sign in in Settings to view your credit balance.".into(),
                 );
             };
-            let base = provider
+            let raw_base = provider
                 .base_url
                 .as_deref()
                 .unwrap_or("https://localiosound.com")
                 .trim_end_matches('/');
-            let url = format!("{base}/api/v1/desktop/me");
+            let url = match validate_provider_url(
+                &format!("{raw_base}/api/v1/desktop/me"),
+                false,
+                provider.allowed_host.as_deref(),
+            ) {
+                Ok(u) => u,
+                Err(e) => return base_info(true, "error", e),
+            };
             match http
-                .get(&url)
+                .get(url)
                 .bearer_auth(token)
                 .timeout(Duration::from_secs(10))
                 .send()

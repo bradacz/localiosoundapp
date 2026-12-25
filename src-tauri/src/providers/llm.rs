@@ -57,7 +57,7 @@ pub async fn test_llm_connection(
     if let Some(key) = secret.filter(|s| !s.trim().is_empty()) {
         req = match cfg.kind.as_str() {
             "anthropic" => req.header("x-api-key", key).header("anthropic-version", "2023-06-01"),
-            "google_gemini" => req.query(&[("key", key)]),
+            "google_gemini" => req.header("x-goog-api-key", key),
             _ => req.bearer_auth(key),
         };
     }
@@ -141,7 +141,7 @@ pub async fn run_llm_completion(
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("Anthropic error: {e}"))?;
+                .map_err(|e| format!("Anthropic error: {}", redact_secrets(&e.to_string(), &[key])))?;
             if !resp.status().is_success() {
                 return Err(format!("Anthropic HTTP {}", resp.status().as_u16()));
             }
@@ -160,14 +160,14 @@ pub async fn run_llm_completion(
             )?;
             let resp = http
                 .post(url)
-                .query(&[("key", key)])
+                .header("x-goog-api-key", key)
                 .json(&json!({
                     "systemInstruction": { "parts": [{ "text": system_prompt }] },
                     "contents": [{ "parts": [{ "text": user_prompt }] }]
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("Gemini error: {e}"))?;
+                .map_err(|e| format!("Gemini error: {}", redact_secrets(&e.to_string(), &[key])))?;
             if !resp.status().is_success() {
                 return Err(format!("Gemini HTTP {}", resp.status().as_u16()));
             }
@@ -193,7 +193,12 @@ pub async fn run_llm_completion(
             if let Some(key) = secret.filter(|s| !s.trim().is_empty()) {
                 req = req.bearer_auth(key);
             }
-            let resp = req.send().await.map_err(|e| format!("LLM HTTP error: {e}"))?;
+            let resp = req.send().await.map_err(|e| {
+                let safe = secret
+                    .map(|s| redact_secrets(&e.to_string(), &[s]))
+                    .unwrap_or_else(|| e.to_string());
+                format!("LLM HTTP error: {safe}")
+            })?;
             if !resp.status().is_success() {
                 return Err(format!("LLM HTTP {}", resp.status().as_u16()));
             }

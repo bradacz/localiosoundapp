@@ -26,6 +26,7 @@ class MultiSlotAudioEngine {
   private elements: Record<SlotId, HTMLAudioElement>;
   private slotLabels: Record<SlotId, string | null> = { A: null, B: null, C: null, D: null };
   private slotLufs: Record<SlotId, number | null> = { A: null, B: null, C: null, D: null };
+  private pendingSeek: Record<SlotId, number | null> = { A: null, B: null, C: null, D: null };
   private activeSlot: SlotId = 'A';
   private loopEnabled = false;
   private loudnessMatch = true;
@@ -45,6 +46,18 @@ class MultiSlotAudioEngine {
     for (const s of SLOTS) {
       const el = this.elements[s];
       el.preload = 'metadata';
+      el.addEventListener('loadedmetadata', () => {
+        const pending = this.pendingSeek[s];
+        if (pending !== null) {
+          this.pendingSeek[s] = null;
+          try {
+            el.currentTime = Math.min(pending, Number.isFinite(el.duration) ? el.duration : pending);
+          } catch {
+            /* ignore seek failure */
+          }
+        }
+        this.emit();
+      });
       el.addEventListener('timeupdate', () => this.emit());
       el.addEventListener('ended', () => {
         if (this.loopEnabled) {
@@ -110,9 +123,18 @@ class MultiSlotAudioEngine {
     if (url) {
       el.src = url;
       el.load();
-      el.currentTime = Math.min(currentPos, durationFallback);
+      this.pendingSeek[slot] = Math.min(currentPos, durationFallback);
+      if (el.readyState >= 1) {
+        try {
+          el.currentTime = this.pendingSeek[slot]!;
+          this.pendingSeek[slot] = null;
+        } catch {
+          /* wait for loadedmetadata */
+        }
+      }
     } else {
       el.removeAttribute('src');
+      this.pendingSeek[slot] = null;
       this.simDuration = durationFallback;
       this.simTime = Math.min(currentPos, durationFallback);
     }
@@ -131,7 +153,17 @@ class MultiSlotAudioEngine {
     this.activeSlot = slot;
     const el = this.activeEl();
     if (el.src) {
-      el.currentTime = Math.min(pos, Number.isFinite(el.duration) ? el.duration : pos);
+      const targetPos = Math.min(pos, Number.isFinite(el.duration) ? el.duration : pos);
+      if (el.readyState >= 1) {
+        try {
+          el.currentTime = targetPos;
+          this.pendingSeek[slot] = null;
+        } catch {
+          this.pendingSeek[slot] = targetPos;
+        }
+      } else {
+        this.pendingSeek[slot] = targetPos;
+      }
       if (wasPlaying) void el.play().catch(() => {});
     } else {
       this.simTime = Math.min(pos, this.simDuration);

@@ -426,15 +426,16 @@ pub fn execute_offline_video_mix(
 }
 
 pub fn reveal_in_finder(path: &str) -> Result<(), String> {
-    let target = Path::new(path);
-    if !target.exists() {
-        return Err("Soubor neexistuje.".to_string());
+    let raw = Path::new(path);
+    if !raw.exists() {
+        return Err("File does not exist.".to_string());
     }
+    let target = fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
             .arg("-R")
-            .arg(target)
+            .arg(&target)
             .spawn()
             .map_err(|e| format!("Cannot open Finder: {e}"))?;
         return Ok(());
@@ -449,7 +450,7 @@ pub fn reveal_in_finder(path: &str) -> Result<(), String> {
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        let parent = target.parent().unwrap_or(target);
+        let parent = target.parent().unwrap_or(&target);
         Command::new("xdg-open")
             .arg(parent)
             .spawn()
@@ -557,9 +558,12 @@ pub fn export_take_copy(
     fs::create_dir_all(&dir).map_err(|e| format!("Nelze vytvořit exportní složku: {e}"))?;
 
     let safe_name = target_filename
+        .replace("..", "-")
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' })
-        .collect::<String>();
+        .collect::<String>()
+        .trim_matches(|c| c == '.' || c == '-')
+        .to_string();
     let dst = dir.join(if safe_name.is_empty() { format!("{take_id}.wav") } else { safe_name });
 
     let raw = fs::read(src).map_err(|e| format!("Nelze přečíst zdrojový soubor: {e}"))?;

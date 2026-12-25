@@ -28,7 +28,7 @@
         "enable": true,
         "scope": ["$APPDATA/**", "$HOME/**"]
       },
-      "csp": "default-src 'self' https://localiosound.com ipc: http://ipc.localhost; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' asset: http://asset.localhost data: blob: https://localiosound.com; media-src 'self' asset: http://asset.localhost blob: https://localiosound.com; connect-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost https://localiosound.com http://127.0.0.1:* http://localhost:*"
+      "csp": "default-src 'self' https://localiosound.com ipc: http://ipc.localhost; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' asset: http://asset.localhost data: blob: https://localiosound.com; media-src 'self' asset: http://asset.localhost blob: https://localiosound.com; connect-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost https://localiosound.com http://127.0.0.1:* http://localhost:*"
     }
   },
   "bundle": {

@@ -171,7 +171,28 @@ fn update_session(
 
 #[tauri::command]
 fn delete_session(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    state.db.lock().map_err(|_| "DB lock")?.delete_session(&id)
+    let paths_to_remove = {
+        let guard = state.db.lock().map_err(|_| "DB lock")?;
+        let mut paths = Vec::new();
+        if let Ok(takes) = guard.list_takes(Some(&id)) {
+            for t in takes {
+                if let Some(fp) = t.file_path {
+                    paths.push(fp);
+                }
+                if let Ok(cuts) = guard.list_cuts(&t.id) {
+                    for c in cuts {
+                        paths.push(c.file_path);
+                    }
+                }
+            }
+        }
+        guard.delete_session(&id)?;
+        paths
+    };
+    for p in paths_to_remove {
+        let _ = fs::remove_file(p);
+    }
+    Ok(())
 }
 
 // ---------- Takes & Generation ----------
@@ -553,10 +574,17 @@ fn save_provider(state: State<'_, AppState>, input: SaveProviderInput) -> Result
     let is_edit = input.id.is_some();
     let id = input.id.unwrap_or_else(|| format!("prov_{}", Uuid::new_v4()));
     let cfg_json = input.config_json.unwrap_or_else(|| "{}".to_string());
-    let submit_url_from_cfg = serde_json::from_str::<Value>(&cfg_json)
-        .ok()
-        .and_then(|v| v["submit_url"].as_str().map(|s| s.to_string()));
-    let allowed_host = extract_host(submit_url_from_cfg.as_deref().or(input.base_url.as_deref()));
+    let (effective_base_url, allowed_host) = if id == "prov_localiosound_cloud" || input.kind == ProviderKind::LocaliosoundCloud {
+        (Some(state.cloud_url.clone()), extract_host(Some(&state.cloud_url)))
+    } else {
+        let submit_url_from_cfg = serde_json::from_str::<Value>(&cfg_json)
+            .ok()
+            .and_then(|v| v["submit_url"].as_str().map(|s| s.to_string()));
+        (
+            input.base_url.clone(),
+            extract_host(submit_url_from_cfg.as_deref().or(input.base_url.as_deref())),
+        )
+    };
 
     // Host-binding guard: changing an existing provider's target host without providing
     // a new API key must clear the stored secret so it cannot be sent to a different host.
@@ -583,7 +611,7 @@ fn save_provider(state: State<'_, AppState>, input: SaveProviderInput) -> Result
         name: input.name.trim().to_string(),
         enabled: input.enabled.unwrap_or(true),
         is_default: input.is_default.unwrap_or(false),
-        base_url: input.base_url,
+        base_url: effective_base_url,
         model_id: input.model_id,
         endpoint_id: input.endpoint_id,
         allowed_host,
@@ -689,8 +717,8 @@ fn export_provider_blueprint(state: State<'_, AppState>, id: String) -> Result<S
 fn import_provider_blueprint(state: State<'_, AppState>, blueprint_json: String) -> Result<ProviderView, String> {
     let bp: ProviderBlueprint = serde_json::from_str(&blueprint_json)
         .map_err(|e| format!("Neplatný Blueprint JSON: {e}"))?;
-    if bp.kind == ProviderKind::LocalCli {
-        return Err("Importované Blueprinty nesmí obsahovat Local CLI příkazy (bezpečnostní ochrana).".to_string());
+    if bp.kind == ProviderKind::LocalCli || bp.kind == ProviderKind::LocaliosoundCloud {
+        return Err("Imported blueprints cannot use Local CLI or impersonate LocalioSound Cloud.".to_string());
     }
     let now = Utc::now().to_rfc3339();
     let id = format!("prov_{}", Uuid::new_v4());

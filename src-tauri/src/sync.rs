@@ -1,6 +1,7 @@
 use crate::audio::{compute_bytes_sha256, ensure_wav_ai_act_metadata, extract_wav_peaks_hex};
 use crate::db::{StudioDb, UploadQueueRecord};
 use crate::media::{check_media_tools, transcode_for_library_upload};
+use crate::providers::security::{is_localhost_host, validate_path_segment, validate_same_origin_url};
 use crate::secrets::{
     delete_secret, get_secret, set_secret, ACCOUNT_ACCESS_TOKEN_KEY, ACCOUNT_DEVICE_ID_KEY,
     ACCOUNT_REFRESH_TOKEN_KEY,
@@ -44,29 +45,49 @@ pub struct PublishResult {
     pub contributor_trust: Value,
 }
 
-pub fn open_system_browser(url: &str) -> Result<(), String> {
-    if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1:") && !url.starts_with("http://localhost:") {
+pub fn validate_browser_url(raw: &str) -> Result<url::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || matches!(c, '"' | '\'' | '`'))
+    {
+        return Err("Refusing to open URL containing disallowed characters.".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("Invalid URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Refusing to open URL containing embedded credentials.".to_string());
+    }
+    let allowed = match parsed.scheme() {
+        "https" => true,
+        "http" => parsed.host_str().map(is_localhost_host).unwrap_or(false),
+        _ => false,
+    };
+    if !allowed {
         return Err("Refusing to open disallowed URL scheme.".to_string());
     }
+    Ok(parsed)
+}
+
+pub fn open_system_browser(url: &str) -> Result<(), String> {
+    let parsed = validate_browser_url(url)?;
     #[cfg(target_os = "macos")]
     {
-        Command::new("open").arg(url).spawn().map_err(|e| e.to_string())?;
+        Command::new("open").arg(parsed.as_str()).spawn().map_err(|e| e.to_string())?;
         return Ok(());
     }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        Command::new("cmd")
+        Command::new("rundll32.exe")
             .creation_flags(CREATE_NO_WINDOW)
-            .args(["/C", "start", "", url])
+            .args(["url.dll,FileProtocolHandler", parsed.as_str()])
             .spawn()
             .map_err(|e| e.to_string())?;
         return Ok(());
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        Command::new("xdg-open").arg(url).spawn().map_err(|e| e.to_string())?;
+        Command::new("xdg-open").arg(parsed.as_str()).spawn().map_err(|e| e.to_string())?;
         return Ok(());
     }
 }
@@ -412,12 +433,8 @@ pub async fn download_authenticated_audio_to_temp(
     cache_id: &str,
     audio_path: &str,
 ) -> Result<String, String> {
-    let url = if audio_path.starts_with("http://") || audio_path.starts_with("https://") {
-        audio_path.to_string()
-    } else {
-        format!("{}{}", cloud_url.trim_end_matches('/'), audio_path)
-    };
-    let resp = authed_send(http, cloud_url, |token| http.get(&url).bearer_auth(token)).await?;
+    let url = validate_same_origin_url(cloud_url, audio_path)?;
+    let resp = authed_send(http, cloud_url, |token| http.get(url.clone()).bearer_auth(token)).await?;
     if !resp.status().is_success() {
         return Err(format!("Audio download HTTP {}", resp.status().as_u16()));
     }
@@ -750,7 +767,8 @@ pub async fn submit_curator_review(
     track_id: &str,
     payload: Value,
 ) -> Result<Value, String> {
-    let url = format!("{}/api/v1/desktop/curator/reviews/{track_id}", cloud_url.trim_end_matches('/'));
+    let safe_id = validate_path_segment(track_id, "track_id", false)?;
+    let url = format!("{}/api/v1/desktop/curator/reviews/{safe_id}", cloud_url.trim_end_matches('/'));
     let resp = authed_send(http, cloud_url, |token| {
         http.post(&url).bearer_auth(token).json(&payload)
     })
@@ -768,7 +786,8 @@ pub async fn revoke_curator_track(
     track_id: &str,
     payload: Value,
 ) -> Result<Value, String> {
-    let url = format!("{}/api/v1/desktop/curator/tracks/{track_id}/revoke", cloud_url.trim_end_matches('/'));
+    let safe_id = validate_path_segment(track_id, "track_id", false)?;
+    let url = format!("{}/api/v1/desktop/curator/tracks/{safe_id}/revoke", cloud_url.trim_end_matches('/'));
     let resp = authed_send(http, cloud_url, |token| {
         http.post(&url).bearer_auth(token).json(&payload)
     })
@@ -868,5 +887,16 @@ mod tests {
         let outcome = recorded.lock().unwrap().clone().expect("callback should have fired");
         assert_eq!(outcome.0, false);
         assert!(outcome.1.unwrap_or_default().contains("Invalid callback state"));
+    }
+
+    #[test]
+    fn validate_browser_url_rejects_shell_chars_and_bad_schemes() {
+        assert!(validate_browser_url("https://localiosound.com/cs/ucet/?desktop_pkce=1&state=abc").is_ok());
+        assert!(validate_browser_url("http://127.0.0.1:45678/callback").is_ok());
+        assert!(validate_browser_url("http://evil.example.com").is_err());
+        assert!(validate_browser_url("file:///etc/passwd").is_err());
+        assert!(validate_browser_url("javascript:alert(1)").is_err());
+        assert!(validate_browser_url("https://localiosound.com/\"&calc.exe").is_err());
+        assert!(validate_browser_url("https://localiosound.com/\ncalc").is_err());
     }
 }
