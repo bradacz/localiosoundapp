@@ -16,6 +16,7 @@ import type {
 import { desktopApi } from '../lib/ipc';
 import { formatIdentityVersionLabel, type AboutTab } from './AboutDialog';
 import { CuratorView } from './CuratorView';
+import { McpSettingsCard } from './McpSettingsCard';
 import type { Lang } from '../i18n/strings';
 
 interface AccountViewProps {
@@ -883,6 +884,8 @@ export const AccountView: React.FC<AccountViewProps> = ({
           </div>
         </details>
       )}
+
+      <McpSettingsCard lang={lang} />
 
       {/* Windows-style expandable About section at bottom of Settings */}
       <details className="group bg-[#111318] border border-white/[0.08] rounded-xl overflow-hidden">

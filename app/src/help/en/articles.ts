@@ -43,6 +43,7 @@ export const EN_HELP_ARTICLES: HelpArticle[] = [
       'Click Test Connection to verify reachability, auth, and model availability.',
       'Check the top bar badge to see billing mode (Local · 0 cr., BYOK API — price unknown, or Cloud · credits) and set an optional batch credit cap.',
       'Multi-variant jobs run through a durable generation queue: after restart, interrupted paid jobs become Unknown outcome and require explicit confirmation before retrying.',
+      'In Settings → Built-in MCP Server, you can securely connect Codex, Antigravity, and Claude (Streamable HTTP with live UI sync or --mcp stdio).',
     ],
     expectedResult: 'The provider reports ready and can be selected in the top bar for any session.',
     troubleshooting: [

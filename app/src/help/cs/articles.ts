@@ -43,6 +43,7 @@ export const CS_HELP_ARTICLES: HelpArticle[] = [
       'Klikněte na Test připojení pro ověření adresy, oprávnění a dostupnosti modelu.',
       'V horní liště uvidíte typ účtování (Lokální · 0 kr., Vlastní API — cena neznámá, nebo Cloud · kredity) a možnost nastavit limit na dávku.',
       'Více variant se ukládá do odolné fronty generování: po restartu u placených úloh se stav „Výsledek neznámý“ vyžaduje výslovné potvrzení před opakováním.',
+      'V Nastavení → Vestavěný MCP server můžete bezpečně připojit nástroje Codex, Antigravity a Claude (Streamable HTTP s živou synchronizací nebo --mcp stdio).',
     ],
     expectedResult: 'Poskytovatel má stav připraveno a v horní liště ho lze vybrat pro aktuální projekt.',
     troubleshooting: [

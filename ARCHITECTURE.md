@@ -35,7 +35,8 @@ localiosoundapp/
 │   ├── tauri.conf.json         # Base config (unsigned local builds work out of the box)
 │   ├── tauri.updater.conf.json # CI overlay enabling createUpdaterArtifacts: true
 │   └── src/
-│       ├── main.rs             # App bootstrap + 135 registered IPC commands
+│       ├── main.rs             # App bootstrap + 139 registered IPC commands
+│       ├── mcp.rs              # Built-in MCP server (HTTP + --mcp stdio for Codex, Antigravity, Claude)
 │       ├── db.rs               # Local SQLite (studio.db), trash, analytics & migrations
 │       ├── secrets.rs          # Native OS Keychain (keyring v3) + write-through cache
 │       ├── audio.rs            # Pure-Rust DSP: loop, extend, inpaint, EQ, stems, 128-pt peaks, QA
@@ -63,7 +64,7 @@ localiosoundapp/
 
 ---
 
-## 2. Tauri IPC Command Reference (135 Commands)
+## 2. Tauri IPC Command Reference (139 Commands)
 
 All multi-argument commands use `#[tauri::command(rename_all = "snake_case")]`.
 
@@ -78,6 +79,7 @@ All multi-argument commands use `#[tauri::command(rename_all = "snake_case")]`.
 | **Smart Library & Analytics** | 11 | `update_take_annotations_cmd`, `list_collections_cmd`, `create_collection_cmd`, `delete_collection_cmd`, `toggle_take_collection_cmd`, `list_saved_filters_cmd`, `save_filter_cmd`, `delete_saved_filter_cmd`, `bulk_update_take_tags_cmd`, `find_duplicate_takes_cmd`, `get_production_analytics_cmd` |
 | **AI Music Providers** | 9 | `list_providers`, `save_provider`, `delete_provider`, `test_provider`, `get_provider_credits`, `set_provider_secret`, `delete_provider_secret`, `export_provider_blueprint`, `import_provider_blueprint` |
 | **LLM Co-pilot** | 7 | `list_llms`, `save_llm`, `delete_llm`, `test_llm`, `copilot_enhance_prompt`, `copilot_draft_lyrics`, `copilot_suggest_metadata` |
+| **Built-in MCP Server** | 4 | `get_mcp_status`, `update_mcp_settings`, `regenerate_mcp_token`, `get_mcp_client_config` |
 | **Cloud Auth, Sync & Devices** | 14 | `auth_begin_pkce`, `auth_exchange_code`, `auth_logout`, `account_me`, `get_cloud_url`, `open_external_url`, `list_desktop_devices`, `revoke_desktop_device_cmd`, `fetch_my_desktop_tracks_cmd`, `fetch_my_desktop_tracks_page_cmd`, `sync_published_statuses_cmd`, `download_authed_audio`, `publish_track`, `retry_upload_item` |
 | **Library & Curator** | 6 | `list_upload_queue`, `fetch_cloud_library_cmd`, `curator_list_queue`, `curator_review_track`, `curator_revoke_track`, `fetch_curator_recent_tracks_cmd` |
 | **Trash & Portable Backup** | 11 | `trash_session_cmd`, `trash_take_cmd`, `trash_cut_cmd`, `restore_trash_item_cmd`, `list_trash_cmd`, `preview_delete_impact_cmd`, `empty_trash_cmd`, `preview_project_backup`, `export_project_backup`, `pick_backup_archive`, `restore_project_backup` |

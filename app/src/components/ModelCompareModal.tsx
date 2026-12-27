@@ -243,7 +243,25 @@ export const ModelCompareModal: React.FC<ModelCompareModalProps> = ({
             <input value={mood} onChange={(e) => setMood(e.target.value)} className="bg-[#111318] border border-white/[0.08] rounded px-2 py-1 text-white w-24" />
             <input type="number" min={40} max={240} value={bpm} onChange={(e) => setBpm(Number(e.target.value) || 110)} className="bg-[#111318] border border-white/[0.08] rounded px-2 py-1 font-mono text-white w-16" />
             <span className="text-[#687283]">BPM</span>
-            <input type="number" min={10} max={180} value={durationSec} onChange={(e) => setDurationSec(Number(e.target.value) || 30)} className="bg-[#111318] border border-white/[0.08] rounded px-2 py-1 font-mono text-white w-16" />
+            <input
+              type="number"
+              min={10}
+              max={(() => {
+                const selectedMax = providers
+                  .filter((p) => selectedIds.includes(p.id))
+                  .map((p) => p.capabilities.max_duration_sec);
+                return selectedMax.length ? Math.min(1800, Math.max(...selectedMax)) : 600;
+              })()}
+              value={durationSec}
+              onChange={(e) => {
+                const selectedMax = providers
+                  .filter((p) => selectedIds.includes(p.id))
+                  .map((p) => p.capabilities.max_duration_sec);
+                const cap = selectedMax.length ? Math.min(1800, Math.max(...selectedMax)) : 600;
+                setDurationSec(Math.max(10, Math.min(cap, Number(e.target.value) || 30)));
+              }}
+              className="bg-[#111318] border border-white/[0.08] rounded px-2 py-1 font-mono text-white w-16"
+            />
             <span className="text-[#687283]">s</span>
             <label className="flex items-center gap-1.5 text-[#C4CBD6] ml-auto cursor-pointer">
               <input type="checkbox" checked={blindMode} onChange={(e) => setBlindMode(e.target.checked)} className="accent-[#FF5A36]" />

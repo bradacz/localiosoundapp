@@ -45,11 +45,168 @@ pub fn is_local_provider(kind: &ProviderKind) -> bool {
     )
 }
 
-pub fn provider_sends_reference_audio(kind: &ProviderKind) -> bool {
-    matches!(
-        kind,
-        ProviderKind::LocalAcestep | ProviderKind::RunpodServerless
-    )
+pub fn is_vertex_lyria(model_id: Option<&str>, base_url: Option<&str>) -> bool {
+    let url_lower = base_url.unwrap_or("").trim().to_ascii_lowercase();
+    if url_lower.contains(":predict") || url_lower.contains("aiplatform.googleapis.com") {
+        return true;
+    }
+    let model_lower = model_id.unwrap_or("").trim().to_ascii_lowercase();
+    model_lower == "lyria-002"
+}
+
+pub fn provider_sends_reference_audio(
+    kind: &ProviderKind,
+    model_id: Option<&str>,
+    base_url: Option<&str>,
+) -> bool {
+    match kind {
+        ProviderKind::LocalAcestep | ProviderKind::RunpodServerless => true,
+        ProviderKind::GoogleLyria => {
+            if is_vertex_lyria(model_id, base_url) {
+                return false;
+            }
+            let model_lower = model_id.unwrap_or("").trim().to_ascii_lowercase();
+            model_lower.is_empty() || model_lower.starts_with("lyria-4")
+        }
+        _ => false,
+    }
+}
+
+pub fn google_lyria_capabilities(
+    model_id: Option<&str>,
+    base_url: Option<&str>,
+) -> ProviderCapabilities {
+    if is_vertex_lyria(model_id, base_url) {
+        return ProviderCapabilities {
+            billing_mode: "byok_cloud".into(),
+            execution_mode: "sync_json_url".into(),
+            duration_mode: "fixed_list".into(),
+            allowed_durations_sec: Some(vec![30]),
+            min_duration_sec: 30,
+            max_duration_sec: 30,
+            supports_vocals: false,
+            supports_lyrics: false,
+            supported_vocal_languages: vec![],
+            supports_bpm: false,
+            supports_seed: true,
+            supports_negative_prompt: true,
+            supports_reference_audio: false,
+            supports_continuation: false,
+            supports_cancel: false,
+            max_batch_size: 2,
+            output_formats: vec!["wav".into()],
+        };
+    }
+
+    let model_lower = model_id.unwrap_or("lyria-4").trim().to_ascii_lowercase();
+    let langs = vec![
+        "en".into(),
+        "cs".into(),
+        "sk".into(),
+        "de".into(),
+        "es".into(),
+        "fr".into(),
+        "other".into(),
+    ];
+
+    if model_lower.contains("clip") {
+        ProviderCapabilities {
+            billing_mode: "byok_cloud".into(),
+            execution_mode: "sync_json_url".into(),
+            duration_mode: "fixed_list".into(),
+            allowed_durations_sec: Some(vec![30]),
+            min_duration_sec: 30,
+            max_duration_sec: 30,
+            supports_vocals: true,
+            supports_lyrics: true,
+            supported_vocal_languages: langs,
+            supports_bpm: true,
+            supports_seed: false,
+            supports_negative_prompt: true,
+            supports_reference_audio: false,
+            supports_continuation: false,
+            supports_cancel: false,
+            max_batch_size: 2,
+            output_formats: vec!["mp3".into(), "wav".into()],
+        }
+    } else if model_lower.starts_with("lyria-3.5") || model_lower.starts_with("lyria-3-pro") {
+        ProviderCapabilities {
+            billing_mode: "byok_cloud".into(),
+            execution_mode: "sync_json_url".into(),
+            duration_mode: "range".into(),
+            allowed_durations_sec: None,
+            min_duration_sec: 15,
+            max_duration_sec: 180,
+            supports_vocals: true,
+            supports_lyrics: true,
+            supported_vocal_languages: langs,
+            supports_bpm: true,
+            supports_seed: false,
+            supports_negative_prompt: true,
+            supports_reference_audio: false,
+            supports_continuation: false,
+            supports_cancel: false,
+            max_batch_size: 2,
+            output_formats: vec!["mp3".into(), "wav".into()],
+        }
+    } else {
+        ProviderCapabilities {
+            billing_mode: "byok_cloud".into(),
+            execution_mode: "sync_json_url".into(),
+            duration_mode: "range".into(),
+            allowed_durations_sec: None,
+            min_duration_sec: 45,
+            max_duration_sec: 300,
+            supports_vocals: true,
+            supports_lyrics: true,
+            supported_vocal_languages: langs,
+            supports_bpm: true,
+            supports_seed: false,
+            supports_negative_prompt: true,
+            supports_reference_audio: true,
+            supports_continuation: true,
+            supports_cancel: false,
+            max_batch_size: 2,
+            output_formats: vec!["mp3".into(), "wav".into()],
+        }
+    }
+}
+
+pub fn effective_capabilities_for_provider(
+    kind: &ProviderKind,
+    model_id: Option<&str>,
+    base_url: Option<&str>,
+    config_json: &str,
+    stored: Option<ProviderCapabilities>,
+) -> ProviderCapabilities {
+    if matches!(kind, ProviderKind::LocaliosoundCloud) {
+        return default_capabilities(kind);
+    }
+
+    let defaults = default_capabilities(kind);
+    let mut caps = if matches!(kind, ProviderKind::GoogleLyria) {
+        google_lyria_capabilities(model_id, base_url)
+    } else {
+        let mut c = stored.unwrap_or_else(|| defaults.clone());
+        if c.duration_mode == "range" {
+            c.max_duration_sec = c.max_duration_sec.max(defaults.max_duration_sec);
+        }
+        c
+    };
+
+    if caps.duration_mode == "range" {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(config_json) {
+            if let Some(override_max) = val.get("max_duration_sec").and_then(|v| v.as_i64()) {
+                if override_max > 0 {
+                    let min_bound = caps.min_duration_sec.max(10);
+                    caps.max_duration_sec = (override_max as i32).clamp(min_bound, 1800);
+                }
+            }
+        }
+    }
+
+    caps.supports_reference_audio = provider_sends_reference_audio(kind, model_id, base_url);
+    caps
 }
 
 pub fn default_distribution_rights(kind: &ProviderKind) -> &'static str {
@@ -119,7 +276,7 @@ pub fn default_capabilities(kind: &ProviderKind) -> ProviderCapabilities {
             duration_mode: "range".into(),
             allowed_durations_sec: None,
             min_duration_sec: 5,
-            max_duration_sec: 240,
+            max_duration_sec: 600,
             supports_vocals: true,
             supports_lyrics: true,
             supported_vocal_languages: vec!["en".into(), "cs".into(), "sk".into(), "de".into(), "es".into(), "fr".into(), "other".into()],
@@ -138,7 +295,7 @@ pub fn default_capabilities(kind: &ProviderKind) -> ProviderCapabilities {
             duration_mode: "range".into(),
             allowed_durations_sec: None,
             min_duration_sec: 5,
-            max_duration_sec: 240,
+            max_duration_sec: 600,
             supports_vocals: true,
             supports_lyrics: true,
             supported_vocal_languages: vec!["en".into(), "cs".into(), "other".into()],
@@ -151,25 +308,7 @@ pub fn default_capabilities(kind: &ProviderKind) -> ProviderCapabilities {
             max_batch_size: 4,
             output_formats: vec!["wav".into(), "flac".into()],
         },
-        ProviderKind::GoogleLyria => ProviderCapabilities {
-            billing_mode: "byok_cloud".into(),
-            execution_mode: "sync_json_url".into(),
-            duration_mode: "fixed_list".into(),
-            allowed_durations_sec: Some(vec![30]),
-            min_duration_sec: 30,
-            max_duration_sec: 30,
-            supports_vocals: false,
-            supports_lyrics: false,
-            supported_vocal_languages: vec![],
-            supports_bpm: false,
-            supports_seed: true,
-            supports_negative_prompt: true,
-            supports_reference_audio: false,
-            supports_continuation: false,
-            supports_cancel: false,
-            max_batch_size: 2,
-            output_formats: vec!["wav".into()],
-        },
+        ProviderKind::GoogleLyria => google_lyria_capabilities(Some("lyria-4"), None),
         ProviderKind::ElevenlabsMusic => ProviderCapabilities {
             billing_mode: "byok_cloud".into(),
             execution_mode: "sync_binary".into(),
@@ -195,7 +334,7 @@ pub fn default_capabilities(kind: &ProviderKind) -> ProviderCapabilities {
             duration_mode: "range".into(),
             allowed_durations_sec: None,
             min_duration_sec: 10,
-            max_duration_sec: 240,
+            max_duration_sec: 480,
             supports_vocals: true,
             supports_lyrics: true,
             supported_vocal_languages: vec!["en".into(), "cs".into(), "other".into()],
@@ -214,7 +353,7 @@ pub fn default_capabilities(kind: &ProviderKind) -> ProviderCapabilities {
             duration_mode: "range".into(),
             allowed_durations_sec: None,
             min_duration_sec: 5,
-            max_duration_sec: 300,
+            max_duration_sec: 1200,
             supports_vocals: true,
             supports_lyrics: true,
             supported_vocal_languages: vec!["en".into(), "cs".into(), "other".into()],
@@ -233,7 +372,7 @@ pub fn default_capabilities(kind: &ProviderKind) -> ProviderCapabilities {
             duration_mode: "range".into(),
             allowed_durations_sec: None,
             min_duration_sec: 5,
-            max_duration_sec: 300,
+            max_duration_sec: 1200,
             supports_vocals: true,
             supports_lyrics: true,
             supported_vocal_languages: vec!["en".into(), "cs".into(), "other".into()],

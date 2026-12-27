@@ -50,7 +50,7 @@ const PROVIDER_TEMPLATES: {
   { kind: 'runpod_serverless', label: { cs: 'Vlastní RunPod Serverless', en: 'Custom RunPod Serverless' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://api.runpod.ai', defaultModel: 'ace-step-1.5-xl-turbo' },
   { kind: 'fal_ai', label: { cs: 'fal.ai', en: 'fal.ai' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://queue.fal.run', defaultModel: 'fal-ai/ace-step' },
   { kind: 'replicate', label: { cs: 'Replicate', en: 'Replicate' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://api.replicate.com', defaultModel: 'lucataco/ace-step' },
-  { kind: 'google_lyria', label: { cs: 'Google Vertex / Lyria (Experimental)', en: 'Google Vertex / Lyria (Experimental)' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://us-central1-aiplatform.googleapis.com/v1/projects/PROJECT_ID/locations/us-central1/publishers/google/models/lyria-002:predict', defaultModel: 'lyria-002' },
+  { kind: 'google_lyria', label: { cs: 'Google Lyria 4 / 3.5 (Gemini API)', en: 'Google Lyria 4 / 3.5 (Gemini API)' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://generativelanguage.googleapis.com', defaultModel: 'lyria-4' },
   { kind: 'elevenlabs_music', label: { cs: 'ElevenLabs Music', en: 'ElevenLabs Music' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://api.elevenlabs.io/v1/music', defaultModel: 'eleven-music-v1' },
   { kind: 'suno_gateway', label: { cs: 'Suno / Udio Gateway', en: 'Suno / Udio Gateway' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://api.example.com', defaultModel: 'suno-v4' },
   { kind: 'local_acestep', label: { cs: 'Lokální ACE-Step (MPS/MLX/CUDA)', en: 'Local ACE-Step (MPS/MLX/CUDA)' }, group: { cs: 'Lokální AI', en: 'Local AI' }, defaultUrl: 'http://127.0.0.1:8000', defaultModel: 'ace-step-1.5-xl-turbo' },
@@ -58,6 +58,99 @@ const PROVIDER_TEMPLATES: {
   { kind: 'local_cli', label: { cs: 'Lokální CLI / Skript', en: 'Local CLI / Script' }, group: { cs: 'Lokální AI', en: 'Local AI' }, defaultUrl: '', defaultModel: 'local-script' },
   { kind: 'custom_http', label: { cs: 'Univerzální Custom HTTP Adapter', en: 'Universal Custom HTTP Adapter' }, group: { cs: 'Custom', en: 'Custom' }, defaultUrl: 'https://api.example.com/generate', defaultModel: 'custom-model' },
 ];
+
+const LYRIA_MODEL_PRESETS: {
+  id: string;
+  label: { cs: string; en: string };
+  url: string;
+  hint: { cs: string; en: string };
+}[] = [
+  {
+    id: 'lyria-4',
+    label: { cs: 'Lyria 4 (45–300 s · vokály + audio reference)', en: 'Lyria 4 (45–300s · vocals + audio ref)' },
+    url: 'https://generativelanguage.googleapis.com',
+    hint: {
+      cs: 'Gemini API v1beta (placený tarif). 48 kHz stereo, celé písně 45 s – 5 min, zpěv/texty i přímá audio reference.',
+      en: 'Gemini API v1beta (paid tier). 48 kHz stereo, full songs 45s–5 min, vocals/lyrics & direct audio reference.',
+    },
+  },
+  {
+    id: 'lyria-3.5',
+    label: { cs: 'Lyria 3.5 (15–180 s · celé skladby)', en: 'Lyria 3.5 (15–180s · full songs)' },
+    url: 'https://generativelanguage.googleapis.com',
+    hint: {
+      cs: 'Gemini API v1beta (placený tarif). 44,1 kHz stereo, skladby do 3 min se zpěvem i texty (bez audio reference).',
+      en: 'Gemini API v1beta (paid tier). 44.1 kHz stereo, songs up to 3 min with vocals/lyrics (text prompt only).',
+    },
+  },
+  {
+    id: 'lyria-3-pro-preview',
+    label: { cs: 'Lyria 3 Pro Preview (15–180 s)', en: 'Lyria 3 Pro Preview (15–180s)' },
+    url: 'https://generativelanguage.googleapis.com',
+    hint: {
+      cs: 'Gemini API v1beta. Předchozí generace pro celé skladby do 3 min.',
+      en: 'Gemini API v1beta. Previous generation for full songs up to 3 min.',
+    },
+  },
+  {
+    id: 'lyria-3-clip-preview',
+    label: { cs: 'Lyria 3 Clip Preview (30 s smyčky)', en: 'Lyria 3 Clip Preview (30s clips)' },
+    url: 'https://generativelanguage.googleapis.com',
+    hint: {
+      cs: 'Gemini API v1beta. Rychlé 30s smyčky a koncepty se zpěvem i texty.',
+      en: 'Gemini API v1beta. Fast 30s clips and loops with vocals and lyrics.',
+    },
+  },
+  {
+    id: 'lyria-002',
+    label: { cs: 'Lyria 002 (Legacy Vertex AI · 30 s)', en: 'Lyria 002 (Legacy Vertex AI · 30s)' },
+    url: 'https://us-central1-aiplatform.googleapis.com/v1/projects/PROJECT_ID/locations/us-central1/publishers/google/models/lyria-002:predict',
+    hint: {
+      cs: 'Starší Vertex AI endpoint (:predict) vyžaduje OAuth token. Pevná délka 30 s, pouze instrumentální.',
+      en: 'Legacy Vertex AI endpoint (:predict) requiring OAuth token. Fixed 30s, instrumental only.',
+    },
+  },
+];
+
+function isVertexLyriaConfig(modelId: string, baseUrl: string): boolean {
+  const u = (baseUrl || '').toLowerCase();
+  const m = (modelId || '').toLowerCase();
+  return u.includes(':predict') || u.includes('aiplatform.googleapis.com') || m === 'lyria-002';
+}
+
+function readMaxDurationOverride(configJson: string): string {
+  try {
+    const parsed = JSON.parse(configJson || '{}');
+    if (typeof parsed?.max_duration_sec === 'number' && parsed.max_duration_sec > 0) {
+      return String(Math.round(parsed.max_duration_sec));
+    }
+  } catch {
+    // ignore invalid JSON
+  }
+  return '';
+}
+
+function mergeMaxDurationIntoConfig(configJson: string, maxDurRaw: string): string {
+  const trimmed = maxDurRaw.trim();
+  let obj: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(configJson || '{}');
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      obj = parsed as Record<string, unknown>;
+    }
+  } catch {
+    return configJson;
+  }
+  if (!trimmed) {
+    delete obj.max_duration_sec;
+  } else {
+    const num = Number(trimmed);
+    if (Number.isFinite(num) && num >= 10) {
+      obj.max_duration_sec = Math.max(10, Math.min(1800, Math.round(num)));
+    }
+  }
+  return JSON.stringify(obj, null, 2);
+}
 
 const LLM_TEMPLATES: { kind: string; label: string; defaultUrl: string; defaultModel: string }[] = [
   { kind: 'ollama', label: 'Ollama (Local)', defaultUrl: 'http://127.0.0.1:11434', defaultModel: 'qwen2.5:7b' },
@@ -95,6 +188,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
   const [endpointId, setEndpointId] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [configJson, setConfigJson] = useState('{}');
+  const [maxDurationOverride, setMaxDurationOverride] = useState('');
   const [blueprintText, setBlueprintText] = useState('');
   const [llmKind, setLlmKind] = useState('ollama');
   const [llmName, setLlmName] = useState('Ollama Local');
@@ -122,6 +216,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
   const selectTemplate = (tplKind: ProviderKind) => {
     const tpl = PROVIDER_TEMPLATES.find((t) => t.kind === tplKind);
     setKind(tplKind);
+    setMaxDurationOverride('');
     if (tpl) {
       setName(tpl.label[lang]);
       setBaseUrl(tpl.defaultUrl);
@@ -193,10 +288,21 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                   <div>
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <span className="text-[14px] font-semibold text-white">{p.name}</span>
-                      {['fal_ai', 'replicate', 'google_lyria', 'elevenlabs_music', 'suno_gateway'].includes(p.kind) && (
+                      {['fal_ai', 'replicate', 'elevenlabs_music', 'suno_gateway'].includes(p.kind) && (
                         <span className="text-[9.5px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
                           Experimental
                         </span>
+                      )}
+                      {p.kind === 'google_lyria' && (
+                        isVertexLyriaConfig(p.model_id || '', p.base_url || '') ? (
+                          <span className="text-[9.5px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                            Vertex legacy
+                          </span>
+                        ) : (
+                          <span className="text-[9.5px] font-mono px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                            Gemini v1beta
+                          </span>
+                        )
                       )}
                     </div>
                     <div className="text-[11px] font-mono text-[#687283]">
@@ -236,6 +342,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                         setModelId(p.model_id || '');
                         setEndpointId(p.endpoint_id || '');
                         setConfigJson(p.config_json || '{}');
+                        setMaxDurationOverride(readMaxDurationOverride(p.config_json || '{}'));
                         setApiKey('');
                         setMsg(lang === 'cs' ? `Upravujete: ${p.name}` : `Editing: ${p.name}`);
                       }}
@@ -328,7 +435,9 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                     elevenlabs_music: 'https://elevenlabs.io/app/subscription',
                     fal_ai: 'https://fal.ai/dashboard/billing',
                     replicate: 'https://replicate.com/account/billing',
-                    google_lyria: 'https://console.cloud.google.com/billing',
+                    google_lyria: isVertexLyriaConfig(p.model_id || '', p.base_url || '')
+                      ? 'https://console.cloud.google.com/billing'
+                      : 'https://aistudio.google.com/spend',
                   };
                   const billingUrl = cred?.billing_url || defaultBillingUrl[p.kind] || null;
                   const loading = loadingCreditsId === p.id;
@@ -442,6 +551,73 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
               className="mt-1 w-full bg-[#090A0D] border border-white/[0.08] rounded-md px-2.5 py-2 text-[12.5px] font-mono text-white"
             />
           </label>
+          {kind === 'google_lyria' && (
+            <div className="md:col-span-2 rounded-lg bg-sky-500/8 border border-sky-500/25 p-3 space-y-2">
+              <label className="block">
+                <span className="text-[11px] text-sky-200 font-medium">
+                  {lang === 'cs' ? 'Předvolba modelu Google Lyria' : 'Google Lyria Model Preset'}
+                </span>
+                <select
+                  value={LYRIA_MODEL_PRESETS.some((m) => m.id === modelId) ? modelId : 'custom'}
+                  onChange={(e) => {
+                    const preset = LYRIA_MODEL_PRESETS.find((m) => m.id === e.target.value);
+                    if (preset) {
+                      setModelId(preset.id);
+                      setBaseUrl(preset.url);
+                      if (preset.id === 'lyria-002' || preset.id === 'lyria-3-clip-preview') {
+                        setMaxDurationOverride('');
+                      }
+                    }
+                  }}
+                  className="mt-1 w-full bg-[#090A0D] border border-white/[0.1] rounded-md px-2.5 py-1.5 text-[12px] text-white"
+                >
+                  {LYRIA_MODEL_PRESETS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label[lang]}
+                    </option>
+                  ))}
+                  {!LYRIA_MODEL_PRESETS.some((m) => m.id === modelId) && (
+                    <option value="custom">{modelId || (lang === 'cs' ? 'Vlastní model' : 'Custom model')}</option>
+                  )}
+                </select>
+              </label>
+              <p className="text-[11px] text-[#9AA3B2]">
+                {(LYRIA_MODEL_PRESETS.find((m) => m.id === modelId)?.hint[lang]) ||
+                  (lang === 'cs'
+                    ? 'Použijte svůj Gemini API klíč (placený tarif, v1beta).'
+                    : 'Use your Gemini API key (paid tier, v1beta).')}
+              </p>
+            </div>
+          )}
+          {kind !== 'localiosound_cloud' &&
+            !(kind === 'google_lyria' && (isVertexLyriaConfig(modelId, baseUrl) || modelId.toLowerCase().includes('clip'))) && (
+              <label className="block">
+                <span className="text-[11px] text-[#9AA3B2]">
+                  {lang === 'cs'
+                    ? 'Max. délka skladby (s, volitelné 10–1800)'
+                    : 'Max track duration (s, optional 10–1800)'}
+                </span>
+                <input
+                  type="number"
+                  min={10}
+                  max={1800}
+                  value={maxDurationOverride}
+                  onChange={(e) => setMaxDurationOverride(e.target.value)}
+                  placeholder={
+                    kind === 'google_lyria'
+                      ? modelId.toLowerCase().startsWith('lyria-3')
+                        ? '180'
+                        : '300'
+                      : kind === 'local_cli' || kind === 'custom_http'
+                        ? '1200'
+                        : kind === 'fal_ai' || kind === 'replicate' || kind === 'suno_gateway'
+                          ? '480'
+                          : '600'
+                  }
+                  className="mt-1 w-full bg-[#090A0D] border border-white/[0.08] rounded-md px-2.5 py-2 text-[12.5px] font-mono text-white"
+                />
+              </label>
+            )}
           {kind === 'runpod_serverless' && (
             <label className="block">
               <span className="text-[11px] text-[#9AA3B2]">RunPod Endpoint ID</span>
@@ -455,7 +631,13 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
           )}
           <label className="block">
             <span className="text-[11px] text-[#9AA3B2]">
-              {lang === 'cs' ? 'API Klíč (uloží se do OS Keychainu)' : 'API Key (stored in OS Keychain)'}
+              {kind === 'google_lyria' && !isVertexLyriaConfig(modelId, baseUrl)
+                ? lang === 'cs'
+                  ? 'Gemini API Klíč (uloží se do OS Keychainu)'
+                  : 'Gemini API Key (stored in OS Keychain)'
+                : lang === 'cs'
+                  ? 'API Klíč (uloží se do OS Keychainu)'
+                  : 'API Key (stored in OS Keychain)'}
             </span>
             <input
               type="password"
@@ -486,6 +668,11 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
             type="button"
             onClick={async () => {
               try {
+                const mergedConfig =
+                  kind !== 'localiosound_cloud' &&
+                  !(kind === 'google_lyria' && (isVertexLyriaConfig(modelId, baseUrl) || modelId.toLowerCase().includes('clip')))
+                    ? mergeMaxDurationIntoConfig(configJson, maxDurationOverride)
+                    : configJson;
                 await onSaveProvider({
                   id: editingId ?? undefined,
                   kind,
@@ -493,10 +680,11 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                   base_url: baseUrl || null,
                   model_id: modelId || null,
                   endpoint_id: endpointId || null,
-                  config_json: configJson,
+                  config_json: mergedConfig,
                   api_key: apiKey || undefined,
                 });
                 setApiKey('');
+                setMaxDurationOverride('');
                 setEditingId(null);
                 notify(lang === 'cs' ? `Poskytovatel '${name}' byl uložen.` : `Provider '${name}' saved.`);
               } catch (e) {

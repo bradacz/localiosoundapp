@@ -1,6 +1,6 @@
 [package]
 name = "localiosound-desktop"
-version = "1.0.0"
+version = "1.1.0"
 description = "LocalioSound Studio Desktop App (Tauri 2) with AI Engine Hub, Keychain vault, SQLite workspace, and library sync"
 authors = ["Localio Labs s.r.o. <support@localiobuzz.com>"]
 edition = "2021"

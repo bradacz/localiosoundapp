@@ -87,7 +87,7 @@ interface ComposerBarProps {
   onDraftLyrics: (args: { prompt: string; duration_sec: number; language: string }) => Promise<string>;
 }
 
-const DURATION_PRESETS = [15, 30, 60, 90, 120, 180];
+const DURATION_PRESETS = [15, 30, 60, 120, 180, 240, 300, 480, 600];
 const MOODS = ['upbeat', 'warm', 'calm', 'energetic', 'suspense', 'melancholic', 'dreamy', 'epic', 'romantic'];
 const ROLE_OPTIONS = [
   { id: 'main', cs: 'Main', en: 'Main' },
@@ -220,7 +220,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
       setBpm(Math.min(240, Math.round(templateSeed.bpm)));
     }
     if (Number.isFinite(templateSeed.duration_sec) && templateSeed.duration_sec >= 5) {
-      setDurationSec(Math.min(300, Math.round(templateSeed.duration_sec)));
+      setDurationSec(Math.min(1800, Math.round(templateSeed.duration_sec)));
     }
     if (templateSeed.voice) setVoice(templateSeed.voice);
     if (templateSeed.vocal_language) setVocalLanguage(templateSeed.vocal_language);
@@ -237,7 +237,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
   }, [styleDna?.enabled, styleDna?.bpm_min, styleDna?.bpm_max]);
 
   const minSec = caps?.min_duration_sec ?? 5;
-  const maxSec = caps?.max_duration_sec ?? 300;
+  const maxSec = caps?.max_duration_sec ?? 600;
   const fixedList = caps?.duration_mode === 'fixed_list' ? caps.allowed_durations_sec : null;
   const wordLimit = maxLyricWordsForDuration(durationSec);
   const wordCount = lyrics.trim() ? lyrics.trim().split(/\s+/).length : 0;
@@ -482,7 +482,10 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
           <div className="flex items-center gap-1.5 flex-wrap">
             {/* Duration presets + custom seconds */}
             <div className="flex items-center bg-[#090A0D] border border-white/[0.07] rounded-md p-0.5">
-              {(fixedList && fixedList.length > 0 ? fixedList : DURATION_PRESETS).map((d) => {
+              {(fixedList && fixedList.length > 0
+                ? fixedList
+                : DURATION_PRESETS.filter((d) => d >= minSec && d <= maxSec)
+              ).map((d) => {
                 const disabledDur = !fixedList && (d < minSec || d > maxSec);
                 return (
                   <button
@@ -505,7 +508,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
                   max={maxSec}
                   value={durationSec}
                   onChange={(e) => setDurationSec(Math.max(minSec, Math.min(maxSec, Number(e.target.value) || minSec)))}
-                  className="w-12 bg-transparent text-center text-[11px] font-mono text-white focus:outline-none"
+                  className="w-14 bg-transparent text-center text-[11px] font-mono text-white focus:outline-none"
                   title={`${minSec}–${maxSec}s`}
                 />
               )}

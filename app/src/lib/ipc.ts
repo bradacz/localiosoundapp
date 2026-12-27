@@ -55,6 +55,10 @@ import type {
   LocalioBuzzDraftPreview,
   LocalioBuzzDraftResult,
   MasteringAdvice,
+  McpChangedEvent,
+  McpClientSnippet,
+  McpSettings,
+  McpStatusSnapshot,
   MediaToolsStatus,
   MixerRenderResult,
   MixerState,
@@ -415,7 +419,7 @@ const previewState = {
         duration_mode: 'range',
         allowed_durations_sec: null,
         min_duration_sec: 5,
-        max_duration_sec: 240,
+        max_duration_sec: 600,
         supports_vocals: true,
         supports_lyrics: true,
         supported_vocal_languages: ['en', 'cs', 'sk', 'de', 'es', 'fr', 'other'],
@@ -450,7 +454,7 @@ const previewState = {
         duration_mode: 'range',
         allowed_durations_sec: null,
         min_duration_sec: 5,
-        max_duration_sec: 240,
+        max_duration_sec: 600,
         supports_vocals: true,
         supports_lyrics: true,
         supported_vocal_languages: ['en', 'cs', 'sk', 'de', 'es', 'fr', 'other'],
@@ -485,7 +489,7 @@ const previewState = {
         duration_mode: 'range',
         allowed_durations_sec: null,
         min_duration_sec: 5,
-        max_duration_sec: 240,
+        max_duration_sec: 600,
         supports_vocals: true,
         supports_lyrics: true,
         supported_vocal_languages: ['en', 'cs', 'other'],
@@ -497,6 +501,41 @@ const previewState = {
         supports_cancel: false,
         max_batch_size: 4,
         output_formats: ['wav', 'flac'],
+      },
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    },
+    {
+      id: 'prov_google_lyria',
+      kind: 'google_lyria',
+      name: 'Google Lyria 4 (Gemini API)',
+      enabled: true,
+      is_default: false,
+      base_url: 'https://generativelanguage.googleapis.com',
+      model_id: 'lyria-4',
+      endpoint_id: null,
+      distribution_rights: 'eligible_for_public_library',
+      allowed_host: 'generativelanguage.googleapis.com',
+      config_json: '{}',
+      secret_status: { configured: false, masked_tail: null },
+      capabilities: {
+        billing_mode: 'byok_cloud',
+        execution_mode: 'sync_json_url',
+        duration_mode: 'range',
+        allowed_durations_sec: null,
+        min_duration_sec: 45,
+        max_duration_sec: 300,
+        supports_vocals: true,
+        supports_lyrics: true,
+        supported_vocal_languages: ['en', 'cs', 'sk', 'de', 'es', 'fr', 'other'],
+        supports_bpm: true,
+        supports_seed: false,
+        supports_negative_prompt: true,
+        supports_reference_audio: true,
+        supports_continuation: true,
+        supports_cancel: false,
+        max_batch_size: 2,
+        output_formats: ['mp3', 'wav'],
       },
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
@@ -1693,4 +1732,68 @@ export const desktopApi = {
     tags: string[];
     output_dir?: string | null;
   }) => call<LocalioBuzzDraftResult>('export_localiobuzz_draft_cmd', args),
+
+  // ---------- Built-in MCP Server IPC (Codex, Antigravity, Claude) ----------
+  getMcpStatus: () =>
+    call<McpStatusSnapshot>('get_mcp_status', undefined, () => ({
+      running: false,
+      endpoint_url: 'http://127.0.0.1:43118/mcp',
+      exe_path: '/Applications/LocalioSound Studio.app/Contents/MacOS/localiosound-desktop',
+      settings: {
+        enabled: false,
+        port: 43118,
+        allow_writes: true,
+        allow_paid_generation: false,
+        max_variants_per_call: 2,
+      },
+      token_configured: false,
+      masked_token: null,
+      tool_count: 20,
+      clients: [
+        {
+          id: 'codex',
+          name: 'Codex',
+          config_path_hint: '~/.codex/config.toml',
+          http_label: 'Codex CLI / ~/.codex/config.toml (HTTP)',
+          http_snippet:
+            '[mcp_servers.localiosound_studio]\nurl = "http://127.0.0.1:43118/mcp"\nhttp_headers = { Authorization = "Bearer <YOUR_MCP_TOKEN>" }\n',
+          stdio_label: 'Codex CLI / ~/.codex/config.toml (stdio --mcp)',
+          stdio_snippet:
+            '[mcp_servers.localiosound_studio]\ncommand = "/Applications/LocalioSound Studio.app/Contents/MacOS/localiosound-desktop"\nargs = ["--mcp"]\n',
+        },
+        {
+          id: 'antigravity',
+          name: 'Antigravity',
+          config_path_hint: '~/.gemini/antigravity/mcp_config.json',
+          http_label: 'Antigravity mcp_config.json (HTTP)',
+          http_snippet:
+            '{\n  "mcpServers": {\n    "localiosound-studio": {\n      "serverUrl": "http://127.0.0.1:43118/mcp",\n      "headers": {\n        "Authorization": "Bearer <YOUR_MCP_TOKEN>"\n      }\n    }\n  }\n}',
+          stdio_label: 'Antigravity mcp_config.json (stdio --mcp)',
+          stdio_snippet:
+            '{\n  "mcpServers": {\n    "localiosound-studio": {\n      "command": "/Applications/LocalioSound Studio.app/Contents/MacOS/localiosound-desktop",\n      "args": ["--mcp"]\n    }\n  }\n}',
+        },
+        {
+          id: 'claude',
+          name: 'Claude',
+          config_path_hint: 'Claude Code CLI / claude_desktop_config.json',
+          http_label: 'Claude Code CLI (HTTP)',
+          http_snippet:
+            'claude mcp add --transport http localiosound-studio http://127.0.0.1:43118/mcp --header "Authorization: Bearer <YOUR_MCP_TOKEN>"',
+          stdio_label: 'Claude Desktop JSON (stdio --mcp)',
+          stdio_snippet:
+            '{\n  "mcpServers": {\n    "localiosound-studio": {\n      "command": "/Applications/LocalioSound Studio.app/Contents/MacOS/localiosound-desktop",\n      "args": ["--mcp"]\n    }\n  }\n}',
+        },
+      ],
+      recent_logs: [],
+    })),
+  updateMcpSettings: (settings: McpSettings) =>
+    call<McpStatusSnapshot>('update_mcp_settings', { settings }),
+  regenerateMcpToken: () =>
+    call<McpStatusSnapshot>('regenerate_mcp_token'),
+  getMcpClientConfig: (client_id: string) =>
+    call<McpClientSnippet>('get_mcp_client_config', { client_id }),
+  onMcpChanged: async (cb: (payload: McpChangedEvent) => void): Promise<() => void> => {
+    if (!isTauriRuntime()) return () => {};
+    return listen<McpChangedEvent>('studio://mcp-changed', (ev) => cb(ev.payload));
+  },
 };

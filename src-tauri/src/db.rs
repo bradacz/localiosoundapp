@@ -1,5 +1,5 @@
 use crate::providers::types::{
-    default_capabilities, default_distribution_rights, provider_sends_reference_audio,
+    default_capabilities, default_distribution_rights, effective_capabilities_for_provider,
     ProviderCapabilities, ProviderKind,
 };
 use chrono::Utc;
@@ -1749,22 +1749,31 @@ impl StudioDb {
                 let kind_str: String = r.get(1)?;
                 let kind: ProviderKind = serde_json::from_str(&format!("\"{kind_str}\""))
                     .unwrap_or(ProviderKind::CustomHttp);
+                let base_url: Option<String> = r.get(5)?;
+                let model_id: Option<String> = r.get(6)?;
+                let config_json: String = r.get(10)?;
                 let caps_raw: String = r.get(11)?;
-                let mut capabilities: ProviderCapabilities = serde_json::from_str(&caps_raw)
-                    .unwrap_or_else(|_| default_capabilities(&kind));
-                capabilities.supports_reference_audio = provider_sends_reference_audio(&kind);
+                let parsed_caps: Option<ProviderCapabilities> =
+                    serde_json::from_str(&caps_raw).ok();
+                let capabilities = effective_capabilities_for_provider(
+                    &kind,
+                    model_id.as_deref(),
+                    base_url.as_deref(),
+                    &config_json,
+                    parsed_caps,
+                );
                 Ok(ProviderConfigRecord {
                     id: r.get(0)?,
                     kind,
                     name: r.get(2)?,
                     enabled: r.get::<_, i64>(3)? != 0,
                     is_default: r.get::<_, i64>(4)? != 0,
-                    base_url: r.get(5)?,
-                    model_id: r.get(6)?,
+                    base_url,
+                    model_id,
                     endpoint_id: r.get(7)?,
                     distribution_rights: r.get(8)?,
                     allowed_host: r.get(9)?,
-                    config_json: r.get(10)?,
+                    config_json,
                     capabilities,
                     created_at: r.get(12)?,
                     updated_at: r.get(13)?,
@@ -3671,7 +3680,7 @@ impl StudioDb {
             genre: rec.genre.clone(),
             mood: rec.mood.clone(),
             bpm: rec.bpm.clamp(40, 240),
-            duration_sec: rec.duration_sec.clamp(5, 300),
+            duration_sec: rec.duration_sec.clamp(5, 1800),
             sections_json: rec.sections_json.clone(),
             voice: rec.voice.clone(),
             vocal_language: rec.vocal_language.clone(),
@@ -3766,6 +3775,11 @@ mod tests {
         assert_eq!(providers.len(), 2);
         assert!(providers.iter().any(|p| p.kind == ProviderKind::LocaliosoundCloud));
         assert!(providers.iter().any(|p| p.kind == ProviderKind::LocalAcestep));
+        let local_prov = providers.iter().find(|p| p.kind == ProviderKind::LocalAcestep).unwrap();
+        assert_eq!(local_prov.capabilities.max_duration_sec, 600);
+        let cloud_prov = providers.iter().find(|p| p.kind == ProviderKind::LocaliosoundCloud).unwrap();
+        assert_eq!(cloud_prov.capabilities.allowed_durations_sec, Some(vec![15, 30]));
+        assert_eq!(cloud_prov.capabilities.max_duration_sec, 30);
 
         let sess = db.create_session("Test session", "Desc", Some("prov_local_acestep")).unwrap();
         let now = Utc::now().to_rfc3339();
@@ -5056,5 +5070,78 @@ mod tests {
         db.update_generation_job_failed("gj_sm", "unknown_outcome", "connection closed").unwrap();
         assert!(db.reset_generation_job_for_retry("gj_sm", "orig_idem_key").unwrap());
         assert_eq!(db.get_generation_job("gj_sm").unwrap().unwrap().idempotency_key, "orig_idem_key");
+    }
+
+    #[test]
+    fn list_providers_upgrades_legacy_caps_and_applies_max_duration_override() {
+        let db = StudioDb::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let mut legacy_caps = default_capabilities(&ProviderKind::LocalAcestep);
+        legacy_caps.max_duration_sec = 240;
+        let legacy_caps_json = serde_json::to_string(&legacy_caps).unwrap();
+
+        db.save_provider(&ProviderConfigRecord {
+            id: "prov_legacy_ace".into(),
+            kind: ProviderKind::LocalAcestep,
+            name: "Legacy ACE".into(),
+            enabled: true,
+            is_default: false,
+            base_url: Some("http://127.0.0.1:8000".into()),
+            model_id: Some("ace-step".into()),
+            endpoint_id: None,
+            distribution_rights: "eligible_for_public_library".into(),
+            allowed_host: Some("127.0.0.1".into()),
+            config_json: "{}".into(),
+            capabilities: legacy_caps,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+        // Force raw legacy 240s caps into SQLite
+        db.conn
+            .execute(
+                "UPDATE provider_configs SET capabilities_json = ?1 WHERE id = 'prov_legacy_ace'",
+                params![legacy_caps_json],
+            )
+            .unwrap();
+
+        let upgraded = db.get_provider("prov_legacy_ace").unwrap().unwrap();
+        assert_eq!(upgraded.capabilities.max_duration_sec, 600);
+
+        // Save Google Lyria 4 with custom max duration override
+        let lyria_caps = default_capabilities(&ProviderKind::GoogleLyria);
+        db.save_provider(&ProviderConfigRecord {
+            id: "prov_lyria4".into(),
+            kind: ProviderKind::GoogleLyria,
+            name: "Lyria 4".into(),
+            enabled: true,
+            is_default: false,
+            base_url: Some("https://generativelanguage.googleapis.com".into()),
+            model_id: Some("lyria-4".into()),
+            endpoint_id: None,
+            distribution_rights: "eligible_for_public_library".into(),
+            allowed_host: Some("generativelanguage.googleapis.com".into()),
+            config_json: r#"{"max_duration_sec": 420}"#.into(),
+            capabilities: lyria_caps,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+        let lyria = db.get_provider("prov_lyria4").unwrap().unwrap();
+        assert_eq!(lyria.capabilities.max_duration_sec, 420);
+        assert!(lyria.capabilities.supports_reference_audio);
+        assert!(lyria.capabilities.supports_vocals);
+
+        // Cloud must ignore max_duration_sec override and stay fixed [15, 30]
+        db.conn
+            .execute(
+                "UPDATE provider_configs SET config_json = '{\"max_duration_sec\": 900}' WHERE id = 'prov_localiosound_cloud'",
+                [],
+            )
+            .unwrap();
+        let cloud = db.get_provider("prov_localiosound_cloud").unwrap().unwrap();
+        assert_eq!(cloud.capabilities.duration_mode, "fixed_list");
+        assert_eq!(cloud.capabilities.allowed_durations_sec, Some(vec![15, 30]));
+        assert_eq!(cloud.capabilities.max_duration_sec, 30);
     }
 }

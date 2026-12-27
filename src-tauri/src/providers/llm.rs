@@ -249,7 +249,7 @@ pub async fn draft_lyrics(
     } else if duration_sec == 30 {
         100
     } else {
-        ((duration_sec as f64) * 3.4).round().clamp(15.0, 900.0) as i32
+        ((duration_sec as f64) * 3.4).round().clamp(15.0, 2500.0) as i32
     };
     let sys = format!(
         "Write original singable lyrics in language '{language}' for a {duration_sec}-second track (maximum {word_limit} words). Use section labels like [Intro], [Verse 1], [Chorus], [Outro] on their own lines. Match the project's musical mood and avoid forbidden themes. Return ONLY lyrics."

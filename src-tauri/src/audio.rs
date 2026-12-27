@@ -799,7 +799,7 @@ pub fn synthesize_demo_wav_styled(
     prov: &AudioProvenance<'_>,
 ) -> Vec<u8> {
     let sample_rate = 48_000u32;
-    let dur = duration_sec.clamp(3, 300) as usize;
+    let dur = duration_sec.clamp(3, 600) as usize;
     let (l, r) = synth_stereo_pcm(params, sample_rate as usize * dur, sample_rate);
     encode_stereo_f64_to_wav(sample_rate, &l, &r, prov.model_revision, prov.job_id)
 }

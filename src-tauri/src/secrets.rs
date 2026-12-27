@@ -50,6 +50,7 @@ pub fn llm_secret_key(llm_id: &str) -> String {
 pub const ACCOUNT_ACCESS_TOKEN_KEY: &str = "account:access_token";
 pub const ACCOUNT_REFRESH_TOKEN_KEY: &str = "account:refresh_token";
 pub const ACCOUNT_DEVICE_ID_KEY: &str = "account:device_id";
+pub const MCP_AUTH_TOKEN_KEY: &str = "mcp:auth_token";
 
 pub fn set_secret(key: &str, value: &str) -> Result<(), String> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, key)

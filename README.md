@@ -2,9 +2,11 @@
 
 # LocalioSound Studio
 
-**Local-first, open-source AI music studio for macOS, Windows & Linux.**  
-Generate music with your own AI models or cloud keys, import reference audio to generate similar tracks at any length and tempo, lock project-wide **Style DNA**, edit non-destructively with sample accuracy, analyze & master locally with pure-Rust DSP, mix onto multi-clip video timelines, and optionally publish curated tracks to [LocalioSound](https://localiosound.com).
+**Local-first, open-source AI music studio for macOS, Windows & Linux — with a built-in native MCP server for Codex, Antigravity & Claude.**  
+Let your AI coding agent produce music with you: create projects, lock **Style DNA**, generate **full-length tracks (up to 10–30 min)** with **Google Lyria 4 / 3.5 (`Gemini API v1beta`)**, **Local ACE-Step**, **RunPod**, and 8 more engines, import reference audio for similar-style generation, edit non-destructively with sample accuracy, analyze & master locally with pure-Rust DSP, mix onto multi-clip video timelines, and optionally publish curated tracks to [LocalioSound](https://localiosound.com).
 
+[![MCP Ready](https://img.shields.io/badge/MCP-Codex%20%C2%B7%20Antigravity%20%C2%B7%20Claude-FF5A36)](#-control-studio-from-codex-antigravity--claude-built-in-mcp-server)
+[![Google Lyria 4 / 3.5](https://img.shields.io/badge/Google_Lyria-4_%2F_3.5_(v1beta)-4285F4?logo=google&logoColor=white)](#-ai-engine-hub-11-providers--6-co-pilot-llms)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Tauri 2](https://img.shields.io/badge/Tauri-2.x-24C8D8?logo=tauri&logoColor=white)](https://tauri.app)
 [![Rust](https://img.shields.io/badge/Rust-stable-orange?logo=rust&logoColor=white)](https://www.rust-lang.org)
@@ -12,7 +14,7 @@ Generate music with your own AI models or cloud keys, import reference audio to 
 [![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-native-111827)](#prerequisites)
 [![EU AI Act](https://img.shields.io/badge/EU%20AI%20Act-Art.%2050%20metadata-10B981)](#compliance--security)
 
-[Features](#-features) · [Screenshots](#-screenshots) · [Architecture](ARCHITECTURE.md) · [AI Providers](#-ai-engine-hub-11-providers--6-co-pilot-llms) · [Video Mix (FFmpeg)](#-offline-video-mix-ffmpeg) · [Quick Start](#-quick-start) · [Releasing](RELEASING.md)
+[MCP (Codex · Antigravity · Claude)](#-control-studio-from-codex-antigravity--claude-built-in-mcp-server) · [Features](#-features) · [Screenshots](#-screenshots) · [AI Providers](#-ai-engine-hub-11-providers--6-co-pilot-llms) · [Architecture](ARCHITECTURE.md) · [Video Mix (FFmpeg)](#-offline-video-mix-ffmpeg) · [Quick Start](#-quick-start) · [Releasing](RELEASING.md)
 
 <br />
 
@@ -26,12 +28,70 @@ Generate music with your own AI models or cloud keys, import reference audio to 
 
 Most AI music tools live inside throwaway browser tabs with no project memory, no consistent sound across a series of tracks, and API keys pasted into third-party web forms.
 
-**LocalioSound Studio** is built like a focused developer workstation (inspired by **Antigravity / Codex**, tailored for audio):
+**LocalioSound Studio** is built like a focused developer workstation (inspired by **Codex, Antigravity & Claude**, tailored for audio):
 
+- **AI-Agent Native (Built-in MCP Server)** — control the entire studio directly from **Codex**, **Antigravity**, or **Claude** over local Streamable HTTP (`127.0.0.1:43118/mcp`) with live GUI updates, or `--mcp` stdio mode — zero Node.js/Python bridge required, 20 tools + 3 resources built straight into the Rust binary.
 - **Local-first & open source (MIT)** — sessions, takes, cuts, analyses, Style DNA, edit/mixer/timeline states, and waveform caches live in a local SQLite database (`studio.db`).
 - **Your keys never leave your OS** — API keys are stored natively in **macOS Keychain**, **Windows Credential Manager**, or **Linux Secret Service** and never enter the JavaScript/WebView context.
 - **No Node.js bridge or Docker required** — the backend is a single compiled Rust binary powered by Tauri 2.
 - **Optional cloud sync** — use Studio 100% standalone offline/BYOK, or sign in via PKCE S256 to sync approved tracks to the public LocalioSound catalog (with curator review kept neatly out of the way in Settings).
+
+---
+
+## 🤖 Control Studio from Codex, Antigravity & Claude (Built-in MCP Server)
+
+Turn **Codex**, **Antigravity**, or **Claude** into your hands-on AI music producer. Because the **MCP (Model Context Protocol)** server lives natively inside LocalioSound Studio's Rust backend, there is nothing extra to install — **no Node.js, no Python, no external wrapper**.
+
+- **Streamable HTTP (`http://127.0.0.1:43118/mcp`)** — real-time live GUI sync (`studio://mcp-changed`) and live playback control (`play` / `pause` / `stop` across slots `A`–`D`) while the app is open.
+- **stdio mode (`localiosound-desktop --mcp`)** — automatically forwards to the running GUI HTTP server when reachable for live UI updates, or runs headless directly against `studio.db` + OS Keychain for scripts and batch jobs.
+- **Companion Skill & Plugin Pack** — ready-to-use workflow instructions and plugin manifest live in [`agent-plugin/`](agent-plugin/README.md) ([`SKILL.md`](agent-plugin/skills/localiosound-studio/SKILL.md) · [`antigravity/plugin.json`](agent-plugin/antigravity/plugin.json)).
+
+### 3-Step Setup
+
+1. Open **LocalioSound Studio → Settings → Built-in MCP Server** and toggle **Enable MCP**.
+2. Pick your agent tab: **1. Codex**, **2. Antigravity**, or **3. Claude**.
+3. Click **Copy** (automatically includes your OS Keychain Bearer token) and paste into your client config:
+
+#### 1. Codex (`~/.codex/config.toml`)
+```toml
+[mcp_servers.localiosound_studio]
+url = "http://127.0.0.1:43118/mcp"
+http_headers = { Authorization = "Bearer <YOUR_MCP_TOKEN>" }
+```
+*(Or headless/auto-forwarding stdio: `command = "/Applications/LocalioSound Studio.app/Contents/MacOS/localiosound-desktop"`, `args = ["--mcp"]`.)*
+
+#### 2. Antigravity (`~/.gemini/antigravity/mcp_config.json`)
+```json
+{
+  "mcpServers": {
+    "localiosound-studio": {
+      "serverUrl": "http://127.0.0.1:43118/mcp",
+      "headers": { "Authorization": "Bearer <YOUR_MCP_TOKEN>" }
+    }
+  }
+}
+```
+*(Includes ready-to-use manifest at [`agent-plugin/antigravity/plugin.json`](agent-plugin/antigravity/plugin.json).)*
+
+#### 3. Claude (`claude mcp add` / `claude_desktop_config.json`)
+```bash
+claude mcp add --transport http localiosound-studio http://127.0.0.1:43118/mcp \
+  --header "Authorization: Bearer <YOUR_MCP_TOKEN>"
+```
+*(Claude Desktop stdio JSON snippet is one click away in Settings.)*
+
+### 20 MCP Tools & 3 Resources
+
+| Area | Tools / Resources |
+| --- | --- |
+| **Projects & Style DNA** | `list_sessions`, `create_session`, `get_style_dna`, `set_style_dna` |
+| **Providers & Queue** | `list_providers` (redacted), `get_provider_credits`, `get_generation_queue` |
+| **Music Generation** | `generate_track`, `generate_similar_track` (audio ref on `Local ACE-Step`, `RunPod`, `Google Lyria 4`) |
+| **Import, DSP & Editing** | `import_audio`, `analyze_track`, `propose_smart_cuts`, `create_cut`, `split_stems`, `master_track` |
+| **Video & Auditioning** | `analyze_video`, `list_takes`, `get_take_details`, `annotate_take`, `control_playback` |
+| **Read-Only Resources** | `localiosound://sessions`, `localiosound://providers`, `localiosound://status` |
+
+> **Security by Default:** Disabled out of the box (`enabled = false`), bound strictly to `127.0.0.1` with constant-time Bearer token auth (stored in OS Keychain), `Origin` validation (blocks browser DNS rebinding/CSRF), 2 MB payload cap, `allow_paid_generation = false` by default, configurable `max_variants_per_call` (`1–4`), and **live activity log** (last 50 calls) in Settings. **Public catalog publishing, emptying Trash, and reading/injecting raw API keys are permanently excluded from MCP.**
 
 ---
 
@@ -57,13 +117,20 @@ Most AI music tools live inside throwaway browser tabs with no project memory, n
 
 ## ✨ Features
 
+### Google Lyria 4 / 3.5 & Full-Length Track Generation
+| Feature | What it does |
+| --- | --- |
+| **Google Lyria 4 / 3.5 (`Gemini API v1beta`)** | First-class Gemini API support with one-click presets for **`lyria-4`** (45–300s, vocals & lyrics, **direct audio reference** `inlineData`), **`lyria-3.5`** / **`lyria-3-pro-preview`** (15–180s, vocals & lyrics), **`lyria-3-clip-preview`** (30s loops), plus backward-compatible legacy Vertex AI (`lyria-002`, `:predict`). Includes live connection check (`GET /v1beta/models/{model}`) and accurate billing links (AI Studio vs. Cloud Console). |
+| **Longer Tracks Across All Engines** | Raised default duration caps for range providers: **600s (10 min)** on `ACE-Step` / `RunPod` / `ComfyUI`, **480s (8 min)** on `fal.ai` / `Replicate` / `Suno`, **1200s (20 min)** on `Local CLI` / `Custom HTTP`, plus an optional per-provider **Max track duration (10–1800s / 30 min)** override inside AI Engine Hub. |
+| **Long-Form Lyrics & Timeouts** | Scaled request & polling timeouts (`360–600s`), expanded duration presets in Composer / Similar Style / Model Compare / Templates, and lyric word cap raised from `900` to **`2,500` words** for full songs. |
+
 ### Audio Import & Generate Similar Style
 | Feature | What it does |
 | --- | --- |
 | **Non-Destructive Audio Import** | Import local `WAV`, `FLAC`, `MP3`, `AAC`, `M4A`, or `OGG` files. The original file is preserved untouched, working audio stays plain (no EU AI Act watermark added), and imported tracks are blocked from public library publishing to protect copyrights. |
 | **Automatic BPM & Key Detection** | Every imported file is analyzed locally on import for real BPM (confidence-gated), Krumhansl-Schmuckler key, loudness, dynamics, and spectral balance. |
 | **Generate in a Similar Style** | One-click **Similar** dialog on imported or generated tracks builds a measured sonic profile and lets you pick **any target length** (within provider limits) and **custom tempo (BPM)** — overriding the Style DNA ±8 BPM clamp when desired. |
-| **Transparent Reference Support** | Clearly displays whether the active engine sends **direct audio reference (`reference_audio_base64`) + similarity strength slider** (`Local ACE-Step`, `RunPod Serverless`) or guides style via **measured text profile + key + BPM** (`LocalioSound Cloud`, `fal.ai`, `Replicate`, `ComfyUI`, `Google Lyria`, `ElevenLabs`, `Local CLI`, `Custom HTTP`). |
+| **Transparent Reference Support** | Clearly displays whether the active engine sends **direct audio reference** + similarity strength slider (`Local ACE-Step`, `RunPod Serverless`, `Google Lyria 4`) or guides style via **measured text profile + key + BPM** (`LocalioSound Cloud`, `fal.ai`, `Replicate`, `ComfyUI`, `Google Lyria 3.5 / 3`, `ElevenLabs`, `Local CLI`, `Custom HTTP`). |
 
 ### 5 Equalizer Waveform Modes & Live Playback
 | Feature | What it does |
@@ -105,19 +172,21 @@ Most AI music tools live inside throwaway browser tabs with no project memory, n
 ## 🧠 AI Engine Hub (11 Providers + 6 Co-pilot LLMs)
 
 ### Music Generation Providers
-| Group | Provider ID | Name | Execution | Audio Reference | Default Distribution Rights |
-| --- | --- | --- | --- | --- | --- |
-| **Cloud** | `localiosound_cloud` | LocalioSound Cloud | Async poll | Text + BPM/key | `eligible_for_public_library` |
-| **BYOK Cloud** | `runpod_serverless` | RunPod Serverless (ACE-Step) | Async poll | Direct audio ref | `eligible_for_public_library` |
-| **BYOK Cloud** | `fal_ai` | fal.ai (ACE-Step) | Async poll | Text + BPM/key | `eligible_for_public_library` |
-| **BYOK Cloud** | `replicate` | Replicate (ACE-Step) | Async poll | Text + BPM/key | `eligible_for_public_library` |
-| **BYOK Cloud** | `google_lyria` | Google Vertex / Lyria | Sync JSON/URL | Text + key | `eligible_for_public_library` |
-| **BYOK Cloud** | `elevenlabs_music` | ElevenLabs Music | Sync binary | Text + key | `private_library_only` |
-| **BYOK Cloud** | `suno_gateway` | Suno / Udio Gateway | Custom gateway | Text + BPM/key | `private_library_only` |
-| **Local AI** | `local_acestep` | Local ACE-Step (MPS / MLX / CUDA) | Sync binary | Direct audio ref | `eligible_for_public_library` |
-| **Local AI** | `comfyui_local` | Local ComfyUI (Workflow) | WebSocket | Text + BPM/key | `eligible_for_public_library` |
-| **Local AI** | `local_cli` | Local CLI / Custom Script | Subprocess | Text + BPM/key | `private_library_only` |
-| **Custom** | `custom_http` | Universal Custom HTTP Adapter (Blueprint) | Configurable | Text + BPM/key | `private_library_only` |
+| Group | Provider ID | Name | Execution | Max Duration (Default) | Audio Reference | Default Distribution Rights |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Cloud** | `localiosound_cloud` | LocalioSound Cloud | Async poll | Fixed `15 / 30s` | Text + BPM/key | `eligible_for_public_library` |
+| **BYOK Cloud** | `runpod_serverless` | RunPod Serverless (ACE-Step) | Async poll | `5–600s` (10 min)* | Direct audio ref | `eligible_for_public_library` |
+| **BYOK Cloud** | `fal_ai` | fal.ai (ACE-Step) | Async poll | `10–480s` (8 min)* | Text + BPM/key | `eligible_for_public_library` |
+| **BYOK Cloud** | `replicate` | Replicate (ACE-Step) | Async poll | `10–480s` (8 min)* | Text + BPM/key | `eligible_for_public_library` |
+| **BYOK Cloud** | `google_lyria` | Google Lyria 4 / 3.5 (Gemini API `v1beta`; legacy Vertex `lyria-002`) | Sync JSON | `45–300s` (`lyria-4`) / `15–180s` (`3.5`)* | Direct audio ref (`lyria-4`) / Text + key + BPM | `eligible_for_public_library` |
+| **BYOK Cloud** | `elevenlabs_music` | ElevenLabs Music | Sync binary | `5–300s` (5 min)* | Text + key | `private_library_only` |
+| **BYOK Cloud** | `suno_gateway` | Suno / Udio Gateway | Custom gateway | `10–480s` (8 min)* | Text + BPM/key | `private_library_only` |
+| **Local AI** | `local_acestep` | Local ACE-Step (MPS / MLX / CUDA) | Sync binary | `5–600s` (10 min)* | Direct audio ref | `eligible_for_public_library` |
+| **Local AI** | `comfyui_local` | Local ComfyUI (Workflow) | WebSocket | `5–600s` (10 min)* | Text + BPM/key | `eligible_for_public_library` |
+| **Local AI** | `local_cli` | Local CLI / Custom Script | Subprocess | `5–1200s` (20 min)* | Text + BPM/key | `private_library_only` |
+| **Custom** | `custom_http` | Universal Custom HTTP Adapter (Blueprint) | Configurable | `5–1200s` (20 min)* | Text + BPM/key | `private_library_only` |
+
+<sub>*Range providers support an optional per-provider `max_duration_sec` override up to **`1800s` (30 min)** in AI Engine Hub. `LocalioSound Cloud` remains strictly fixed to `[15, 30]s`.</sub>
 
 ### Style-Aware LLM Co-pilot
 Used for prompt refinement, lyrics drafting, metadata suggestions, and style guidance aligned with the active session's **Style DNA**:
@@ -142,7 +211,8 @@ flowchart LR
   end
 
   subgraph CORE["Native Backend — src-tauri/ (Tauri 2 + Rust)"]
-    CMD["135 Tauri IPC Commands<br/>(rename_all = snake_case)"]
+    CMD["139 Tauri IPC Commands<br/>(rename_all = snake_case)"]
+    MCP["Built-in MCP Server (mcp.rs)<br/>HTTP 127.0.0.1 + --mcp stdio<br/>(Codex · Antigravity · Claude)"]
     DB[("SQLite<br/>studio.db")]
     SEC["OS Keychain Vault<br/>(keyring v3)"]
     DSP["Pure-Rust DSP & Studio Audio<br/>Analysis · Editor · Mixer · Stems<br/>Chroma · Drift · RIFF Art. 50"]
@@ -285,6 +355,10 @@ See **[RELEASING.md](RELEASING.md)** for the live Bunny.net configuration (`http
 
 ```text
 localiosoundapp/
+├── agent-plugin/               # Companion MCP setup guide, skill & plugin manifest
+│   ├── README.md               # 1. Codex · 2. Antigravity · 3. Claude setup guide
+│   ├── skills/localiosound-studio/SKILL.md
+│   └── antigravity/plugin.json
 ├── app/                        # React 19 + TypeScript + Vite 6 + Tailwind v4 UI
 │   └── src/
 │       ├── components/         # Sidebar, TopBar, StyleDnaBar, ComposerBar, TakeCard,
@@ -294,7 +368,7 @@ localiosoundapp/
 │       │                       # LibraryView, AnalyticsView, ProvidersView, QueueView,
 │       │                       # PromptTemplatesModal, ModelCompareModal, TrashModal,
 │       │                       # BackupModal, AboutDialog, HelpPanel, PrototypesModal,
-│       │                       # CuratorView, AccountView, TransportBar, CommandPalette
+│       │                       # McpSettingsCard, CuratorView, AccountView, TransportBar, CommandPalette
 │       ├── help/               # Bilingual offline Help manual (EN / CS)
 │       ├── lib/                # Typed IPC bridge, HMR-safe audio engine, catalog, status helpers
 │       ├── i18n/               # EN / CS translations
@@ -302,7 +376,8 @@ localiosoundapp/
 ├── src-tauri/                  # Rust + Tauri 2 native backend
 │   ├── capabilities/           # Tauri v2 window/drag/shell permissions
 │   └── src/
-│       ├── main.rs             # 135 IPC commands & app bootstrap
+│       ├── main.rs             # 139 IPC commands, --mcp stdio & app bootstrap
+│       ├── mcp.rs              # Built-in MCP server (HTTP + stdio for Codex, Antigravity, Claude)
 │       ├── db.rs               # SQLite studio.db, trash, analytics, migrations
 │       ├── secrets.rs          # OS Keychain vault + write-through cache
 │       ├── audio.rs            # DSP: loop, extend, inpaint, mastering EQ, 4-stem split, 128-pt peaks

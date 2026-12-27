@@ -9,6 +9,17 @@ export interface BundledReleaseNote {
 const RELEASE_NOTES: Record<Lang, BundledReleaseNote[]> = {
   cs: [
     {
+      version: '1.1.0',
+      date: '2026-12-27',
+      highlights: [
+        'Upgrade Google Lyria na Gemini API v1beta: podpora modelů Lyria 4 (45–300 s, vokály/texty a přímá audio reference), Lyria 3.5 (15–180 s), Lyria 3 Pro Preview a Lyria 3 Clip Preview (30 s) se zachováním zpětné kompatibility pro legacy Vertex AI (lyria-002).',
+        'Živý test připojení pro Gemini API v1beta a oddělený odkaz na fakturaci (AI Studio vs. Cloud Console pro legacy Vertex).',
+        'Delší skladby pro ostatní modely: zvýšené výchozí limity délky (ACE-Step/RunPod/ComfyUI 600 s, fal.ai/Replicate/Suno 480 s, Local CLI/Custom HTTP 1200 s) + volitelné pole „Max. délka skladby“ (10–1800 s) u každého range poskytovatele.',
+        'Delší časové limity síťových požadavků a pollingu, rozšířené předvolby délek v Composeru, Podobné skladbě, porovnání modelů i šablonách a navýšený limit slov pro texty písní.',
+        'Vestavěný lokální MCP server (Streamable HTTP + --mcp stdio) s 20 nástroji a 3 zdroji pro Codex, Antigravity a Claude (v Nastavení, ve výchozím stavu vypnutý, s Bearer tokenem v OS Keychainu, limitem variant a zákazem veřejného publikování i vysypání koše) + doprovodný balíček agent-plugin/.',
+      ],
+    },
+    {
       version: '1.0.0',
       date: '2026-12-27',
       highlights: [
@@ -24,6 +35,17 @@ const RELEASE_NOTES: Record<Lang, BundledReleaseNote[]> = {
     },
   ],
   en: [
+    {
+      version: '1.1.0',
+      date: '2026-12-27',
+      highlights: [
+        'Upgraded Google Lyria to Gemini API v1beta: supports Lyria 4 (45–300s, vocals/lyrics & direct audio reference), Lyria 3.5 (15–180s), Lyria 3 Pro Preview, and Lyria 3 Clip Preview (30s), keeping backward compatibility for legacy Vertex AI (lyria-002).',
+        'Live connection check for Gemini API v1beta and accurate billing links (AI Studio vs. Cloud Console for legacy Vertex).',
+        'Longer tracks across other models: raised default max durations (ACE-Step/RunPod/ComfyUI 600s, fal.ai/Replicate/Suno 480s, Local CLI/Custom HTTP 1200s) plus optional per-provider max duration override (10–1800s).',
+        'Extended request/polling timeouts, expanded duration presets in Composer, Similar Style, Model Compare, and Templates, and raised lyric word cap for full-length songs.',
+        'Built-in local MCP server (Streamable HTTP + --mcp stdio) exposing 20 tools and 3 resources for Codex, Antigravity, and Claude (in Settings, disabled by default, OS Keychain Bearer token, variant cap, and hard exclusion of public publishing and Trash emptying) plus companion agent-plugin/ pack.',
+      ],
+    },
     {
       version: '1.0.0',
       date: '2026-12-27',

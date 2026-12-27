@@ -111,7 +111,7 @@ export const LIBRARY_GENRES: GenreDef[] = [
 export function maxLyricWordsForDuration(durationSec: number): number {
   if (durationSec === 15) return 50;
   if (durationSec === 30) return 100;
-  return Math.max(15, Math.min(900, Math.round(durationSec * 3.4)));
+  return Math.max(15, Math.min(2500, Math.round(durationSec * 3.4)));
 }
 
 export type PublicLibraryEligibility = 'eligible_for_public_library' | 'private_library_only';

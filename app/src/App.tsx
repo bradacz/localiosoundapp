@@ -847,6 +847,76 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  // Live GUI sync & playback control driven by built-in MCP server
+  const mcpRefreshRef = useRef<() => Promise<void>>(async () => {});
+  mcpRefreshRef.current = async () => {
+    await refreshCore();
+  };
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void desktopApi
+      .onMcpChanged((payload) => {
+        if (!active) return;
+        if (payload.kind === 'refresh') {
+          void mcpRefreshRef.current();
+          if (payload.session_id) {
+            setActiveSessionId((cur) => cur || payload.session_id || null);
+          }
+          return;
+        }
+        if (payload.kind === 'playback') {
+          if (payload.action === 'pause') {
+            audioEngine.pause();
+          } else if (payload.action === 'stop') {
+            audioEngine.stop();
+          } else if (payload.action === 'play') {
+            if (payload.take_id) {
+              void desktopApi.listTakes().then((all) => {
+                const found = all.find((t) => t.id === payload.take_id);
+                if (!found?.file_path) {
+                  void audioEngine.play();
+                  return;
+                }
+                const slot = (['A', 'B', 'C', 'D'].includes(String(payload.slot))
+                  ? String(payload.slot)
+                  : 'A') as SlotId;
+                const url = mediaUrlFromPath(found.file_path);
+                let lufs: number | null = null;
+                if (found.qa_json) {
+                  try {
+                    lufs = JSON.parse(found.qa_json).estimated_lufs ?? null;
+                  } catch {
+                    lufs = null;
+                  }
+                }
+                audioEngine.loadSlot(
+                  slot,
+                  url,
+                  lang === 'cs' ? found.title_cs : found.title_en,
+                  found.duration_sec,
+                  lufs,
+                );
+                audioEngine.selectSlot(slot);
+                void audioEngine.play();
+              });
+            } else {
+              void audioEngine.play();
+            }
+          }
+        }
+      })
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      });
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, [lang]);
+
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) ?? null,
     [sessions, activeSessionId],
@@ -1416,7 +1486,7 @@ export const App: React.FC = () => {
             Math.abs(cur - raw) < Math.abs(prev - raw) ? cur : prev,
           );
         }
-        return Math.max(caps?.min_duration_sec ?? 5, Math.min(caps?.max_duration_sec ?? 300, raw));
+        return Math.max(caps?.min_duration_sec ?? 5, Math.min(caps?.max_duration_sec ?? 600, raw));
       };
       const basePrompt = prompt.trim() || `${activeStyleDna.genre} ${activeStyleDna.subgenre} theme`.trim();
       for (let i = 0; i < roles.length; i++) {

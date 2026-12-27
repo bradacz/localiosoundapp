@@ -102,7 +102,7 @@ export const PromptTemplatesModal: React.FC<PromptTemplatesModalProps> = ({
                 <div className="flex items-center gap-2 flex-wrap">
                   <input type="number" min={40} max={240} value={bpm} onChange={(e) => setBpm(Number(e.target.value) || 110)} className="w-20 bg-[#090A0D] border border-white/[0.08] rounded px-2 py-1 font-mono text-white" />
                   <span className="text-[#687283]">BPM</span>
-                  <input type="number" min={5} max={300} value={durationSec} onChange={(e) => setDurationSec(Number(e.target.value) || 30)} className="w-20 bg-[#090A0D] border border-white/[0.08] rounded px-2 py-1 font-mono text-white" />
+                  <input type="number" min={5} max={1800} value={durationSec} onChange={(e) => setDurationSec(Number(e.target.value) || 30)} className="w-20 bg-[#090A0D] border border-white/[0.08] rounded px-2 py-1 font-mono text-white" />
                   <span className="text-[#687283]">s</span>
                   <button
                     type="button"

@@ -5,7 +5,10 @@ use crate::audio::{
 use crate::db::ProviderConfigRecord;
 use crate::providers::custom_http::{execute_custom_http, fetch_custom_http_balance, test_custom_http, CustomHttpConfig};
 use crate::providers::security::{validate_path_segment, validate_provider_url, validate_same_origin_url};
-use crate::providers::types::{ConnectionTestResult, GenerateTrackOutput, GenerateTrackRequest, ProviderCreditsInfo, ProviderKind};
+use crate::providers::types::{
+    is_vertex_lyria, provider_sends_reference_audio, ConnectionTestResult, GenerateTrackOutput,
+    GenerateTrackRequest, ProviderCreditsInfo, ProviderKind,
+};
 use crate::secrets::redact_secrets;
 use base64::Engine;
 use chrono::Utc;
@@ -244,7 +247,84 @@ pub async fn test_provider_connection(
                 },
             }
         }
-        ProviderKind::FalAi | ProviderKind::GoogleLyria => {
+        ProviderKind::GoogleLyria => {
+            let Some(key) = secret.map(str::trim).filter(|s| !s.is_empty()) else {
+                return ConnectionTestResult {
+                    ok: false,
+                    latency_ms: start.elapsed().as_millis(),
+                    status_code: None,
+                    message: "Missing Gemini API key / Vertex OAuth token in OS Keychain.".into(),
+                };
+            };
+            if is_vertex_lyria(provider.model_id.as_deref(), provider.base_url.as_deref()) {
+                return ConnectionTestResult {
+                    ok: true,
+                    latency_ms: start.elapsed().as_millis(),
+                    status_code: None,
+                    message: "Vertex OAuth token stored in OS Keychain (live API check not available — verify by running a test generation).".into(),
+                };
+            }
+            let (gen_url, safe_model) = match build_gemini_lyria_endpoint(
+                provider.base_url.as_deref(),
+                provider.model_id.as_deref(),
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return ConnectionTestResult {
+                        ok: false,
+                        latency_ms: start.elapsed().as_millis(),
+                        status_code: None,
+                        message: e,
+                    };
+                }
+            };
+            let check_url = gen_url
+                .strip_suffix(":generateContent")
+                .unwrap_or(&gen_url)
+                .to_string();
+            let valid = match validate_provider_url(&check_url, false, provider.allowed_host.as_deref()) {
+                Ok(u) => u,
+                Err(e) => {
+                    return ConnectionTestResult {
+                        ok: false,
+                        latency_ms: start.elapsed().as_millis(),
+                        status_code: None,
+                        message: e,
+                    };
+                }
+            };
+            match http
+                .get(valid)
+                .header("x-goog-api-key", key)
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => ConnectionTestResult {
+                    ok: true,
+                    latency_ms: start.elapsed().as_millis(),
+                    status_code: Some(resp.status().as_u16()),
+                    message: format!("Google Lyria ({safe_model}) ready (HTTP {})", resp.status().as_u16()),
+                },
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let err_msg = format_http_error(&format!("Google Lyria ({safe_model})"), resp, &[key]).await;
+                    ConnectionTestResult {
+                        ok: false,
+                        latency_ms: start.elapsed().as_millis(),
+                        status_code: Some(status),
+                        message: err_msg,
+                    }
+                }
+                Err(e) => ConnectionTestResult {
+                    ok: false,
+                    latency_ms: start.elapsed().as_millis(),
+                    status_code: None,
+                    message: format!("Google Lyria unreachable: {}", redact_secrets(&e.to_string(), &[key])),
+                },
+            }
+        }
+        ProviderKind::FalAi => {
             let has_key = secret.map(|s| !s.trim().is_empty()).unwrap_or(false);
             ConnectionTestResult {
                 ok: has_key,
@@ -308,6 +388,235 @@ fn read_audio_b64_opt(path: Option<&str>) -> Option<String> {
     }
     let bytes = std::fs::read(p).ok()?;
     Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+fn read_audio_inline_part(path: Option<&str>) -> Option<(String, String)> {
+    let p = path?.trim();
+    if p.is_empty() {
+        return None;
+    }
+    let meta = std::fs::metadata(p).ok()?;
+    if meta.len() > 15 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(p).ok()?;
+    let ext_hint = std::path::Path::new(p)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let fmt = sniff_audio_format(&bytes).or(ext_hint.as_deref()).unwrap_or("wav");
+    let mime = match fmt {
+        "mp3" | "mpeg" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "ogg" | "opus" => "audio/ogg",
+        "m4a" | "aac" => "audio/mp4",
+        _ => "audio/wav",
+    };
+    Some((
+        mime.to_string(),
+        base64::engine::general_purpose::STANDARD.encode(bytes),
+    ))
+}
+
+pub fn build_gemini_lyria_endpoint(
+    base_url: Option<&str>,
+    model_id: Option<&str>,
+) -> Result<(String, String), String> {
+    let raw_base = base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://generativelanguage.googleapis.com")
+        .trim_end_matches('/');
+    let clean_base = raw_base
+        .strip_suffix("/v1beta")
+        .or_else(|| raw_base.strip_suffix("/v1"))
+        .unwrap_or(raw_base)
+        .trim_end_matches('/');
+    let raw_model = model_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("lyria-4");
+    let raw_model = raw_model.strip_prefix("models/").unwrap_or(raw_model);
+    let safe_model = validate_path_segment(raw_model, "Google Lyria model", false)?;
+    Ok((
+        format!("{clean_base}/v1beta/models/{safe_model}:generateContent"),
+        safe_model.to_string(),
+    ))
+}
+
+pub fn build_gemini_lyria_payload(
+    req: &GenerateTrackRequest,
+    model_id: &str,
+    ref_audio: Option<(&str, &str)>,
+) -> Value {
+    let mut prompt = req.prompt.trim().to_string();
+    let model_lower = model_id.trim().to_ascii_lowercase();
+
+    if !model_lower.contains("clip") {
+        prompt.push_str(&format!(
+            "\nTarget duration: approximately {} seconds.",
+            req.duration_sec
+        ));
+    }
+
+    let lower = prompt.to_ascii_lowercase();
+    if req.bpm > 0 && !lower.contains("bpm") {
+        prompt.push_str(&format!("\nTempo: {} BPM.", req.bpm));
+    }
+    if let Some(k) = req.musical_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !lower.contains(&k.to_ascii_lowercase()) {
+            prompt.push_str(&format!("\nKey: {k}."));
+        }
+    }
+
+    if req.voice == "instrumental" {
+        prompt.push_str("\nInstrumental only, no vocals or lyrics.");
+    } else {
+        prompt.push_str(&format!(
+            "\nVocals: {} ({}).",
+            req.voice, req.vocal_language
+        ));
+        if let Some(lyr) = req.lyrics.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            prompt.push_str(&format!("\nLyrics:\n{lyr}"));
+        }
+    }
+
+    if let Some(neg) = req
+        .negative_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        prompt.push_str(&format!("\nAvoid: {neg}."));
+    }
+
+    let mut parts = vec![json!({ "text": prompt })];
+    if let Some((mime, b64)) = ref_audio {
+        let pct = (req.style_strength.unwrap_or(0.65) * 100.0)
+            .round()
+            .clamp(10.0, 100.0) as i32;
+        if let Some(text_obj) = parts[0].as_object_mut() {
+            if let Some(t) = text_obj.get("text").and_then(|v| v.as_str()).map(String::from) {
+                text_obj.insert(
+                    "text".into(),
+                    json!(format!(
+                        "{t}\nUse the attached reference audio to guide style, instrumentation, and production feel (similarity target: {pct}%)."
+                    )),
+                );
+            }
+        }
+        parts.push(json!({
+            "inlineData": {
+                "mimeType": mime,
+                "data": b64,
+            }
+        }));
+    }
+
+    json!({
+        "contents": [{
+            "role": "user",
+            "parts": parts,
+        }],
+        "generationConfig": {
+            "responseModalities": ["AUDIO", "TEXT"],
+        }
+    })
+}
+
+fn format_from_mime(mime: &str) -> &'static str {
+    let m = mime.to_ascii_lowercase();
+    if m.contains("wav") {
+        "wav"
+    } else if m.contains("flac") {
+        "flac"
+    } else if m.contains("ogg") || m.contains("opus") {
+        "ogg"
+    } else {
+        "mp3"
+    }
+}
+
+pub fn parse_gemini_lyria_response(rj: &Value) -> Result<(Vec<u8>, String), String> {
+    let mut text_notes: Vec<String> = Vec::new();
+    let mut fallback_audio: Option<(Vec<u8>, String)> = None;
+
+    if let Some(parts) = rj
+        .pointer("/candidates/0/content/parts")
+        .and_then(|v| v.as_array())
+    {
+        for part in parts {
+            if let Some(t) = part.get("text").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                text_notes.push(t.to_string());
+            }
+            let inline = part.get("inlineData").or_else(|| part.get("inline_data"));
+            if let Some(obj) = inline {
+                if let Some(raw_b64) = obj.get("data").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    let mime = obj
+                        .get("mimeType")
+                        .or_else(|| obj.get("mime_type"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let clean_b64 = raw_b64.split(',').next_back().unwrap_or(raw_b64);
+                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(clean_b64) {
+                        let sniffed = sniff_audio_format(&bytes);
+                        if mime.to_ascii_lowercase().starts_with("audio/") || sniffed.is_some() {
+                            let fmt = sniffed.unwrap_or_else(|| format_from_mime(mime)).to_string();
+                            return Ok((bytes, fmt));
+                        }
+                        if fallback_audio.is_none() {
+                            fallback_audio = Some((bytes, format_from_mime(mime).to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(outputs) = rj.get("outputs").and_then(|v| v.as_array()) {
+        for out in outputs {
+            if out.get("type").and_then(|v| v.as_str()) == Some("audio") {
+                if let Some(raw_b64) = out.get("data").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    let mime = out
+                        .get("mime_type")
+                        .or_else(|| out.get("mimeType"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("audio/mpeg");
+                    let clean_b64 = raw_b64.split(',').next_back().unwrap_or(raw_b64);
+                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(clean_b64) {
+                        let fmt = sniff_audio_format(&bytes)
+                            .unwrap_or_else(|| format_from_mime(mime))
+                            .to_string();
+                        return Ok((bytes, fmt));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(found) = fallback_audio {
+        return Ok(found);
+    }
+
+    let mut reasons = Vec::new();
+    if let Some(br) = rj.pointer("/promptFeedback/blockReason").and_then(|v| v.as_str()) {
+        reasons.push(format!("blockReason={br}"));
+    }
+    if let Some(fr) = rj.pointer("/candidates/0/finishReason").and_then(|v| v.as_str()) {
+        reasons.push(format!("finishReason={fr}"));
+    }
+    if !text_notes.is_empty() {
+        let joined: String = text_notes.join(" ").chars().take(180).collect();
+        reasons.push(format!("text='{joined}'"));
+    }
+    if reasons.is_empty() {
+        Err("Google Lyria response did not contain audio data (inlineData / outputs).".into())
+    } else {
+        Err(format!(
+            "Google Lyria response did not contain audio data ({}).",
+            reasons.join(", ")
+        ))
+    }
 }
 
 fn demo_fallback_output(req: &GenerateTrackRequest, model_rev: &str) -> Result<GenerateTrackOutput, String> {
@@ -456,7 +765,7 @@ pub async fn execute_generation(
             )?;
             let ref_b64 = read_audio_b64_opt(req.reference_audio_path.as_deref());
             let src_b64 = read_audio_b64_opt(req.source_audio_path.as_deref());
-            let mut post_req = http.post(url);
+            let mut post_req = http.post(url).timeout(Duration::from_secs(600));
             if let Some(idem) = req.idempotency_key.as_deref().filter(|s| !s.trim().is_empty()) {
                 post_req = post_req.header("Idempotency-Key", idem);
             }
@@ -688,7 +997,8 @@ pub async fn execute_generation(
             let data: Value = submit.json().await.map_err(|e| e.to_string())?;
             let job_id = data["id"].as_str().ok_or("RunPod response missing job id.")?.to_string();
 
-            for _ in 0..150 {
+            let max_polls = if req.duration_sec > 180 { 300 } else { 150 };
+            for _ in 0..max_polls {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let poll = http
                     .get(format!("https://api.runpod.ai/v2/{endpoint}/status/{job_id}"))
@@ -780,7 +1090,8 @@ pub async fn execute_generation(
             let valid_resp_url = validate_provider_url(&resp_url, false, Some("queue.fal.run"))?;
             let req_id = sub_json["request_id"].as_str().map(|s| s.to_string());
 
-            for _ in 0..120 {
+            let max_polls = if req.duration_sec > 180 { 240 } else { 120 };
+            for _ in 0..max_polls {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let st = http.get(valid_status_url.clone()).header("Authorization", format!("Key {key}")).send().await.map_err(|e| redact_secrets(&e.to_string(), &[key]))?;
                 if !st.status().is_success() {
@@ -871,7 +1182,8 @@ pub async fn execute_generation(
             let valid_poll_url = validate_provider_url(&poll_url, false, Some("api.replicate.com"))?;
             let job_id = pj["id"].as_str().map(|s| s.to_string());
 
-            for _ in 0..120 {
+            let max_polls = if req.duration_sec > 180 { 240 } else { 120 };
+            for _ in 0..max_polls {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let res = http.get(valid_poll_url.clone()).bearer_auth(key).send().await.map_err(|e| redact_secrets(&e.to_string(), &[key]))?;
                 if !res.status().is_success() {
@@ -906,42 +1218,83 @@ pub async fn execute_generation(
             Err("Replicate prediction timed out.".into())
         }
         ProviderKind::GoogleLyria => {
-            let token = secret.ok_or("Missing Google Cloud / Vertex AI OAuth token in OS Keychain.")?;
-            let url = provider.base_url.as_deref().ok_or("Missing Vertex AI endpoint URL for Google Lyria.")?;
-            if !url.contains(":predict") {
-                return Err("Google Lyria URL must be a full Vertex AI endpoint ending with ':predict' (e.g. https://us-central1-aiplatform.googleapis.com/v1/projects/PROJECT/locations/us-central1/publishers/google/models/lyria-002:predict).".into());
+            if is_vertex_lyria(provider.model_id.as_deref(), provider.base_url.as_deref()) {
+                let token = secret.ok_or("Missing Google Cloud / Vertex AI OAuth token in OS Keychain.")?;
+                let url = provider.base_url.as_deref().ok_or("Missing Vertex AI endpoint URL for Google Lyria.")?;
+                if !url.contains(":predict") {
+                    return Err("Google Lyria Vertex URL must end with ':predict' (e.g. https://us-central1-aiplatform.googleapis.com/v1/projects/PROJECT/locations/us-central1/publishers/google/models/lyria-002:predict).".into());
+                }
+                let valid = validate_provider_url(url, false, provider.allowed_host.as_deref())?;
+                let resp = http
+                    .post(valid)
+                    .bearer_auth(token)
+                    .timeout(Duration::from_secs(180))
+                    .json(&json!({
+                        "instances": [{
+                            "prompt": req.prompt,
+                            "negative_prompt": req.negative_prompt,
+                            "seed": req.seed,
+                        }]
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| redact_secrets(&e.to_string(), &[token]))?;
+                if !resp.status().is_success() {
+                    return Err(format_http_error("Google Lyria (Vertex)", resp, &[token]).await);
+                }
+                let rj: Value = resp.json().await.map_err(|e| e.to_string())?;
+                let b64 = rj["predictions"][0]["audioContent"]
+                    .as_str()
+                    .or_else(|| rj["predictions"][0]["bytesBase64Encoded"].as_str())
+                    .ok_or("Lyria response missing audioContent/bytesBase64Encoded")?;
+                let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())?;
+                let fmt = sniff_audio_format(&bytes).unwrap_or("wav");
+                Ok(GenerateTrackOutput {
+                    bytes,
+                    audio_format: fmt.into(),
+                    model_revision: model_rev,
+                    external_job_id: None,
+                    is_demo: false,
+                })
+            } else {
+                let key = secret.ok_or("Missing Gemini API key in OS Keychain for Google Lyria.")?;
+                let (endpoint_url, safe_model) = build_gemini_lyria_endpoint(
+                    provider.base_url.as_deref(),
+                    provider.model_id.as_deref(),
+                )?;
+                let valid = validate_provider_url(&endpoint_url, false, provider.allowed_host.as_deref())?;
+                let ref_part = if provider_sends_reference_audio(
+                    &provider.kind,
+                    provider.model_id.as_deref(),
+                    provider.base_url.as_deref(),
+                ) {
+                    read_audio_inline_part(req.reference_audio_path.as_deref())
+                } else {
+                    None
+                };
+                let ref_slice = ref_part.as_ref().map(|(m, b)| (m.as_str(), b.as_str()));
+                let payload = build_gemini_lyria_payload(req, &safe_model, ref_slice);
+                let resp = http
+                    .post(valid)
+                    .header("x-goog-api-key", key)
+                    .timeout(Duration::from_secs(360))
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| redact_secrets(&e.to_string(), &[key]))?;
+                if !resp.status().is_success() {
+                    return Err(format_http_error("Google Lyria", resp, &[key]).await);
+                }
+                let rj: Value = resp.json().await.map_err(|e| e.to_string())?;
+                let (bytes, fmt) = parse_gemini_lyria_response(&rj)?;
+                Ok(GenerateTrackOutput {
+                    bytes,
+                    audio_format: fmt,
+                    model_revision: safe_model,
+                    external_job_id: None,
+                    is_demo: false,
+                })
             }
-            let valid = validate_provider_url(url, false, provider.allowed_host.as_deref())?;
-            let resp = http
-                .post(valid)
-                .bearer_auth(token)
-                .json(&json!({
-                    "instances": [{
-                        "prompt": req.prompt,
-                        "negative_prompt": req.negative_prompt,
-                        "seed": req.seed,
-                    }]
-                }))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            if !resp.status().is_success() {
-                return Err(format_http_error("Google Lyria", resp, &[token]).await);
-            }
-            let rj: Value = resp.json().await.map_err(|e| e.to_string())?;
-            let b64 = rj["predictions"][0]["audioContent"]
-                .as_str()
-                .or_else(|| rj["predictions"][0]["bytesBase64Encoded"].as_str())
-                .ok_or("Lyria response missing audioContent/bytesBase64Encoded")?;
-            let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())?;
-            let fmt = sniff_audio_format(&bytes).unwrap_or("wav");
-            Ok(GenerateTrackOutput {
-                bytes,
-                audio_format: fmt.into(),
-                model_revision: model_rev,
-                external_job_id: None,
-                is_demo: false,
-            })
         }
         ProviderKind::ElevenlabsMusic => {
             let key = secret.ok_or("Missing ElevenLabs API key in OS Keychain.")?;
@@ -950,6 +1303,7 @@ pub async fn execute_generation(
             let resp = http
                 .post(valid)
                 .header("xi-api-key", key)
+                .timeout(Duration::from_secs(360))
                 .json(&json!({
                     "prompt": req.prompt,
                     "music_length_ms": req.duration_sec * 1000,
@@ -999,8 +1353,9 @@ pub async fn execute_generation(
             let submit_json: Value = resp.json().await.map_err(|e| e.to_string())?;
             let prompt_id = submit_json["prompt_id"].as_str().ok_or("ComfyUI missing prompt_id")?.to_string();
 
+            let ws_timeout_sec = if req.duration_sec > 180 { 360 } else { 180 };
             if let Some(ws) = ws_stream.as_mut() {
-                let deadline = tokio::time::sleep(Duration::from_secs(180));
+                let deadline = tokio::time::sleep(Duration::from_secs(ws_timeout_sec));
                 tokio::pin!(deadline);
                 loop {
                     tokio::select! {
@@ -1023,7 +1378,8 @@ pub async fn execute_generation(
             }
 
             // Poll /history/{prompt_id} so dropped/unavailable WebSockets still wait for completion.
-            for attempt in 0..90 {
+            let max_attempts = if req.duration_sec > 180 { 180 } else { 90 };
+            for attempt in 0..max_attempts {
                 let hist_resp = http
                     .get(format!("{base}/history/{prompt_id}"))
                     .send()
@@ -1066,7 +1422,7 @@ pub async fn execute_generation(
                         }
                     }
                 }
-                if attempt < 89 {
+                if attempt + 1 < max_attempts {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             }
@@ -1105,11 +1461,11 @@ pub async fn execute_generation(
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(payload.to_string().as_bytes()).await;
             }
-            let output = tokio::time::timeout(Duration::from_secs(300), child.wait_with_output())
+            let output = tokio::time::timeout(Duration::from_secs(600), child.wait_with_output())
                 .await
                 .map_err(|_| {
                     let _ = std::fs::remove_file(&out_path);
-                    "Local CLI timed out after 300s.".to_string()
+                    "Local CLI timed out after 600s.".to_string()
                 })?
                 .map_err(|e| {
                     let _ = std::fs::remove_file(&out_path);
@@ -1166,7 +1522,7 @@ pub fn billing_url_for_kind(kind: &ProviderKind) -> Option<&'static str> {
         ProviderKind::ElevenlabsMusic => Some("https://elevenlabs.io/app/subscription"),
         ProviderKind::FalAi => Some("https://fal.ai/dashboard/billing"),
         ProviderKind::Replicate => Some("https://replicate.com/account/billing"),
-        ProviderKind::GoogleLyria => Some("https://console.cloud.google.com/billing"),
+        ProviderKind::GoogleLyria => Some("https://aistudio.google.com/spend"),
         _ => None,
     }
 }
@@ -1208,7 +1564,13 @@ pub async fn fetch_provider_credits(
     local_total_sec: i64,
 ) -> ProviderCreditsInfo {
     let checked_at = Utc::now().to_rfc3339();
-    let billing_url = billing_url_for_kind(&provider.kind).map(String::from);
+    let billing_url = if provider.kind == ProviderKind::GoogleLyria
+        && is_vertex_lyria(provider.model_id.as_deref(), provider.base_url.as_deref())
+    {
+        Some("https://console.cloud.google.com/billing".to_string())
+    } else {
+        billing_url_for_kind(&provider.kind).map(String::from)
+    };
 
     let base_info = |supported: bool, status: &str, message: String| ProviderCreditsInfo {
         provider_id: provider.id.clone(),
@@ -1514,5 +1876,179 @@ mod tests {
         let demo = demo_fallback_output(&short_demo, "ace-step").unwrap();
         assert!(demo.is_demo);
         assert!(demo.model_revision.ends_with("-demo"));
+    }
+
+    #[test]
+    fn google_lyria_capabilities_and_gemini_helpers() {
+        use crate::providers::types::{
+            effective_capabilities_for_provider, google_lyria_capabilities,
+        };
+
+        let c4 = google_lyria_capabilities(Some("lyria-4"), None);
+        assert_eq!(c4.duration_mode, "range");
+        assert_eq!(c4.min_duration_sec, 45);
+        assert_eq!(c4.max_duration_sec, 300);
+        assert!(c4.supports_vocals);
+        assert!(c4.supports_lyrics);
+        assert!(c4.supports_reference_audio);
+        assert!(provider_sends_reference_audio(
+            &ProviderKind::GoogleLyria,
+            Some("lyria-4"),
+            None,
+        ));
+
+        let c35 = google_lyria_capabilities(Some("lyria-3.5"), Some("https://generativelanguage.googleapis.com"));
+        assert_eq!(c35.min_duration_sec, 15);
+        assert_eq!(c35.max_duration_sec, 180);
+        assert!(c35.supports_vocals);
+        assert!(!c35.supports_reference_audio);
+        assert!(!provider_sends_reference_audio(
+            &ProviderKind::GoogleLyria,
+            Some("lyria-3.5"),
+            Some("https://generativelanguage.googleapis.com"),
+        ));
+
+        let cpro = google_lyria_capabilities(Some("lyria-3-pro-preview"), None);
+        assert_eq!(cpro.duration_mode, "range");
+        assert_eq!(cpro.max_duration_sec, 180);
+        assert!(!cpro.supports_reference_audio);
+
+        let cclip = google_lyria_capabilities(Some("lyria-3-clip-preview"), None);
+        assert_eq!(cclip.duration_mode, "fixed_list");
+        assert_eq!(cclip.allowed_durations_sec, Some(vec![30]));
+        assert!(cclip.supports_vocals);
+        assert!(!cclip.supports_reference_audio);
+
+        let cvert = google_lyria_capabilities(
+            Some("lyria-002"),
+            Some("https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google/models/lyria-002:predict"),
+        );
+        assert_eq!(cvert.duration_mode, "fixed_list");
+        assert_eq!(cvert.allowed_durations_sec, Some(vec![30]));
+        assert!(!cvert.supports_vocals);
+        assert!(!cvert.supports_reference_audio);
+
+        let (ep, model) = build_gemini_lyria_endpoint(Some("https://generativelanguage.googleapis.com/v1beta/"), Some("models/lyria-4")).unwrap();
+        assert_eq!(ep, "https://generativelanguage.googleapis.com/v1beta/models/lyria-4:generateContent");
+        assert_eq!(model, "lyria-4");
+
+        let vocal_req = GenerateTrackRequest {
+            prompt: "Sunset indie pop".into(),
+            lyrics: Some("[Verse]\nGolden sky".into()),
+            negative_prompt: Some("heavy metal".into()),
+            genre: "pop".into(),
+            mood: "warm".into(),
+            bpm: 118,
+            duration_sec: 120,
+            voice: "female".into(),
+            vocal_language: "en".into(),
+            voiceover_safe: false,
+            seed: 7,
+            demo_fallback: false,
+            musical_key: Some("A major".into()),
+            reference_audio_path: None,
+            style_strength: Some(0.8),
+            sections_prompt: None,
+            generation_mode: "generate".into(),
+            source_audio_path: None,
+            inpaint_start_sec: None,
+            inpaint_end_sec: None,
+            energy_level: Some(3),
+            role_hint: None,
+            idempotency_key: None,
+        };
+        let payload = build_gemini_lyria_payload(&vocal_req, "lyria-4", Some(("audio/wav", "QUJD")));
+        let txt = payload["contents"][0]["parts"][0]["text"].as_str().unwrap();
+        assert!(txt.contains("120 seconds"));
+        assert!(txt.contains("118 BPM"));
+        assert!(txt.contains("A major"));
+        assert!(txt.contains("Golden sky"));
+        assert!(txt.contains("Avoid: heavy metal"));
+        assert!(txt.contains("similarity target: 80%"));
+        assert_eq!(payload["contents"][0]["parts"][1]["inlineData"]["mimeType"], "audio/wav");
+        assert_eq!(payload["contents"][0]["parts"][1]["inlineData"]["data"], "QUJD");
+
+        let mut inst_req = vocal_req.clone();
+        inst_req.voice = "instrumental".into();
+        let inst_payload = build_gemini_lyria_payload(&inst_req, "lyria-3-clip-preview", None);
+        let inst_txt = inst_payload["contents"][0]["parts"][0]["text"].as_str().unwrap();
+        assert!(inst_txt.contains("Instrumental only"));
+        assert!(!inst_txt.contains("Target duration:"));
+        assert!(inst_payload["contents"][0]["parts"].get(1).is_none());
+
+        // Parse inlineData (camelCase), inline_data (snake_case), and Interactions outputs[]
+        let fake_mp3 = b"ID3\x03\x00\x00\x00\x00\x00\x00";
+        let fake_b64 = base64::engine::general_purpose::STANDARD.encode(fake_mp3);
+        let resp_camel = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "text": "Song plan" },
+                        { "inlineData": { "mimeType": "audio/mpeg", "data": fake_b64 } }
+                    ]
+                }
+            }]
+        });
+        let (bytes, fmt) = parse_gemini_lyria_response(&resp_camel).unwrap();
+        assert_eq!(bytes, fake_mp3);
+        assert_eq!(fmt, "mp3");
+
+        let resp_snake = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "inline_data": { "mime_type": "audio/wav", "data": fake_b64 } }
+                    ]
+                }
+            }]
+        });
+        let (bytes2, _) = parse_gemini_lyria_response(&resp_snake).unwrap();
+        assert_eq!(bytes2, fake_mp3);
+
+        let resp_inter = json!({
+            "outputs": [
+                { "type": "text", "text": "Lyrics" },
+                { "type": "audio", "mime_type": "audio/mpeg", "data": fake_b64 }
+            ]
+        });
+        let (bytes3, fmt3) = parse_gemini_lyria_response(&resp_inter).unwrap();
+        assert_eq!(bytes3, fake_mp3);
+        assert_eq!(fmt3, "mp3");
+
+        let resp_blocked = json!({
+            "promptFeedback": { "blockReason": "SAFETY" },
+            "candidates": [{ "finishReason": "SAFETY", "content": { "parts": [{ "text": "Blocked" }] } }]
+        });
+        let err = parse_gemini_lyria_response(&resp_blocked).unwrap_err();
+        assert!(err.contains("SAFETY"));
+
+        // effective_capabilities_for_provider overrides & cloud guard
+        let cloud = effective_capabilities_for_provider(
+            &ProviderKind::LocaliosoundCloud,
+            Some("ace-step-1.5-xl-turbo"),
+            Some("https://localiosound.com"),
+            r#"{"max_duration_sec": 900}"#,
+            None,
+        );
+        assert_eq!(cloud.duration_mode, "fixed_list");
+        assert_eq!(cloud.allowed_durations_sec, Some(vec![15, 30]));
+        assert_eq!(cloud.max_duration_sec, 30);
+
+        let custom = effective_capabilities_for_provider(
+            &ProviderKind::CustomHttp,
+            Some("my-model"),
+            Some("https://api.example.com"),
+            r#"{"max_duration_sec": 1500}"#,
+            None,
+        );
+        assert_eq!(custom.max_duration_sec, 1500);
+        let custom_clamped = effective_capabilities_for_provider(
+            &ProviderKind::CustomHttp,
+            Some("my-model"),
+            Some("https://api.example.com"),
+            r#"{"max_duration_sec": 9999}"#,
+            None,
+        );
+        assert_eq!(custom_clamped.max_duration_sec, 1800);
     }
 }

@@ -66,7 +66,7 @@ const MUSICAL_KEYS = [
   'B minor',
 ];
 
-const RANGE_DURATION_PRESETS = [15, 30, 60, 90, 120, 180];
+const RANGE_DURATION_PRESETS = [15, 30, 60, 90, 120, 180, 240, 300, 480, 600];
 const QUICK_TEMPO_PRESETS = [90, 110, 128, 140];
 
 function clamp(n: number, min: number, max: number): number {
@@ -147,7 +147,7 @@ export const SimilarTrackModal: React.FC<SimilarTrackModalProps> = ({
   }, [enabledProviders, providerId, defaultProviderId]);
 
   const minDur = selectedProvider?.capabilities.min_duration_sec ?? 5;
-  const maxDur = selectedProvider?.capabilities.max_duration_sec ?? 300;
+  const maxDur = selectedProvider?.capabilities.max_duration_sec ?? 600;
   const isFixedList =
     selectedProvider?.capabilities.duration_mode === 'fixed_list' &&
     Boolean(selectedProvider?.capabilities.allowed_durations_sec?.length);
@@ -228,7 +228,7 @@ export const SimilarTrackModal: React.FC<SimilarTrackModalProps> = ({
         }
 
         const pMin = initialProvider?.capabilities.min_duration_sec ?? 5;
-        const pMax = initialProvider?.capabilities.max_duration_sec ?? 300;
+        const pMax = initialProvider?.capabilities.max_duration_sec ?? 600;
         const pFixed =
           initialProvider?.capabilities.duration_mode === 'fixed_list' &&
           Boolean(initialProvider?.capabilities.allowed_durations_sec?.length);
@@ -596,8 +596,8 @@ export const SimilarTrackModal: React.FC<SimilarTrackModalProps> = ({
                   </div>
                   <p className="text-[11px] text-[#8E98A8]">
                     {cs
-                      ? `${selectedProvider?.name} podporuje pevné délky (${allowedDurations.map((d) => `${d}s`).join(', ')}). Pro libovolnou délku přepněte na lokální ACE-Step, RunPod nebo ElevenLabs.`
-                      : `${selectedProvider?.name} supports fixed lengths (${allowedDurations.map((d) => `${d}s`).join(', ')}). Switch to local ACE-Step, RunPod or ElevenLabs for custom lengths.`}
+                      ? `${selectedProvider?.name} podporuje pevné délky (${allowedDurations.map((d) => `${d}s`).join(', ')}). Pro libovolnou délku přepněte na lokální ACE-Step, RunPod, Google Lyria 4 nebo ElevenLabs.`
+                      : `${selectedProvider?.name} supports fixed lengths (${allowedDurations.map((d) => `${d}s`).join(', ')}). Switch to local ACE-Step, RunPod, Google Lyria 4 or ElevenLabs for custom lengths.`}
                   </p>
                 </div>
               ) : (
@@ -614,7 +614,7 @@ export const SimilarTrackModal: React.FC<SimilarTrackModalProps> = ({
                             : 'bg-[#090A0D] border-white/[0.08] text-[#C4CBD6] hover:border-white/[0.2]'
                         }`}
                       >
-                        {d}s
+                        {d >= 60 && d % 60 === 0 ? `${d / 60}m` : `${d}s`}
                       </button>
                     ))}
                     {seed && (

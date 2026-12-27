@@ -1025,3 +1025,51 @@ export interface LocalioBuzzDraftResult {
   audio_path: string;
   auto_publish: boolean;
 }
+
+// ---------- Built-in MCP Server (Codex, Antigravity, Claude) ----------
+
+export interface McpSettings {
+  enabled: boolean;
+  port: number;
+  allow_writes: boolean;
+  allow_paid_generation: boolean;
+  max_variants_per_call: number;
+}
+
+export interface McpLogEntry {
+  timestamp: string;
+  tool: string;
+  ok: boolean;
+  duration_ms: number;
+  summary: string;
+}
+
+export interface McpClientSnippet {
+  id: 'codex' | 'antigravity' | 'claude' | string;
+  name: string;
+  config_path_hint: string;
+  http_label: string;
+  http_snippet: string;
+  stdio_label: string;
+  stdio_snippet: string;
+}
+
+export interface McpStatusSnapshot {
+  running: boolean;
+  endpoint_url: string;
+  exe_path: string;
+  settings: McpSettings;
+  token_configured: boolean;
+  masked_token: string | null;
+  tool_count: number;
+  clients: McpClientSnippet[];
+  recent_logs: McpLogEntry[];
+}
+
+export interface McpChangedEvent {
+  kind: 'refresh' | 'playback' | string;
+  session_id?: string | null;
+  action?: 'play' | 'pause' | 'stop' | string;
+  take_id?: string | null;
+  slot?: SlotId | string;
+}

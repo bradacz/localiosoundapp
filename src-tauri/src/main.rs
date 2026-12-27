@@ -5,6 +5,7 @@ mod app_info;
 mod audio;
 mod backup;
 mod db;
+mod mcp;
 mod media;
 mod menu;
 mod prototypes;
@@ -61,9 +62,9 @@ use providers::drivers::{execute_generation, fetch_provider_credits, test_provid
 use providers::llm::{draft_lyrics, enhance_prompt, suggest_metadata, test_llm_connection, SuggestedMetadata};
 use providers::security::{build_safe_http_client, validate_provider_url};
 use providers::types::{
-    default_capabilities, default_distribution_rights, provider_origin_tag,
-    provider_sends_reference_audio, ConnectionTestResult, GenerateTrackRequest, ProviderBlueprint,
-    ProviderCreditsInfo, ProviderKind,
+    default_distribution_rights, effective_capabilities_for_provider, is_vertex_lyria,
+    provider_origin_tag, provider_sends_reference_audio, ConnectionTestResult,
+    GenerateTrackRequest, ProviderBlueprint, ProviderCreditsInfo, ProviderKind,
 };
 use secrets::{get_secret, llm_secret_key, provider_secret_key, secret_status, set_secret, delete_secret, SecretStatus};
 use serde::{Deserialize, Serialize};
@@ -77,11 +78,14 @@ use uuid::Uuid;
 
 const DEFAULT_CLOUD_URL: &str = "https://localiosound.com";
 
-struct AppState {
-    db: Mutex<StudioDb>,
-    http: reqwest::Client,
-    media_dir: PathBuf,
-    cloud_url: String,
+#[derive(Clone)]
+pub(crate) struct AppState {
+    pub(crate) db: std::sync::Arc<Mutex<StudioDb>>,
+    pub(crate) http: reqwest::Client,
+    pub(crate) media_dir: PathBuf,
+    pub(crate) cloud_url: String,
+    pub(crate) mcp: std::sync::Arc<mcp::McpRuntime>,
+    pub(crate) app_handle: std::sync::Arc<Mutex<Option<tauri::AppHandle>>>,
 }
 
 #[derive(Serialize)]
@@ -126,65 +130,65 @@ struct SaveLlmInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct GenerateInput {
-    session_id: String,
-    parent_take_id: Option<String>,
-    provider_id: String,
-    title_en: Option<String>,
-    title_cs: Option<String>,
-    prompt: String,
-    lyrics: Option<String>,
-    negative_prompt: Option<String>,
-    genre: String,
-    mood: String,
-    bpm: i32,
-    duration_sec: i32,
-    voice: String,
-    vocal_language: String,
-    voiceover_safe: bool,
-    seed: Option<i64>,
-    demo_fallback: Option<bool>,
-    musical_key: Option<String>,
-    sections_prompt: Option<String>,
-    generation_mode: Option<String>,
-    energy_level: Option<i32>,
-    role_hint: Option<String>,
-    seamless_loop: Option<bool>,
+pub(crate) struct GenerateInput {
+    pub(crate) session_id: String,
+    pub(crate) parent_take_id: Option<String>,
+    pub(crate) provider_id: String,
+    pub(crate) title_en: Option<String>,
+    pub(crate) title_cs: Option<String>,
+    pub(crate) prompt: String,
+    pub(crate) lyrics: Option<String>,
+    pub(crate) negative_prompt: Option<String>,
+    pub(crate) genre: String,
+    pub(crate) mood: String,
+    pub(crate) bpm: i32,
+    pub(crate) duration_sec: i32,
+    pub(crate) voice: String,
+    pub(crate) vocal_language: String,
+    pub(crate) voiceover_safe: bool,
+    pub(crate) seed: Option<i64>,
+    pub(crate) demo_fallback: Option<bool>,
+    pub(crate) musical_key: Option<String>,
+    pub(crate) sections_prompt: Option<String>,
+    pub(crate) generation_mode: Option<String>,
+    pub(crate) energy_level: Option<i32>,
+    pub(crate) role_hint: Option<String>,
+    pub(crate) seamless_loop: Option<bool>,
     #[serde(default)]
-    revision_of_track_id: Option<String>,
+    pub(crate) revision_of_track_id: Option<String>,
     #[serde(default)]
-    branch_name: Option<String>,
+    pub(crate) branch_name: Option<String>,
     #[serde(default)]
-    reference_take_id: Option<String>,
+    pub(crate) reference_take_id: Option<String>,
     #[serde(default)]
-    style_strength_override: Option<i32>,
+    pub(crate) style_strength_override: Option<i32>,
     #[serde(default)]
-    allow_custom_tempo: Option<bool>,
+    pub(crate) allow_custom_tempo: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct SimilarStyleSeed {
-    take_id: String,
-    title_en: String,
-    title_cs: String,
-    is_imported: bool,
-    source_duration_sec: i32,
-    detected_bpm: i32,
-    bpm_confidence: f64,
-    detected_key: String,
-    key_confidence: f64,
-    estimated_lufs: f64,
-    dynamic_range_db: f64,
-    spectral_brightness_hz: f64,
-    low_ratio: f64,
-    mid_ratio: f64,
-    high_ratio: f64,
-    suggested_genre: String,
-    suggested_mood: String,
-    suggested_prompt: String,
-    tonal_summary_en: String,
-    tonal_summary_cs: String,
-    has_audio_file: bool,
+pub(crate) struct SimilarStyleSeed {
+    pub(crate) take_id: String,
+    pub(crate) title_en: String,
+    pub(crate) title_cs: String,
+    pub(crate) is_imported: bool,
+    pub(crate) source_duration_sec: i32,
+    pub(crate) detected_bpm: i32,
+    pub(crate) bpm_confidence: f64,
+    pub(crate) detected_key: String,
+    pub(crate) key_confidence: f64,
+    pub(crate) estimated_lufs: f64,
+    pub(crate) dynamic_range_db: f64,
+    pub(crate) spectral_brightness_hz: f64,
+    pub(crate) low_ratio: f64,
+    pub(crate) mid_ratio: f64,
+    pub(crate) high_ratio: f64,
+    pub(crate) suggested_genre: String,
+    pub(crate) suggested_mood: String,
+    pub(crate) suggested_prompt: String,
+    pub(crate) tonal_summary_en: String,
+    pub(crate) tonal_summary_cs: String,
+    pub(crate) has_audio_file: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -197,6 +201,8 @@ fn resolve_reference_take(
     db: &StudioDb,
     session_id: &str,
     provider_kind: &ProviderKind,
+    provider_model_id: Option<&str>,
+    provider_base_url: Option<&str>,
     reference_take_id: Option<&str>,
 ) -> Result<Option<ResolvedReferenceTake>, String> {
     let ref_id = match reference_take_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -213,7 +219,7 @@ fn resolve_reference_take(
         );
     }
     let file_path = ref_take.file_path.clone();
-    if provider_sends_reference_audio(provider_kind) {
+    if provider_sends_reference_audio(provider_kind, provider_model_id, provider_base_url) {
         let valid = file_path
             .as_deref()
             .map(|p| std::path::Path::new(p).exists())
@@ -459,13 +465,13 @@ struct ProjectPackResult {
 }
 
 #[derive(Deserialize)]
-struct CreateCutInput {
-    parent_take_id: String,
-    label: String,
-    start_sec: f64,
-    duration_sec: i32,
-    fade_in_sec: Option<f64>,
-    fade_out_sec: Option<f64>,
+pub(crate) struct CreateCutInput {
+    pub(crate) parent_take_id: String,
+    pub(crate) label: String,
+    pub(crate) start_sec: f64,
+    pub(crate) duration_sec: i32,
+    pub(crate) fade_in_sec: Option<f64>,
+    pub(crate) fade_out_sec: Option<f64>,
 }
 
 fn extract_host(url_str: Option<&str>) -> Option<String> {
@@ -573,7 +579,7 @@ fn list_takes(state: State<'_, AppState>, session_id: Option<String>) -> Result<
     state.db.lock().map_err(|_| "DB lock")?.list_takes(session_id.as_deref())
 }
 
-fn load_session_dna_and_anchor_path(
+pub(crate) fn load_session_dna_and_anchor_path(
     db: &StudioDb,
     session_id: &str,
 ) -> (Option<SessionStyleDna>, Option<String>, Vec<String>) {
@@ -612,7 +618,7 @@ fn compute_and_format_style_match(
     serde_json::to_string(&report).ok()
 }
 
-async fn execute_single_generation(
+pub(crate) async fn execute_single_generation(
     state: &AppState,
     input: GenerateInput,
     idempotency_key: Option<String>,
@@ -627,6 +633,8 @@ async fn execute_single_generation(
             &guard,
             &input.session_id,
             &p.kind,
+            p.model_id.as_deref(),
+            p.base_url.as_deref(),
             input.reference_take_id.as_deref(),
         )?;
         let ff = guard.get_setting("ffmpeg_path").ok().flatten();
@@ -636,7 +644,13 @@ async fn execute_single_generation(
 
     let take_id = format!("take_{}", Uuid::new_v4());
     let seed = input.seed.unwrap_or_else(|| (Uuid::new_v4().as_u128() % 900_000 + 100_000) as i64);
-    let duration_sec = input.duration_sec.clamp(5, 300);
+    let duration_sec = if provider.kind == ProviderKind::LocaliosoundCloud {
+        input.duration_sec.clamp(5, 1800)
+    } else {
+        let min_d = provider.capabilities.min_duration_sec.max(5);
+        let max_d = provider.capabilities.max_duration_sec.clamp(30, 1800).max(min_d);
+        input.duration_sec.clamp(min_d, max_d)
+    };
     let role_hint = input.role_hint.clone().unwrap_or_else(|| "main".to_string());
     let allow_custom_tempo = input.allow_custom_tempo.unwrap_or(false);
     let (bpm, dna_for_prompt) = compute_effective_generation_bpm_and_dna(
@@ -994,8 +1008,7 @@ fn delete_take(state: State<'_, AppState>, id: String) -> Result<(), String> {
 
 // ---------- Social Cuts ----------
 
-#[tauri::command]
-fn create_social_cut(state: State<'_, AppState>, input: CreateCutInput) -> Result<TakeCutRecord, String> {
+pub(crate) fn create_social_cut_core(state: &AppState, input: CreateCutInput) -> Result<TakeCutRecord, String> {
     let (parent, custom_ff, custom_fp) = {
         let guard = state.db.lock().map_err(|_| "DB lock")?;
         let p = guard
@@ -1104,6 +1117,11 @@ fn create_social_cut(state: State<'_, AppState>, input: CreateCutInput) -> Resul
 }
 
 #[tauri::command]
+fn create_social_cut(state: State<'_, AppState>, input: CreateCutInput) -> Result<TakeCutRecord, String> {
+    create_social_cut_core(state.inner(), input)
+}
+
+#[tauri::command]
 fn delete_cut(state: State<'_, AppState>, id: String) -> Result<(), String> {
     let fp = state.db.lock().map_err(|_| "DB lock")?.delete_cut(&id)?;
     if let Some(path) = fp {
@@ -1153,6 +1171,12 @@ fn save_provider(state: State<'_, AppState>, input: SaveProviderInput) -> Result
     }
     let (effective_base_url, allowed_host) = if id == "prov_localiosound_cloud" || input.kind == ProviderKind::LocaliosoundCloud {
         (Some(state.cloud_url.clone()), extract_host(Some(&state.cloud_url)))
+    } else if input.kind == ProviderKind::GoogleLyria
+        && !is_vertex_lyria(input.model_id.as_deref(), input.base_url.as_deref())
+        && input.base_url.as_deref().map(str::trim).unwrap_or("").is_empty()
+    {
+        let gemini_url = "https://generativelanguage.googleapis.com".to_string();
+        (Some(gemini_url), Some("generativelanguage.googleapis.com".to_string()))
     } else {
         let submit_url_from_cfg = serde_json::from_str::<Value>(&cfg_json)
             .ok()
@@ -1178,9 +1202,16 @@ fn save_provider(state: State<'_, AppState>, input: SaveProviderInput) -> Result
         }
     }
 
+    let capabilities = effective_capabilities_for_provider(
+        &input.kind,
+        input.model_id.as_deref(),
+        effective_base_url.as_deref(),
+        &cfg_json,
+        None,
+    );
     let record = ProviderConfigRecord {
         id: id.clone(),
-        capabilities: default_capabilities(&input.kind),
+        capabilities,
         distribution_rights: input
             .distribution_rights
             .unwrap_or_else(|| default_distribution_rights(&input.kind).to_string()),
@@ -1330,6 +1361,13 @@ fn import_provider_blueprint(state: State<'_, AppState>, blueprint_json: String)
     }
     let now = Utc::now().to_rfc3339();
     let id = format!("prov_{}", Uuid::new_v4());
+    let capabilities = effective_capabilities_for_provider(
+        &bp.kind,
+        bp.model_id.as_deref(),
+        bp.base_url.as_deref(),
+        &bp.config_json,
+        Some(bp.capabilities),
+    );
     let record = ProviderConfigRecord {
         id: id.clone(),
         kind: bp.kind,
@@ -1342,7 +1380,7 @@ fn import_provider_blueprint(state: State<'_, AppState>, blueprint_json: String)
         endpoint_id: bp.endpoint_id,
         distribution_rights: "private_library_only".to_string(),
         config_json: bp.config_json,
-        capabilities: bp.capabilities,
+        capabilities,
         created_at: now.clone(),
         updated_at: now,
     };
@@ -1951,7 +1989,7 @@ fn ensure_pcm_wav_source(src: &std::path::Path, tools: &MediaToolsStatus) -> Res
     Ok((tmp.clone(), Some(tmp)))
 }
 
-fn recompute_session_style_matches(db: &Mutex<StudioDb>, session_id: &str, dna: &SessionStyleDna) {
+pub(crate) fn recompute_session_style_matches(db: &Mutex<StudioDb>, session_id: &str, dna: &SessionStyleDna) {
     if !dna.enabled {
         return;
     }
@@ -2110,7 +2148,7 @@ struct DerivedTakeSpec<'a> {
 }
 
 fn insert_derived_take(
-    state: &State<'_, AppState>,
+    state: &AppState,
     parent: &TakeRecord,
     spec: DerivedTakeSpec<'_>,
 ) -> Result<TakeRecord, String> {
@@ -2391,9 +2429,8 @@ fn create_seamless_loop(
     )
 }
 
-#[tauri::command(rename_all = "snake_case")]
-fn apply_mastering_chain(
-    state: State<'_, AppState>,
+pub(crate) fn apply_mastering_chain_core(
+    state: &AppState,
     take_id: String,
     target_lufs: f64,
     voiceover_pocket: bool,
@@ -2435,7 +2472,7 @@ fn apply_mastering_chain(
         format!("Master {target_lufs:.0} LUFS")
     };
     insert_derived_take(
-        &state,
+        state,
         &parent,
         DerivedTakeSpec {
             title_suffix_en: &label_en,
@@ -2451,7 +2488,30 @@ fn apply_mastering_chain(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-async fn separate_take_stems(state: State<'_, AppState>, take_id: String) -> Result<Vec<StemFileOutput>, String> {
+fn apply_mastering_chain(
+    state: State<'_, AppState>,
+    take_id: String,
+    target_lufs: f64,
+    voiceover_pocket: bool,
+    warmth_eq: bool,
+    fade_in_sec: Option<f64>,
+    fade_out_sec: Option<f64>,
+) -> Result<TakeRecord, String> {
+    apply_mastering_chain_core(
+        state.inner(),
+        take_id,
+        target_lufs,
+        voiceover_pocket,
+        warmth_eq,
+        fade_in_sec,
+        fade_out_sec,
+    )
+}
+
+pub(crate) async fn separate_take_stems_core(
+    state: &AppState,
+    take_id: String,
+) -> Result<Vec<StemFileOutput>, String> {
     let (parent, custom_ff, custom_fp) = {
         let guard = state.db.lock().map_err(|_| "DB lock")?;
         let p = guard.get_take(&take_id)?.ok_or("Skladba nebyla nalezena.")?;
@@ -2480,6 +2540,11 @@ async fn separate_take_stems(state: State<'_, AppState>, take_id: String) -> Res
     })
     .await
     .map_err(|e| format!("Stem separation task failed: {e}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn separate_take_stems(state: State<'_, AppState>, take_id: String) -> Result<Vec<StemFileOutput>, String> {
+    separate_take_stems_core(state.inner(), take_id).await
 }
 
 fn create_unique_dir(parent: &std::path::Path, base_name: &str) -> Result<PathBuf, String> {
@@ -3318,9 +3383,8 @@ fn pick_local_audio_cmd() -> Result<Option<String>, String> {
     pick_local_audio_file()
 }
 
-#[tauri::command(rename_all = "snake_case")]
-fn import_local_audio_cmd(
-    state: State<'_, AppState>,
+pub(crate) fn import_local_audio_core(
+    state: &AppState,
     session_id: String,
     file_path: String,
     title_cs: Option<String>,
@@ -3439,8 +3503,19 @@ fn import_local_audio_cmd(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn build_similar_style_seed_cmd(
+fn import_local_audio_cmd(
     state: State<'_, AppState>,
+    session_id: String,
+    file_path: String,
+    title_cs: Option<String>,
+    title_en: Option<String>,
+    bpm: Option<i32>,
+) -> Result<TakeRecord, String> {
+    import_local_audio_core(state.inner(), session_id, file_path, title_cs, title_en, bpm)
+}
+
+pub(crate) fn build_similar_style_seed_core(
+    state: &AppState,
     take_id: String,
 ) -> Result<SimilarStyleSeed, String> {
     let (take, custom_ff, custom_fp) = {
@@ -3487,6 +3562,14 @@ fn build_similar_style_seed_cmd(
     }
 
     Ok(seed)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn build_similar_style_seed_cmd(
+    state: State<'_, AppState>,
+    take_id: String,
+) -> Result<SimilarStyleSeed, String> {
+    build_similar_style_seed_core(state.inner(), take_id)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -3757,15 +3840,14 @@ fn execute_daw_export_cmd(opts: DawExportOptions) -> Result<DawExportResult, Str
 
 // ---------- Stage 1.4 Optional AI Assistance Commands ----------
 
-#[tauri::command(rename_all = "snake_case")]
-fn analyze_take_audio_cmd(
-    state: State<'_, AppState>,
+pub(crate) fn analyze_take_audio_core(
+    state: &AppState,
     take_id: String,
-    force_recompute: Option<bool>,
+    force_recompute: bool,
 ) -> Result<AudioAnalysisReport, String> {
     let (take, custom_ff, custom_fp) = {
         let guard = state.db.lock().map_err(|_| "DB lock")?;
-        if !force_recompute.unwrap_or(false) {
+        if !force_recompute {
             if let Some(raw) = guard.get_take_analysis(&take_id)? {
                 if let Ok(parsed) = serde_json::from_str::<AudioAnalysisReport>(&raw) {
                     return Ok(parsed);
@@ -3794,6 +3876,15 @@ fn analyze_take_audio_cmd(
             .map(|g| g.save_take_analysis(&take_id, &js));
     }
     Ok(report)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn analyze_take_audio_cmd(
+    state: State<'_, AppState>,
+    take_id: String,
+    force_recompute: Option<bool>,
+) -> Result<AudioAnalysisReport, String> {
+    analyze_take_audio_core(state.inner(), take_id, force_recompute.unwrap_or(false))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -3986,9 +4077,8 @@ fn render_accurate_video_preview_cmd(
     render_accurate_video_preview(std::path::Path::new(&ff), &opts, &cache_dir)
 }
 
-#[tauri::command(rename_all = "snake_case")]
-fn analyze_video_local_cmd(
-    state: State<'_, AppState>,
+pub(crate) fn analyze_video_core(
+    state: &AppState,
     video_path: String,
     detect_scenes: bool,
     detect_speech: bool,
@@ -4014,6 +4104,16 @@ fn analyze_video_local_cmd(
         detect_scenes,
         detect_speech,
     )
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn analyze_video_local_cmd(
+    state: State<'_, AppState>,
+    video_path: String,
+    detect_scenes: bool,
+    detect_speech: bool,
+) -> Result<VideoAnalysisReport, String> {
+    analyze_video_core(state.inner(), video_path, detect_scenes, detect_speech)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -4173,6 +4273,33 @@ fn export_localiobuzz_draft_cmd(
     export_localiobuzz_draft_bundle(&take, &description, &tags, &dir)
 }
 
+#[tauri::command]
+async fn get_mcp_status(state: State<'_, AppState>) -> Result<mcp::McpStatusSnapshot, String> {
+    Ok(mcp::get_status_snapshot(state.inner()))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn update_mcp_settings(
+    state: State<'_, AppState>,
+    settings: mcp::McpSettings,
+) -> Result<mcp::McpStatusSnapshot, String> {
+    mcp::update_settings_and_apply(state.inner(), settings).await
+}
+
+#[tauri::command]
+async fn regenerate_mcp_token(state: State<'_, AppState>) -> Result<mcp::McpStatusSnapshot, String> {
+    let _ = mcp::regenerate_mcp_token()?;
+    Ok(mcp::get_status_snapshot(state.inner()))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn get_mcp_client_config(
+    state: State<'_, AppState>,
+    client_id: String,
+) -> Result<mcp::McpClientSnippet, String> {
+    mcp::get_client_config_with_secret(state.inner(), &client_id)
+}
+
 fn main() {
     let data_dir = resolve_data_dir();
     let db_path = data_dir.join("studio.db");
@@ -4184,12 +4311,37 @@ fn main() {
     let cloud_url = std::env::var("LOCALIOSOUND_CLOUD_URL")
         .unwrap_or_else(|_| DEFAULT_CLOUD_URL.to_string());
 
+    let app_state = AppState {
+        db: std::sync::Arc::new(Mutex::new(db)),
+        http: build_safe_http_client(),
+        media_dir,
+        cloud_url,
+        mcp: std::sync::Arc::new(mcp::McpRuntime::new()),
+        app_handle: std::sync::Arc::new(Mutex::new(None)),
+    };
+
+    if std::env::args().any(|a| a == "--mcp") {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to initialize tokio runtime for MCP stdio mode");
+        let res = rt.block_on(mcp::run_mcp_stdio(app_state));
+        if let Err(err) = res {
+            eprintln!("LocalioSound Studio MCP stdio error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            let initial_lang = app
-                .state::<AppState>()
+            let st = app.state::<AppState>().inner().clone();
+            if let Ok(mut slot) = st.app_handle.lock() {
+                *slot = Some(app.handle().clone());
+            }
+            let initial_lang = st
                 .db
                 .lock()
                 .ok()
@@ -4197,18 +4349,14 @@ fn main() {
                 .and_then(|raw| serde_json::from_str::<String>(&raw).ok())
                 .unwrap_or_else(|| "cs".to_string());
             let _ = menu::apply_app_menu(app.handle(), &initial_lang);
+            mcp::auto_start_if_enabled(st);
             Ok(())
         })
         .on_menu_event(|app_handle, event| {
             let id = event.id().as_ref().to_string();
             let _ = app_handle.emit_to("main", menu::STUDIO_MENU_ACTION_EVENT, serde_json::json!({ "action": id }));
         })
-        .manage(AppState {
-            db: Mutex::new(db),
-            http: build_safe_http_client(),
-            media_dir,
-            cloud_url,
-        })
+        .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             list_sessions,
             create_session,
@@ -4345,6 +4493,10 @@ fn main() {
             compare_backup_with_session_cmd,
             preview_localiobuzz_draft_cmd,
             export_localiobuzz_draft_cmd,
+            get_mcp_status,
+            update_mcp_settings,
+            regenerate_mcp_token,
+            get_mcp_client_config,
         ])
         .run(tauri::generate_context!())
         .expect("error while building LocalioSound Studio desktop app");
@@ -4353,6 +4505,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::types::default_capabilities;
 
     #[test]
     fn create_unique_dir_never_reuses_existing_pack_folder() {
@@ -4588,6 +4741,8 @@ mod tests {
             &db,
             &sess_b.id,
             &ProviderKind::LocaliosoundCloud,
+            None,
+            None,
             Some(&take_a.id),
         )
         .expect_err("must reject foreign session reference");
@@ -4597,6 +4752,8 @@ mod tests {
             &db,
             &sess_a.id,
             &ProviderKind::LocaliosoundCloud,
+            None,
+            None,
             Some(&take_a.id),
         )
         .expect("same session ok");

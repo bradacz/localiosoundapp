@@ -1,0 +1,16 @@
+{
+  "name": "localiosound-studio",
+  "version": "1.1.0",
+  "description": "LocalioSound Studio MCP skill and integration manifest for Codex, Antigravity, and Claude.",
+  "skills": [
+    "../skills/localiosound-studio/SKILL.md"
+  ],
+  "mcpServers": {
+    "localiosound-studio": {
+      "serverUrl": "http://127.0.0.1:43118/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_MCP_TOKEN>"
+      }
+    }
+  }
+}
