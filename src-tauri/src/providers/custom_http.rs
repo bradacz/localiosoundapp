@@ -218,7 +218,7 @@ pub async fn execute_custom_http(
         } else {
             "wav"
         };
-        let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+        let bytes = resp.bytes().await.map_err(super::generation_response_error)?.to_vec();
         let detected = crate::audio::sniff_audio_format(&bytes).unwrap_or(format);
         return Ok(GenerateTrackOutput {
             bytes,
@@ -229,7 +229,7 @@ pub async fn execute_custom_http(
         });
     }
 
-    let json: Value = resp.json().await.map_err(|e| format!("Invalid JSON response: {e}"))?;
+    let json: Value = resp.json().await.map_err(super::generation_response_error)?;
 
     if mode == "async_poll" {
         let job_path = cfg.job_id_path.as_deref().unwrap_or("id");
@@ -265,7 +265,7 @@ pub async fn execute_custom_http(
             if !poll_resp.status().is_success() {
                 return Err(format!("Polling returned HTTP {}", poll_resp.status().as_u16()));
             }
-            let last_json: Value = poll_resp.json().await.map_err(|e| e.to_string())?;
+            let last_json: Value = poll_resp.json().await.map_err(super::generation_response_error)?;
             let state = extract_json_path(&last_json, status_path)
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
@@ -328,7 +328,7 @@ async fn extract_audio_from_json(
     } else {
         "wav"
     };
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+    let bytes = resp.bytes().await.map_err(super::generation_response_error)?.to_vec();
     let detected = crate::audio::sniff_audio_format(&bytes).unwrap_or(format);
     Ok(GenerateTrackOutput {
         bytes,

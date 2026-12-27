@@ -23,6 +23,16 @@ from typing import Any
 
 PLATFORMS = ("darwin-aarch64", "windows-x86_64", "linux-x86_64")
 INSTALLER_EXTS = (".dmg", ".msi", ".exe", ".appimage", ".deb")
+REQUIRED_INSTALLERS = {
+    "darwin-aarch64": (".dmg",),
+    "windows-x86_64": (".exe", ".msi"),
+    "linux-x86_64": (".appimage", ".deb"),
+}
+REQUIRED_UPDATES = {
+    "darwin-aarch64": ".app.tar.gz",
+    "windows-x86_64": ".exe",
+    "linux-x86_64": ".appimage",
+}
 
 
 def normalize_version(raw: str) -> str:
@@ -349,6 +359,23 @@ def write_manifests(bundle: dict[str, Any], out_dir: Path) -> None:
     (out_dir / "SHA256SUMS.txt").write_text(bundle["sha256sums_text"], encoding="utf-8")
 
 
+def validate_complete_release(bundle: dict[str, Any]) -> None:
+    downloads = bundle["downloads_manifest"]["platforms"]
+    updates = bundle["latest_manifest"]["platforms"]
+    missing = []
+    for platform, required_extensions in REQUIRED_INSTALLERS.items():
+        filenames = [item["filename"].lower() for item in downloads.get(platform, [])]
+        for extension in required_extensions:
+            if not any(filename.endswith(extension) for filename in filenames):
+                missing.append(f"{platform} installer {extension}")
+        updater = updates.get(platform, {})
+        extension = REQUIRED_UPDATES[platform]
+        if not updater.get("url", "").lower().endswith(extension) or not updater.get("signature", "").strip():
+            missing.append(f"{platform} signed update {extension}")
+    if missing:
+        raise ValueError(f"Incomplete release: {', '.join(missing)}")
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts-dir", required=True, type=Path)
@@ -361,6 +388,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--api-key", default=os.environ.get("BUNNY_API_KEY", ""))
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--require-complete", action="store_true", help="Require every installer and signed updater artifact.")
     return parser.parse_args(argv)
 
 
@@ -376,6 +404,13 @@ def main(argv: list[str] | None = None) -> int:
         cdn_url=args.cdn_url,
         notes=args.notes,
     )
+
+    if args.require_complete or not args.dry_run:
+        try:
+            validate_complete_release(bundle)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
 
     if args.out_dir is not None:
         write_manifests(bundle, args.out_dir)

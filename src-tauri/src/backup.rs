@@ -305,16 +305,18 @@ fn rewrite_video_timeline_paths(
     }
     if let Some(clips) = val["clips"].as_array_mut() {
         for clip in clips {
-            if let Some(fp) = clip["file_path"].as_str() {
-                if let Some(mapped) = path_map.get(fp) {
-                    clip["file_path"] = serde_json::Value::String(mapped.clone());
-                }
+            let restored_media = clip["file_path"]
+                .as_str()
+                .and_then(|path| path_map.get(path));
+            if let Some(mapped) = restored_media {
+                clip["file_path"] = serde_json::Value::String(mapped.clone());
             }
             if let Some(tid_map) = take_id_map {
-                if let Some(tid) = clip["take_id"].as_str() {
-                    if let Some(new_tid) = tid_map.get(tid) {
-                        clip["take_id"] = serde_json::Value::String(new_tid.clone());
-                    }
+                if let Some(new_id) = clip["take_id"].as_str().and_then(|id| tid_map.get(id)) {
+                    clip["take_id"] = serde_json::Value::String(new_id.clone());
+                } else if restored_media.is_some() {
+                    // Legacy clips without a restored take use the archived audio as standalone media.
+                    clip["take_id"] = serde_json::Value::String(String::new());
                 }
             }
         }
@@ -1592,6 +1594,7 @@ mod tests {
         let rvt_raw = db2.get_video_timeline(&restored.id).unwrap().unwrap();
         let rvt: serde_json::Value = serde_json::from_str(&rvt_raw).unwrap();
         let restored_clip = rvt["clips"][0]["file_path"].as_str().unwrap();
+        assert_eq!(rvt["clips"][0]["take_id"].as_str(), Some(""));
         assert!(restored_clip.starts_with(&media2.to_string_lossy().to_string()));
         assert_eq!(fs::read(restored_clip).unwrap(), b"EXTERNAL_CLIP_BYTES");
 

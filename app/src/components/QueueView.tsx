@@ -417,12 +417,12 @@ export const QueueView: React.FC<QueueViewProps> = ({
           <div className="w-full max-w-md rounded-xl bg-[#111318] border border-amber-500/40 p-5 space-y-3">
             <div className="flex items-center gap-2 text-amber-300 font-semibold text-[15px]">
               <AlertTriangle className="w-5 h-5 shrink-0" />
-              {cs ? 'Riziko duplicitního účtování' : 'Possible duplicate billing'}
+              {cs ? 'Výsledek generování je neznámý' : 'Generation outcome is unknown'}
             </div>
             <p className="text-[12.5px] text-[#C4CBD6] leading-relaxed">
               {cs
-                ? 'Aplikace byla restartována po odeslání placeného požadavku. Zkontrolujte prosím historii u poskytovatele. Opakování může vytvořit novou účtovanou úlohu.'
-                : 'The app restarted after submitting a paid generation request. Please check your provider history first. Retrying may create a new billed job.'}
+                ? 'Poskytovatel mohl požadavek přijmout. Před opakováním zkontrolujte historii u poskytovatele, pokud je dostupná. Další pokus může vytvořit novou úlohu a u placené služby znamenat další poplatek.'
+                : 'The provider may have accepted the request. Check the provider history before retrying if available. A retry may create a new job and incur another charge on a paid service.'}
             </p>
             <div className="text-[11px] font-mono text-[#9AA3B2] bg-[#090A0D] rounded p-2 break-all">
               {confirmUnknownJob.provider_kind} · seed {confirmUnknownJob.seed} · {formatCost(confirmUnknownJob, cs)}

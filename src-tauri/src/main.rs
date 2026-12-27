@@ -3023,6 +3023,9 @@ fn enqueue_generation_batch(
 }
 
 fn classify_generation_error_status(err: &str) -> &'static str {
+    if err.starts_with(providers::GENERATION_RESPONSE_ERROR) {
+        return "unknown_outcome";
+    }
     let lower = err.to_ascii_lowercase();
     // Ambiguous transport / connection / timeout / 5xx errors after dispatch:
     // check FIRST so e.g. "error sending request for url: connection closed" is
@@ -4563,6 +4566,10 @@ mod tests {
         assert_eq!(classify_generation_error_status("error sending request for url: connection closed"), "unknown_outcome");
         assert_eq!(classify_generation_error_status("request timed out"), "unknown_outcome");
         assert_eq!(classify_generation_error_status("LocalioSound Cloud HTTP 502 Bad Gateway"), "unknown_outcome");
+        assert_eq!(
+            classify_generation_error_status("GENERATION_RESPONSE_UNKNOWN: Could not read the generation response: error decoding response body"),
+            "unknown_outcome",
+        );
     }
 
     #[test]

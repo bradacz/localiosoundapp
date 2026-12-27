@@ -802,7 +802,7 @@ pub async fn execute_generation(
                         .unwrap_or("audio/wav")
                         .to_ascii_lowercase();
                     if ct.contains("json") {
-                        let json: Value = resp.json().await.map_err(|e| e.to_string())?;
+                        let json: Value = resp.json().await.map_err(super::generation_response_error)?;
                         if let Some(b64) = json["audio_base64"].as_str().or_else(|| json["wav_base64"].as_str()) {
                             let bytes = base64::engine::general_purpose::STANDARD
                                 .decode(b64.split(',').next_back().unwrap_or(b64))
@@ -818,7 +818,7 @@ pub async fn execute_generation(
                         }
                         Err("Local ACE-Step JSON response did not include audio_base64.".into())
                     } else {
-                        let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+                        let bytes = resp.bytes().await.map_err(super::generation_response_error)?.to_vec();
                         let fallback_fmt = if ct.contains("flac") { "flac" } else { "wav" };
                         let fmt = sniff_audio_format(&bytes).unwrap_or(fallback_fmt);
                         Ok(GenerateTrackOutput {
@@ -870,7 +870,7 @@ pub async fn execute_generation(
             if !submit.status().is_success() {
                 return Err(format_http_error("LocalioSound Cloud", submit, &[&active_token]).await);
             }
-            let submitted: Value = submit.json().await.map_err(|e| e.to_string())?;
+            let submitted: Value = submit.json().await.map_err(super::generation_response_error)?;
             let job_id = validate_path_segment(
                 submitted["jobId"]
                     .as_str()
@@ -898,7 +898,7 @@ pub async fn execute_generation(
                 if !st.status().is_success() {
                     continue;
                 }
-                let st_json: Value = st.json().await.map_err(|e| e.to_string())?;
+                let st_json: Value = st.json().await.map_err(super::generation_response_error)?;
                 let state = st_json["state"].as_str().unwrap_or("");
                 if state == "ready" {
                     let track_id = validate_path_segment(
@@ -931,7 +931,7 @@ pub async fn execute_generation(
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    let bytes = audio_resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+                    let bytes = audio_resp.bytes().await.map_err(super::generation_response_error)?.to_vec();
                     let ct_fmt = if ct.contains("flac") {
                         "flac"
                     } else if ct.contains("ogg") || ct.contains("opus") {
@@ -994,7 +994,7 @@ pub async fn execute_generation(
             if !submit.status().is_success() {
                 return Err(format_http_error("RunPod", submit, &[key]).await);
             }
-            let data: Value = submit.json().await.map_err(|e| e.to_string())?;
+            let data: Value = submit.json().await.map_err(super::generation_response_error)?;
             let job_id = data["id"].as_str().ok_or("RunPod response missing job id.")?.to_string();
 
             let max_polls = if req.duration_sec > 180 { 300 } else { 150 };
@@ -1009,7 +1009,7 @@ pub async fn execute_generation(
                 if !poll.status().is_success() {
                     continue;
                 }
-                let pj: Value = poll.json().await.map_err(|e| e.to_string())?;
+                let pj: Value = poll.json().await.map_err(super::generation_response_error)?;
                 match pj["status"].as_str().unwrap_or("") {
                     "COMPLETED" => {
                         if let Some(b64) = pj["output"]["audio_base64"].as_str().or_else(|| pj["output"]["flac_base64"].as_str()) {
@@ -1032,7 +1032,7 @@ pub async fn execute_generation(
                             if !dl.status().is_success() {
                                 return Err(format!("RunPod audio download HTTP {}", dl.status().as_u16()));
                             }
-                            let bytes = dl.bytes().await.map_err(|e| e.to_string())?.to_vec();
+                            let bytes = dl.bytes().await.map_err(super::generation_response_error)?.to_vec();
                             let fmt = sniff_audio_format(&bytes)
                                 .unwrap_or(if url.contains(".flac") { "flac" } else { "wav" });
                             return Ok(GenerateTrackOutput {
@@ -1083,7 +1083,7 @@ pub async fn execute_generation(
             if !submit.status().is_success() {
                 return Err(format_http_error("fal.ai", submit, &[key]).await);
             }
-            let sub_json: Value = submit.json().await.map_err(|e| e.to_string())?;
+            let sub_json: Value = submit.json().await.map_err(super::generation_response_error)?;
             let status_url = sub_json["status_url"].as_str().ok_or("fal.ai missing status_url")?.to_string();
             let resp_url = sub_json["response_url"].as_str().ok_or("fal.ai missing response_url")?.to_string();
             let valid_status_url = validate_provider_url(&status_url, false, Some("queue.fal.run"))?;
@@ -1097,14 +1097,14 @@ pub async fn execute_generation(
                 if !st.status().is_success() {
                     return Err(format_http_error("fal.ai status", st, &[key]).await);
                 }
-                let sj: Value = st.json().await.map_err(|e| e.to_string())?;
+                let sj: Value = st.json().await.map_err(super::generation_response_error)?;
                 match sj["status"].as_str().unwrap_or("") {
                     "COMPLETED" => {
                         let res = http.get(valid_resp_url.clone()).header("Authorization", format!("Key {key}")).send().await.map_err(|e| redact_secrets(&e.to_string(), &[key]))?;
                         if !res.status().is_success() {
                             return Err(format_http_error("fal.ai result", res, &[key]).await);
                         }
-                        let rj: Value = res.json().await.map_err(|e| e.to_string())?;
+                        let rj: Value = res.json().await.map_err(super::generation_response_error)?;
                         let audio_url = rj["audio"]["url"]
                             .as_str()
                             .or_else(|| rj["audio_file"]["url"].as_str())
@@ -1114,7 +1114,7 @@ pub async fn execute_generation(
                         if !dl.status().is_success() {
                             return Err(format!("fal.ai audio download HTTP {}", dl.status().as_u16()));
                         }
-                        let bytes = dl.bytes().await.map_err(|e| e.to_string())?.to_vec();
+                        let bytes = dl.bytes().await.map_err(super::generation_response_error)?.to_vec();
                         let fallback_fmt = if audio_url.contains(".flac") { "flac" } else if audio_url.contains(".mp3") { "mp3" } else { "wav" };
                         let fmt = sniff_audio_format(&bytes).unwrap_or(fallback_fmt);
                         return Ok(GenerateTrackOutput {
@@ -1177,7 +1177,7 @@ pub async fn execute_generation(
             if !submit.status().is_success() {
                 return Err(format_http_error("Replicate", submit, &[key]).await);
             }
-            let pj: Value = submit.json().await.map_err(|e| e.to_string())?;
+            let pj: Value = submit.json().await.map_err(super::generation_response_error)?;
             let poll_url = pj["urls"]["get"].as_str().ok_or("Replicate missing polling URL")?.to_string();
             let valid_poll_url = validate_provider_url(&poll_url, false, Some("api.replicate.com"))?;
             let job_id = pj["id"].as_str().map(|s| s.to_string());
@@ -1189,7 +1189,7 @@ pub async fn execute_generation(
                 if !res.status().is_success() {
                     return Err(format_http_error("Replicate status", res, &[key]).await);
                 }
-                let rj: Value = res.json().await.map_err(|e| e.to_string())?;
+                let rj: Value = res.json().await.map_err(super::generation_response_error)?;
                 match rj["status"].as_str().unwrap_or("") {
                     "succeeded" => {
                         let out_url = rj["output"].as_str().or_else(|| rj["output"][0].as_str()).ok_or("Replicate output missing audio URL")?;
@@ -1198,7 +1198,7 @@ pub async fn execute_generation(
                         if !dl.status().is_success() {
                             return Err(format!("Replicate audio download HTTP {}", dl.status().as_u16()));
                         }
-                        let bytes = dl.bytes().await.map_err(|e| e.to_string())?.to_vec();
+                        let bytes = dl.bytes().await.map_err(super::generation_response_error)?.to_vec();
                         let fmt = sniff_audio_format(&bytes).unwrap_or(if out_url.contains(".mp3") { "mp3" } else { "wav" });
                         return Ok(GenerateTrackOutput {
                             bytes,
@@ -1242,7 +1242,7 @@ pub async fn execute_generation(
                 if !resp.status().is_success() {
                     return Err(format_http_error("Google Lyria (Vertex)", resp, &[token]).await);
                 }
-                let rj: Value = resp.json().await.map_err(|e| e.to_string())?;
+                let rj: Value = resp.json().await.map_err(super::generation_response_error)?;
                 let b64 = rj["predictions"][0]["audioContent"]
                     .as_str()
                     .or_else(|| rj["predictions"][0]["bytesBase64Encoded"].as_str())
@@ -1285,7 +1285,7 @@ pub async fn execute_generation(
                 if !resp.status().is_success() {
                     return Err(format_http_error("Google Lyria", resp, &[key]).await);
                 }
-                let rj: Value = resp.json().await.map_err(|e| e.to_string())?;
+                let rj: Value = resp.json().await.map_err(super::generation_response_error)?;
                 let (bytes, fmt) = parse_gemini_lyria_response(&rj)?;
                 Ok(GenerateTrackOutput {
                     bytes,
@@ -1314,7 +1314,7 @@ pub async fn execute_generation(
             if !resp.status().is_success() {
                 return Err(format_http_error("ElevenLabs", resp, &[key]).await);
             }
-            let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+            let bytes = resp.bytes().await.map_err(super::generation_response_error)?.to_vec();
             let fmt = sniff_audio_format(&bytes).unwrap_or("mp3");
             Ok(GenerateTrackOutput {
                 bytes,
@@ -1350,7 +1350,7 @@ pub async fn execute_generation(
             if !resp.status().is_success() {
                 return Err(format!("ComfyUI HTTP {}", resp.status().as_u16()));
             }
-            let submit_json: Value = resp.json().await.map_err(|e| e.to_string())?;
+            let submit_json: Value = resp.json().await.map_err(super::generation_response_error)?;
             let prompt_id = submit_json["prompt_id"].as_str().ok_or("ComfyUI missing prompt_id")?.to_string();
 
             let ws_timeout_sec = if req.duration_sec > 180 { 360 } else { 180 };
@@ -1386,7 +1386,7 @@ pub async fn execute_generation(
                     .await
                     .map_err(|e| e.to_string())?;
                 if hist_resp.status().is_success() {
-                    let hist: Value = hist_resp.json().await.map_err(|e| e.to_string())?;
+                    let hist: Value = hist_resp.json().await.map_err(super::generation_response_error)?;
                     if hist[&prompt_id]["status"]["status_str"].as_str() == Some("error") {
                         return Err("ComfyUI workflow ended with error status.".into());
                     }
@@ -1405,7 +1405,7 @@ pub async fn execute_generation(
                                 if !view_resp.status().is_success() {
                                     return Err(format!("ComfyUI audio view HTTP {}", view_resp.status().as_u16()));
                                 }
-                                let bytes = view_resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+                                let bytes = view_resp.bytes().await.map_err(super::generation_response_error)?.to_vec();
                                 let fmt = sniff_audio_format(&bytes)
                                     .unwrap_or(if filename.ends_with(".flac") { "flac" } else { "wav" });
                                 return Ok(GenerateTrackOutput {

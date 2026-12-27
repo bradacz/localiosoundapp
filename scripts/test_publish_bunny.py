@@ -63,6 +63,8 @@ class PublishBunnyTest(unittest.TestCase):
                 root / "linux-x86_64" / "appimage" / "LocalioSound Studio_1.2.0_amd64.AppImage.sig",
                 lin_sig.encode("utf-8"),
             )
+            linux_deb = root / "linux-x86_64" / "deb" / "LocalioSound Studio_1.2.0_amd64.deb"
+            self._write_file(linux_deb, b"lin-deb")
 
             bundle = publish_bunny.build_release_bundle(
                 artifacts_dir=root,
@@ -71,6 +73,16 @@ class PublishBunnyTest(unittest.TestCase):
                 notes="Bug fixes",
                 pub_date="2026-12-25T14:00:00Z",
             )
+            publish_bunny.validate_complete_release(bundle)
+            linux_deb.unlink()
+            without_deb = publish_bunny.build_release_bundle(
+                artifacts_dir=root,
+                version="1.2.0",
+                cdn_url="https://releases.localiosound.com/",
+                notes="",
+            )
+            with self.assertRaisesRegex(ValueError, "linux-x86_64 installer \\.deb"):
+                publish_bunny.validate_complete_release(without_deb)
 
             latest = bundle["latest_manifest"]
             self.assertEqual(latest["version"], "1.2.0")

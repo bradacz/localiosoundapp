@@ -2,13 +2,22 @@
 
 LocalioSound Studio distributes cross-platform installers and signed **Tauri 2 in-app auto-updates** directly from **Bunny.net Storage + Pull Zone CDN**.
 
-### Live Production Infrastructure (Configured)
+### Production infrastructure
 - **GitHub Repository:** `https://github.com/bradacz/localiosoundapp` (`PUBLIC` — free GitHub Actions for macOS, Windows, and Linux)
 - **Storage Zone:** `localiosound-releases` (region `DE` / Frankfurt, host `storage.bunnycdn.com`)
 - **Pull Zone CDN:** `localiosound-releases.b-cdn.net`
 - **Custom Domain:** `https://releases.localiosound.com` (Cloudflare DNS-only `CNAME`, Bunny Free Let's Encrypt SSL + Force SSL enabled)
 - **GitHub Variables & Secrets:** all configured (`BUNNY_CDN_URL`, `BUNNY_STORAGE_ZONE`, `BUNNY_STORAGE_HOST`, `TAURI_UPDATER_PUBKEY`, `BUNNY_STORAGE_ACCESS_KEY`, `BUNNY_API_KEY`, `TAURI_SIGNING_PRIVATE_KEY`)
-- **Signing Key Backup:** private key stored locally at `~/.tauri/localiosound.key` (`0600`) — keep a secure offline backup!
+- Keep an encrypted backup of the active updater key and store its passphrase separately. Never commit either one.
+
+The Studio website loads the installer index from
+`https://releases.localiosound.com/releases/latest/downloads.json`. Its buttons link directly to the
+versioned files on Bunny CDN. Permit `https://studio.localiosound.com` to read JSON on the Pull Zone
+with CORS. Tauri reads the separate `/releases/latest.json` feed.
+
+Production builds set the package type independently for DMG, NSIS, MSI, AppImage and DEB. DMG, NSIS
+and AppImage contain the updater endpoint and public key. MSI and DEB use external updates. Tauri
+signatures authenticate application updates and are separate from operating system code signing.
 
 ---
 
@@ -90,17 +99,18 @@ releases/
 
 ## 5. Cutting a Release
 
-1. Bump the version in `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and `app/package.json`.
-2. Commit and push a release tag:
-   ```bash
-   git tag v1.1.0
-   git push origin v1.1.0
-   ```
-3. GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)) will:
-   - Run all frontend, Rust, and publisher script tests.
-   - Build and sign macOS (`darwin-aarch64`), Windows (`windows-x86_64`), and Linux (`linux-x86_64`) bundles with Bunny CDN endpoint + public key compiled in.
-   - Upload all installers, `.sig` files, `SHA256SUMS.txt`, `downloads.json`, and `releases/latest.json` to Bunny.net Storage.
-   - Purge `releases/latest.json` and `releases/latest/downloads.json` from the Bunny Pull Zone cache.
+1. Make the release version agree in Cargo, Tauri and the frontend. Verify it with `python3 scripts/check_versions.py --tag v1.1.0`.
+2. Run [Studio signed distribution](.github/workflows/release.yml) from an approved commit. Keep
+   `publish_to_bunny` off during validation. On a public repository, CI artifacts can be public
+   too, so use a private repository for rehearsals.
+3. Check all five installers and three updater artifacts. Verify the signed update on an isolated
+   client, including rejection of an altered download. The publisher rejects incomplete releases.
+4. To release publicly, run the workflow on `main` with `publish_to_bunny` on. The publication job
+   uploads installers and signatures before switching the two manifest URLs. The CDN cache for
+   those manifest URLs is purged when the Bunny API key is configured.
+5. After release, check both manifests and the links on Studio. Confirm CORS with an
+   `Origin: https://studio.localiosound.com` request to the downloads manifest and compare the
+   downloaded files to `SHA256SUMS.txt`.
 
 ---
 
