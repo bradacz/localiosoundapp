@@ -12,7 +12,7 @@ Generate music with your own AI models or cloud keys, import reference audio to 
 [![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-native-111827)](#prerequisites)
 [![EU AI Act](https://img.shields.io/badge/EU%20AI%20Act-Art.%2050%20metadata-10B981)](#compliance--security)
 
-[Features](#-features) · [Screenshots](#-screenshots) · [Architecture](ARCHITECTURE.md) · [AI Providers](#-ai-engine-hub-11-providers--6-co-pilot-llms) · [Video Mix (FFmpeg)](#-offline-video-mix-ffmpeg) · [Quick Start](#-quick-start) · [Releasing](RELEASING.md) · [Český souhrn](#-český-souhrn)
+[Features](#-features) · [Screenshots](#-screenshots) · [Architecture](ARCHITECTURE.md) · [AI Providers](#-ai-engine-hub-11-providers--6-co-pilot-llms) · [Video Mix (FFmpeg)](#-offline-video-mix-ffmpeg) · [Quick Start](#-quick-start) · [Releasing](RELEASING.md)
 
 <br />
 
@@ -329,18 +329,3 @@ localiosoundapp/
 Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
 
 Licensed under the [MIT License](LICENSE) — Copyright © 2026 Localio Labs s.r.o.
-
----
-
-## 🇨🇿 Český souhrn
-
-**LocalioSound Studio** je open-source (MIT) desktopové AI hudební studio pro **macOS, Windows a Linux** postavené na **Tauri 2 + Rust + React 19**.
-
-- **100 % lokální základ & bezpečnost:** Projekty, nahrávky, analýzy, střihy, stavy editoru/mixu/časové osy i Style DNA běží v lokální SQLite databázi (`studio.db`). API klíče jsou uloženy přímo v systémovém trezoru (macOS Keychain / Windows Credential Manager / Linux Secret Service).
-- **Import hudby & „Vygenerovat v podobném stylu“:** Nedestruktivní import (`WAV`, `FLAC`, `MP3`, `AAC`, `M4A`, `OGG`) se zachováním originálu beze změny, automatické měření BPM a tóniny při importu a dialog **Podobná** s libovolnou cílovou délkou i vlastním tempem (obejde zámek ±8 BPM ve Style DNA). U každého poskytovatele je transparentně uvedeno, zda posílá přímou audio referenci (`Local ACE-Step`, `RunPod`), nebo jen textový profil + tóninu + BPM.
-- **5 stylů EQ křivky & spolehlivé ovládání přehrávání:** Rozbalovací menu **`EQ`** v liště Studia (**Horizon**, **Ribbon**, **Osc**, **Dual EQ**, **Jehly / Hairline**), dvojnásobné rozlišení křivky (128 bodů), barevné odlišení vygenerovaných (oranžová) vs. importovaných (modrá/indigo) skladeb, samostatná tlačítka **Play / Pause / Stop** s živě běžícím časem a A/B/C/D přepínání se srovnáním hlasitosti (LUFS Match).
-- **Nedestruktivní Audio Editor, Mixer & DAW export:** Klipový editor s přesností na vzorek (střih, fade, crossfade, 20 kroků zpět/vpřed), vícesstopý mixer a zarovnaný export stemů pro DAW (`WAV` + `markers.csv` + `daw-session.json` s ochranou proti přepsání).
-- **AI Analýza, Smart Cut & Mastering Assistant:** Lokální DSP analýza BPM, tóniny, ticha, energetické křivky a sekcí, návrhy Smart Cut (`15 / 30 / 60 s`) a Mastering s hlasitostně srovnaným A/B náhledem.
-- **Video Timeline & Offline Video Mix:** Víceklipová časová osa videa přes FFmpeg, lokální detekce scén a řeči, přesný 10–20s náhled s hashovanou cache, sidechain ducking a doplnění ticha u němých videí.
-- **Přehledný Inspektor, knihovna, koš & zálohy:** Jednotné pole **Název**, 5 logických sekcí v Inspektoru, chytrá knihovna (kolekce, filtry, duplicity podle SHA-256, analytika), strom verzí, porovnání modelů, bezpečný **Koš** s ochranou sdílených médií a přenosné zálohy projektů.
-- **11 AI providerů + 6 LLM Co-pilotů, offline nápověda & auto-aktualizace:** Nativní systémová menu, offline CS/EN nápověda (`F1` / `⌘?`), dialog O aplikaci s bezpečnou diagnostikou, volitelné PKCE S256 propojení s [localiosound.com](https://localiosound.com) a podepsané aktualizace přes **Bunny.net Storage / CDN** (návod v [RELEASING.md](RELEASING.md)).
