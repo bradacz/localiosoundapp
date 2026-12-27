@@ -1,4 +1,7 @@
-use crate::audio::{extend_wav_native, inpaint_wav_native, make_seamless_loop_wav, synthesize_demo_wav_styled};
+use crate::audio::{
+    extend_wav_native, inpaint_wav_native, make_seamless_loop_wav, sniff_audio_format,
+    synthesize_demo_wav_styled, AudioProvenance, SynthStyleParams,
+};
 use crate::db::ProviderConfigRecord;
 use crate::providers::custom_http::{execute_custom_http, fetch_custom_http_balance, test_custom_http, CustomHttpConfig};
 use crate::providers::security::{validate_path_segment, validate_provider_url, validate_same_origin_url};
@@ -132,25 +135,42 @@ pub async fn test_provider_connection(
             }
         }
         ProviderKind::LocalCli => {
-            let bin = provider.base_url.as_deref().unwrap_or("");
-            if bin.trim().is_empty() {
+            let bin = provider.base_url.as_deref().unwrap_or("").trim();
+            if bin.is_empty() {
                 return ConnectionTestResult {
                     ok: false,
                     latency_ms: 0,
                     status_code: None,
-                    message: "Zadejte cestu ke spustitelnému skriptu/binárce.".into(),
+                    message: "Specify the path to an executable script or binary.".into(),
                 };
             }
-            let exists = std::path::Path::new(bin.trim()).exists();
+            let path = std::path::Path::new(bin);
+            if !path.is_file() {
+                return ConnectionTestResult {
+                    ok: false,
+                    latency_ms: start.elapsed().as_millis(),
+                    status_code: None,
+                    message: "Specified file does not exist or is not a regular file.".into(),
+                };
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(path).map(|m| m.permissions().mode()).unwrap_or(0);
+                if mode & 0o111 == 0 {
+                    return ConnectionTestResult {
+                        ok: false,
+                        latency_ms: start.elapsed().as_millis(),
+                        status_code: None,
+                        message: "File exists but is not executable (run chmod +x).".into(),
+                    };
+                }
+            }
             ConnectionTestResult {
-                ok: exists,
+                ok: true,
                 latency_ms: start.elapsed().as_millis(),
                 status_code: None,
-                message: if exists {
-                    "Soubor existuje a je připraven.".into()
-                } else {
-                    "Zadaný soubor nebyl nalezen.".into()
-                },
+                message: "Executable found and ready.".into(),
             }
         }
         ProviderKind::CustomHttp | ProviderKind::SunoGateway => {
@@ -164,16 +184,76 @@ pub async fn test_provider_connection(
             )
             .await
         }
-        ProviderKind::FalAi | ProviderKind::Replicate | ProviderKind::GoogleLyria | ProviderKind::ElevenlabsMusic => {
+        ProviderKind::ElevenlabsMusic => {
+            let Some(key) = secret.filter(|s| !s.trim().is_empty()) else {
+                return ConnectionTestResult {
+                    ok: false,
+                    latency_ms: 0,
+                    status_code: None,
+                    message: "Missing ElevenLabs API key in OS Keychain.".into(),
+                };
+            };
+            match http
+                .get("https://api.elevenlabs.io/v1/user/subscription")
+                .header("xi-api-key", key)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) => ConnectionTestResult {
+                    ok: resp.status().is_success(),
+                    latency_ms: start.elapsed().as_millis(),
+                    status_code: Some(resp.status().as_u16()),
+                    message: format!("ElevenLabs account HTTP {}", resp.status().as_u16()),
+                },
+                Err(e) => ConnectionTestResult {
+                    ok: false,
+                    latency_ms: start.elapsed().as_millis(),
+                    status_code: None,
+                    message: format!("ElevenLabs unreachable: {}", redact_secrets(&e.to_string(), &[key])),
+                },
+            }
+        }
+        ProviderKind::Replicate => {
+            let Some(key) = secret.filter(|s| !s.trim().is_empty()) else {
+                return ConnectionTestResult {
+                    ok: false,
+                    latency_ms: 0,
+                    status_code: None,
+                    message: "Missing Replicate API key in OS Keychain.".into(),
+                };
+            };
+            match http
+                .get("https://api.replicate.com/v1/account")
+                .bearer_auth(key)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) => ConnectionTestResult {
+                    ok: resp.status().is_success(),
+                    latency_ms: start.elapsed().as_millis(),
+                    status_code: Some(resp.status().as_u16()),
+                    message: format!("Replicate account HTTP {}", resp.status().as_u16()),
+                },
+                Err(e) => ConnectionTestResult {
+                    ok: false,
+                    latency_ms: start.elapsed().as_millis(),
+                    status_code: None,
+                    message: format!("Replicate unreachable: {}", redact_secrets(&e.to_string(), &[key])),
+                },
+            }
+        }
+        ProviderKind::FalAi | ProviderKind::GoogleLyria => {
             let has_key = secret.map(|s| !s.trim().is_empty()).unwrap_or(false);
             ConnectionTestResult {
                 ok: has_key,
                 latency_ms: start.elapsed().as_millis(),
                 status_code: None,
                 message: if has_key {
-                    "API klíč je bezpečně uložen v OS Keychainu.".into()
+                    "Key stored in OS Keychain (live API check not available — verify by running a test generation).".into()
                 } else {
-                    "Chybí API klíč v OS Keychainu.".into()
+                    "Missing API key / token in OS Keychain.".into()
                 },
             }
         }
@@ -185,11 +265,11 @@ fn extract_error_detail(body: &str, secrets: &[&str]) -> String {
         v.get("message")
             .or_else(|| v.get("error"))
             .or_else(|| v.get("detail"))
-            .and_then(|x| {
+            .map(|x| {
                 if let Some(s) = x.as_str() {
-                    Some(s.to_string())
+                    s.to_string()
                 } else {
-                    Some(x.to_string())
+                    x.to_string()
                 }
             })
             .unwrap_or_default()
@@ -232,9 +312,17 @@ fn read_audio_b64_opt(path: Option<&str>) -> Option<String> {
 
 fn demo_fallback_output(req: &GenerateTrackRequest, model_rev: &str) -> Result<GenerateTrackOutput, String> {
     let jid = format!("demo_{}", Uuid::new_v4());
-    let key = req.musical_key.as_deref().unwrap_or("");
-    let energy = req.energy_level.unwrap_or(3);
-    let role = req.role_hint.as_deref().unwrap_or("main");
+    let demo_rev = format!("{model_rev}-demo");
+    let synth_params = SynthStyleParams {
+        prompt: &req.prompt,
+        bpm: req.bpm,
+        seed: req.seed as u32,
+        musical_key: req.musical_key.as_deref(),
+        energy_level: req.energy_level.unwrap_or(3),
+        role_hint: req.role_hint.as_deref(),
+        outro_resolve: req.role_hint.as_deref() == Some("outro"),
+    };
+    let prov = AudioProvenance { model_revision: &demo_rev, job_id: &jid };
     let bytes = match req.generation_mode.as_str() {
         "extend" => {
             if let Some(src) = req.source_audio_path.as_deref() {
@@ -243,19 +331,19 @@ fn demo_fallback_output(req: &GenerateTrackRequest, model_rev: &str) -> Result<G
                     std::path::Path::new(src),
                     &tmp,
                     req.duration_sec,
-                    role == "outro",
+                    req.role_hint.as_deref() == Some("outro"),
                     &req.prompt,
                     req.musical_key.as_deref(),
                     req.bpm,
                     req.seed as u32,
-                    &format!("{model_rev}-demo"),
+                    &demo_rev,
                     &jid,
                 )?;
                 let b = std::fs::read(&out.file_path).map_err(|e| e.to_string())?;
                 let _ = std::fs::remove_file(&tmp);
                 b
             } else {
-                synthesize_demo_wav_styled(&req.prompt, req.bpm, req.duration_sec, req.seed as u32, key, energy, role, &format!("{model_rev}-demo"), &jid)
+                synthesize_demo_wav_styled(&synth_params, req.duration_sec, &prov)
             }
         }
         "inpaint" => {
@@ -270,22 +358,22 @@ fn demo_fallback_output(req: &GenerateTrackRequest, model_rev: &str) -> Result<G
                     req.musical_key.as_deref(),
                     req.bpm,
                     req.seed as u32,
-                    &format!("{model_rev}-demo"),
+                    &demo_rev,
                     &jid,
                 )?;
                 let b = std::fs::read(&out.file_path).map_err(|e| e.to_string())?;
                 let _ = std::fs::remove_file(&tmp);
                 b
             } else {
-                synthesize_demo_wav_styled(&req.prompt, req.bpm, req.duration_sec, req.seed as u32, key, energy, role, &format!("{model_rev}-demo"), &jid)
+                synthesize_demo_wav_styled(&synth_params, req.duration_sec, &prov)
             }
         }
         "loop" => {
-            let base_wav = synthesize_demo_wav_styled(&req.prompt, req.bpm, req.duration_sec + 2, req.seed as u32, key, energy, role, &format!("{model_rev}-demo"), &jid);
+            let base_wav = synthesize_demo_wav_styled(&synth_params, req.duration_sec + 2, &prov);
             let tmp_src = std::env::temp_dir().join(format!("ls_lsrc_{jid}.wav"));
             let tmp_dst = std::env::temp_dir().join(format!("ls_ldst_{jid}.wav"));
             let _ = std::fs::write(&tmp_src, &base_wav);
-            let res = make_seamless_loop_wav(&tmp_src, &tmp_dst, 2.0, &format!("{model_rev}-demo"), &jid);
+            let res = make_seamless_loop_wav(&tmp_src, &tmp_dst, 2.0, &demo_rev, &jid);
             let _ = std::fs::remove_file(&tmp_src);
             match res {
                 Ok(out) => {
@@ -296,14 +384,53 @@ fn demo_fallback_output(req: &GenerateTrackRequest, model_rev: &str) -> Result<G
                 Err(_) => base_wav,
             }
         }
-        _ => synthesize_demo_wav_styled(&req.prompt, req.bpm, req.duration_sec, req.seed as u32, key, energy, role, &format!("{model_rev}-demo"), &jid),
+        _ => synthesize_demo_wav_styled(&synth_params, req.duration_sec, &prov),
     };
     Ok(GenerateTrackOutput {
         bytes,
         audio_format: "wav".into(),
-        model_revision: format!("{model_rev}-demo"),
+        model_revision: demo_rev,
         external_job_id: Some(jid),
+        is_demo: true,
     })
+}
+
+pub fn build_localiosound_cloud_payload(req: &GenerateTrackRequest) -> Result<Value, String> {
+    let is_instrumental = req.voice == "instrumental";
+    if !is_instrumental {
+        if !req.vocal_language.eq_ignore_ascii_case("en") {
+            return Err("LocalioSound Cloud currently supports English vocals ('en') only.".into());
+        }
+        let has_lyrics = req.lyrics.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+        if !has_lyrics {
+            return Err("Add English lyrics before generating a vocal track on LocalioSound Cloud.".into());
+        }
+    }
+    if req.duration_sec != 15 && req.duration_sec != 30 {
+        return Err(format!(
+            "LocalioSound Cloud only supports 15s or 30s durations (got {}s).",
+            req.duration_sec
+        ));
+    }
+    let description: String = req.prompt.chars().take(400).collect();
+    let mut map = serde_json::Map::new();
+    map.insert("projectId".into(), json!("desktop"));
+    map.insert("durationSec".into(), json!(req.duration_sec));
+    map.insert("style".into(), json!(req.genre));
+    map.insert("mood".into(), json!(req.mood));
+    map.insert("bpm".into(), json!(req.bpm.clamp(60, 160)));
+    map.insert("instrumental".into(), json!(is_instrumental));
+    map.insert("voice".into(), json!(req.voice));
+    if !is_instrumental {
+        if let Some(lyr) = req.lyrics.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            map.insert("lyrics".into(), json!(lyr));
+        }
+    }
+    map.insert("description".into(), json!(description));
+    map.insert("hasSpeech".into(), json!(req.voiceover_safe));
+    map.insert("providerId".into(), json!("localiosound-acestep"));
+    map.insert("providerModel".into(), json!("ace-step-1.5-xl-turbo"));
+    Ok(Value::Object(map))
 }
 
 pub async fn execute_generation(
@@ -329,8 +456,11 @@ pub async fn execute_generation(
             )?;
             let ref_b64 = read_audio_b64_opt(req.reference_audio_path.as_deref());
             let src_b64 = read_audio_b64_opt(req.source_audio_path.as_deref());
-            let res = http
-                .post(url)
+            let mut post_req = http.post(url);
+            if let Some(idem) = req.idempotency_key.as_deref().filter(|s| !s.trim().is_empty()) {
+                post_req = post_req.header("Idempotency-Key", idem);
+            }
+            let res = post_req
                 .json(&json!({
                     "prompt": req.prompt,
                     "negative_prompt": req.negative_prompt,
@@ -346,6 +476,8 @@ pub async fn execute_generation(
                     "inpaint_end_sec": req.inpaint_end_sec,
                     "reference_audio_base64": ref_b64,
                     "source_audio_base64": src_b64,
+                    "voice": req.voice,
+                    "energy_level": req.energy_level,
                     "vocal_language": req.vocal_language,
                     "model_variant": model_rev,
                 }))
@@ -364,23 +496,28 @@ pub async fn execute_generation(
                         let json: Value = resp.json().await.map_err(|e| e.to_string())?;
                         if let Some(b64) = json["audio_base64"].as_str().or_else(|| json["wav_base64"].as_str()) {
                             let bytes = base64::engine::general_purpose::STANDARD
-                                .decode(b64.split(',').last().unwrap_or(b64))
+                                .decode(b64.split(',').next_back().unwrap_or(b64))
                                 .map_err(|e| e.to_string())?;
+                            let fmt = sniff_audio_format(&bytes).unwrap_or("wav");
                             return Ok(GenerateTrackOutput {
                                 bytes,
-                                audio_format: "wav".into(),
+                                audio_format: fmt.into(),
                                 model_revision: model_rev,
                                 external_job_id: json["job_id"].as_str().map(|s| s.to_string()),
+                                is_demo: false,
                             });
                         }
                         Err("Local ACE-Step JSON response did not include audio_base64.".into())
                     } else {
                         let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+                        let fallback_fmt = if ct.contains("flac") { "flac" } else { "wav" };
+                        let fmt = sniff_audio_format(&bytes).unwrap_or(fallback_fmt);
                         Ok(GenerateTrackOutput {
                             bytes,
-                            audio_format: if ct.contains("flac") { "flac" } else { "wav" }.into(),
+                            audio_format: fmt.into(),
                             model_revision: model_rev,
                             external_job_id: None,
+                            is_demo: false,
                         })
                     }
                 }
@@ -401,34 +538,28 @@ pub async fn execute_generation(
             }
         }
         ProviderKind::LocaliosoundCloud => {
-            let token = cloud_token.ok_or_else(|| "Please sign in to your LocalioSound account.".to_string())?;
+            let mut active_token = cloud_token
+                .ok_or_else(|| "Please sign in to your LocalioSound account.".to_string())?
+                .to_string();
             let raw_base = provider.base_url.as_deref().unwrap_or("https://localiosound.com").trim_end_matches('/');
             let base_url = validate_provider_url(raw_base, false, provider.allowed_host.as_deref())?;
             let submit_url = validate_same_origin_url(base_url.as_str(), "/api/v1/music/generations")?;
-            let idemp = format!("desk_{}", Uuid::new_v4());
+            let payload = build_localiosound_cloud_payload(req)?;
+            let idemp = req
+                .idempotency_key
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("desk_{}", Uuid::new_v4()));
             let submit = http
                 .post(submit_url)
-                .bearer_auth(token)
+                .bearer_auth(&active_token)
                 .header("Idempotency-Key", idemp)
-                .json(&json!({
-                    "projectId": "desktop",
-                    "durationSec": if req.duration_sec <= 20 { 15 } else { 30 },
-                    "style": req.genre,
-                    "mood": req.mood,
-                    "bpm": req.bpm.clamp(60, 160),
-                    "instrumental": req.voice == "instrumental",
-                    "voice": req.voice,
-                    "lyrics": req.lyrics,
-                    "description": req.prompt,
-                    "hasSpeech": req.voiceover_safe,
-                    "providerId": "localiosound-acestep",
-                    "providerModel": "ace-step-1.5-xl-turbo"
-                }))
+                .json(&payload)
                 .send()
                 .await
                 .map_err(|e| format!("Cloud submit error: {e}"))?;
             if !submit.status().is_success() {
-                return Err(format_http_error("LocalioSound Cloud", submit, &[token]).await);
+                return Err(format_http_error("LocalioSound Cloud", submit, &[&active_token]).await);
             }
             let submitted: Value = submit.json().await.map_err(|e| e.to_string())?;
             let job_id = validate_path_segment(
@@ -443,12 +574,18 @@ pub async fn execute_generation(
             for _ in 0..120 {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let poll_url = validate_same_origin_url(base_url.as_str(), &format!("/api/v1/music/jobs/{job_id}"))?;
-                let st = http
-                    .get(poll_url)
-                    .bearer_auth(token)
+                let mut st = http
+                    .get(poll_url.clone())
+                    .bearer_auth(&active_token)
                     .send()
                     .await
                     .map_err(|e| e.to_string())?;
+                if st.status().as_u16() == 401 {
+                    if let Ok(fresh) = crate::sync::get_valid_access_token(http, base_url.as_str()).await {
+                        active_token = fresh;
+                        st = http.get(poll_url).bearer_auth(&active_token).send().await.map_err(|e| e.to_string())?;
+                    }
+                }
                 if !st.status().is_success() {
                     continue;
                 }
@@ -464,21 +601,44 @@ pub async fn execute_generation(
                         base_url.as_str(),
                         &format!("/api/v1/library/tracks/{track_id}/audio"),
                     )?;
-                    let audio_resp = http
-                        .get(audio_url)
-                        .bearer_auth(token)
+                    let mut audio_resp = http
+                        .get(audio_url.clone())
+                        .bearer_auth(&active_token)
                         .send()
                         .await
                         .map_err(|e| e.to_string())?;
+                    if audio_resp.status().as_u16() == 401 {
+                        if let Ok(fresh) = crate::sync::get_valid_access_token(http, base_url.as_str()).await {
+                            active_token = fresh;
+                            audio_resp = http.get(audio_url).bearer_auth(&active_token).send().await.map_err(|e| e.to_string())?;
+                        }
+                    }
                     if !audio_resp.status().is_success() {
                         return Err(format!("Failed downloading generated audio: HTTP {}", audio_resp.status().as_u16()));
                     }
+                    let ct = audio_resp
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
                     let bytes = audio_resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+                    let ct_fmt = if ct.contains("flac") {
+                        "flac"
+                    } else if ct.contains("ogg") || ct.contains("opus") {
+                        "ogg"
+                    } else if ct.contains("mpeg") || ct.contains("mp3") {
+                        "mp3"
+                    } else {
+                        "wav"
+                    };
+                    let fmt = sniff_audio_format(&bytes).unwrap_or(ct_fmt);
                     return Ok(GenerateTrackOutput {
                         bytes,
-                        audio_format: "wav".into(),
+                        audio_format: fmt.into(),
                         model_revision: "ace-step-1.5-xl-turbo".into(),
                         external_job_id: Some(job_id),
+                        is_demo: false,
                     });
                 }
                 if state == "failed" || state == "cancelled" {
@@ -495,9 +655,13 @@ pub async fn execute_generation(
             )?;
             let key = secret.ok_or("Chybí RunPod API klíč v OS Keychainu.")?;
             let ref_b64 = read_audio_b64_opt(req.reference_audio_path.as_deref());
-            let submit = http
+            let mut runpod_req = http
                 .post(format!("https://api.runpod.ai/v2/{endpoint}/run"))
-                .bearer_auth(key)
+                .bearer_auth(key);
+            if let Some(idem) = req.idempotency_key.as_deref().filter(|s| !s.trim().is_empty()) {
+                runpod_req = runpod_req.header("Idempotency-Key", idem);
+            }
+            let submit = runpod_req
                 .json(&json!({
                     "input": {
                         "job_id": format!("desk_{}", Uuid::new_v4()),
@@ -540,24 +704,33 @@ pub async fn execute_generation(
                     "COMPLETED" => {
                         if let Some(b64) = pj["output"]["audio_base64"].as_str().or_else(|| pj["output"]["flac_base64"].as_str()) {
                             let bytes = base64::engine::general_purpose::STANDARD
-                                .decode(b64.split(',').last().unwrap_or(b64))
+                                .decode(b64.split(',').next_back().unwrap_or(b64))
                                 .map_err(|e| e.to_string())?;
-                            let fmt = if pj["output"]["flac_base64"].is_string() { "flac" } else { "wav" };
+                            let fmt = sniff_audio_format(&bytes)
+                                .unwrap_or(if pj["output"]["flac_base64"].is_string() { "flac" } else { "wav" });
                             return Ok(GenerateTrackOutput {
                                 bytes,
                                 audio_format: fmt.into(),
                                 model_revision: model_rev,
                                 external_job_id: Some(job_id),
+                                is_demo: false,
                             });
                         }
                         if let Some(url) = pj["output"]["audio_url"].as_str() {
                             let valid_url = validate_provider_url(url, false, None)?;
-                            let bytes = http.get(valid_url).send().await.map_err(|e| redact_secrets(&e.to_string(), &[key]))?.bytes().await.map_err(|e| e.to_string())?.to_vec();
+                            let dl = http.get(valid_url).send().await.map_err(|e| redact_secrets(&e.to_string(), &[key]))?;
+                            if !dl.status().is_success() {
+                                return Err(format!("RunPod audio download HTTP {}", dl.status().as_u16()));
+                            }
+                            let bytes = dl.bytes().await.map_err(|e| e.to_string())?.to_vec();
+                            let fmt = sniff_audio_format(&bytes)
+                                .unwrap_or(if url.contains(".flac") { "flac" } else { "wav" });
                             return Ok(GenerateTrackOutput {
                                 bytes,
-                                audio_format: if url.contains(".flac") { "flac" } else { "wav" }.into(),
+                                audio_format: fmt.into(),
                                 model_revision: model_rev,
                                 external_job_id: Some(job_id),
+                                is_demo: false,
                             });
                         }
                         return Err("RunPod completed without audio output.".into());
@@ -577,15 +750,23 @@ pub async fn execute_generation(
                 "fal.ai model",
                 true,
             )?;
-            let submit = http
+            let mut body_map = serde_json::Map::new();
+            body_map.insert("prompt".into(), json!(req.prompt));
+            if req.voice != "instrumental" {
+                if let Some(lyr) = req.lyrics.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    body_map.insert("lyrics".into(), json!(lyr));
+                }
+            }
+            body_map.insert("duration".into(), json!(req.duration_sec));
+            body_map.insert("seed".into(), json!(req.seed));
+            let mut fal_req = http
                 .post(format!("https://queue.fal.run/{model}"))
-                .header("Authorization", format!("Key {key}"))
-                .json(&json!({
-                    "prompt": req.prompt,
-                    "lyrics": req.lyrics,
-                    "duration": req.duration_sec,
-                    "seed": req.seed,
-                }))
+                .header("Authorization", format!("Key {key}"));
+            if let Some(idem) = req.idempotency_key.as_deref().filter(|s| !s.trim().is_empty()) {
+                fal_req = fal_req.header("Idempotency-Key", idem);
+            }
+            let submit = fal_req
+                .json(&Value::Object(body_map))
                 .send()
                 .await
                 .map_err(|e| e.to_string())?;
@@ -602,41 +783,83 @@ pub async fn execute_generation(
             for _ in 0..120 {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let st = http.get(valid_status_url.clone()).header("Authorization", format!("Key {key}")).send().await.map_err(|e| redact_secrets(&e.to_string(), &[key]))?;
+                if !st.status().is_success() {
+                    return Err(format_http_error("fal.ai status", st, &[key]).await);
+                }
                 let sj: Value = st.json().await.map_err(|e| e.to_string())?;
-                if sj["status"].as_str() == Some("COMPLETED") {
-                    let res = http.get(valid_resp_url.clone()).header("Authorization", format!("Key {key}")).send().await.map_err(|e| redact_secrets(&e.to_string(), &[key]))?;
-                    let rj: Value = res.json().await.map_err(|e| e.to_string())?;
-                    let audio_url = rj["audio"]["url"]
-                        .as_str()
-                        .or_else(|| rj["audio_file"]["url"].as_str())
-                        .ok_or("fal.ai output missing audio URL")?;
-                    let valid_audio_url = validate_provider_url(audio_url, false, None)?;
-                    let bytes = http.get(valid_audio_url).send().await.map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?.to_vec();
-                    return Ok(GenerateTrackOutput {
-                        bytes,
-                        audio_format: if audio_url.contains(".flac") { "flac" } else if audio_url.contains(".mp3") { "mp3" } else { "wav" }.into(),
-                        model_revision: model_rev,
-                        external_job_id: req_id,
-                    });
+                match sj["status"].as_str().unwrap_or("") {
+                    "COMPLETED" => {
+                        let res = http.get(valid_resp_url.clone()).header("Authorization", format!("Key {key}")).send().await.map_err(|e| redact_secrets(&e.to_string(), &[key]))?;
+                        if !res.status().is_success() {
+                            return Err(format_http_error("fal.ai result", res, &[key]).await);
+                        }
+                        let rj: Value = res.json().await.map_err(|e| e.to_string())?;
+                        let audio_url = rj["audio"]["url"]
+                            .as_str()
+                            .or_else(|| rj["audio_file"]["url"].as_str())
+                            .ok_or("fal.ai output missing audio URL")?;
+                        let valid_audio_url = validate_provider_url(audio_url, false, None)?;
+                        let dl = http.get(valid_audio_url).send().await.map_err(|e| e.to_string())?;
+                        if !dl.status().is_success() {
+                            return Err(format!("fal.ai audio download HTTP {}", dl.status().as_u16()));
+                        }
+                        let bytes = dl.bytes().await.map_err(|e| e.to_string())?.to_vec();
+                        let fallback_fmt = if audio_url.contains(".flac") { "flac" } else if audio_url.contains(".mp3") { "mp3" } else { "wav" };
+                        let fmt = sniff_audio_format(&bytes).unwrap_or(fallback_fmt);
+                        return Ok(GenerateTrackOutput {
+                            bytes,
+                            audio_format: fmt.into(),
+                            model_revision: model_rev,
+                            external_job_id: req_id,
+                            is_demo: false,
+                        });
+                    }
+                    "FAILED" | "CANCELLED" | "ERROR" => {
+                        let detail = sj["error"].as_str().unwrap_or("job failed");
+                        return Err(format!("fal.ai job failed: {}", redact_secrets(detail, &[key])));
+                    }
+                    _ => {}
                 }
             }
             Err("fal.ai job timed out.".into())
         }
         ProviderKind::Replicate => {
-            let key = secret.ok_or("Chybí Replicate API klíč v OS Keychainu.")?;
-            let model = provider.model_id.as_deref().unwrap_or("lucataco/ace-step");
+            let key = secret.ok_or("Missing Replicate API key in OS Keychain.")?;
+            let model = provider.model_id.as_deref().unwrap_or("lucataco/ace-step").trim();
+            let mut input_map = serde_json::Map::new();
+            input_map.insert("prompt".into(), json!(req.prompt));
+            if req.voice != "instrumental" {
+                if let Some(lyr) = req.lyrics.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    input_map.insert("lyrics".into(), json!(lyr));
+                }
+            }
+            input_map.insert("duration".into(), json!(req.duration_sec));
+            input_map.insert("seed".into(), json!(req.seed));
+
+            let (post_url, payload) = if let Some((_slug, version_hash)) = model.split_once(':') {
+                (
+                    "https://api.replicate.com/v1/predictions".to_string(),
+                    json!({ "version": version_hash.trim(), "input": Value::Object(input_map) }),
+                )
+            } else if model.contains('/') {
+                let (owner, name) = model.split_once('/').unwrap();
+                let safe_owner = validate_path_segment(owner, "Replicate owner", false)?;
+                let safe_name = validate_path_segment(name, "Replicate model", false)?;
+                (
+                    format!("https://api.replicate.com/v1/models/{safe_owner}/{safe_name}/predictions"),
+                    json!({ "input": Value::Object(input_map) }),
+                )
+            } else {
+                (
+                    "https://api.replicate.com/v1/predictions".to_string(),
+                    json!({ "version": model, "input": Value::Object(input_map) }),
+                )
+            };
+
             let submit = http
-                .post("https://api.replicate.com/v1/predictions")
+                .post(post_url)
                 .bearer_auth(key)
-                .json(&json!({
-                    "version": model,
-                    "input": {
-                        "prompt": req.prompt,
-                        "lyrics": req.lyrics,
-                        "duration": req.duration_sec,
-                        "seed": req.seed,
-                    }
-                }))
+                .json(&payload)
                 .send()
                 .await
                 .map_err(|e| e.to_string())?;
@@ -651,28 +874,43 @@ pub async fn execute_generation(
             for _ in 0..120 {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let res = http.get(valid_poll_url.clone()).bearer_auth(key).send().await.map_err(|e| redact_secrets(&e.to_string(), &[key]))?;
+                if !res.status().is_success() {
+                    return Err(format_http_error("Replicate status", res, &[key]).await);
+                }
                 let rj: Value = res.json().await.map_err(|e| e.to_string())?;
                 match rj["status"].as_str().unwrap_or("") {
                     "succeeded" => {
                         let out_url = rj["output"].as_str().or_else(|| rj["output"][0].as_str()).ok_or("Replicate output missing audio URL")?;
                         let valid_out_url = validate_provider_url(out_url, false, None)?;
-                        let bytes = http.get(valid_out_url).send().await.map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?.to_vec();
+                        let dl = http.get(valid_out_url).send().await.map_err(|e| e.to_string())?;
+                        if !dl.status().is_success() {
+                            return Err(format!("Replicate audio download HTTP {}", dl.status().as_u16()));
+                        }
+                        let bytes = dl.bytes().await.map_err(|e| e.to_string())?.to_vec();
+                        let fmt = sniff_audio_format(&bytes).unwrap_or(if out_url.contains(".mp3") { "mp3" } else { "wav" });
                         return Ok(GenerateTrackOutput {
                             bytes,
-                            audio_format: if out_url.contains(".mp3") { "mp3" } else { "wav" }.into(),
+                            audio_format: fmt.into(),
                             model_revision: model_rev,
                             external_job_id: job_id,
+                            is_demo: false,
                         });
                     }
-                    "failed" | "canceled" => return Err("Replicate prediction failed.".into()),
+                    "failed" | "canceled" => {
+                        let detail = rj["error"].as_str().unwrap_or("prediction failed");
+                        return Err(format!("Replicate prediction failed: {}", redact_secrets(detail, &[key])));
+                    }
                     _ => {}
                 }
             }
             Err("Replicate prediction timed out.".into())
         }
         ProviderKind::GoogleLyria => {
-            let token = secret.ok_or("Chybí Google Cloud / Vertex AI OAuth token v Keychainu.")?;
-            let url = provider.base_url.as_deref().ok_or("Chybí Vertex AI endpoint URL pro Google Lyria.")?;
+            let token = secret.ok_or("Missing Google Cloud / Vertex AI OAuth token in OS Keychain.")?;
+            let url = provider.base_url.as_deref().ok_or("Missing Vertex AI endpoint URL for Google Lyria.")?;
+            if !url.contains(":predict") {
+                return Err("Google Lyria URL must be a full Vertex AI endpoint ending with ':predict' (e.g. https://us-central1-aiplatform.googleapis.com/v1/projects/PROJECT/locations/us-central1/publishers/google/models/lyria-002:predict).".into());
+            }
             let valid = validate_provider_url(url, false, provider.allowed_host.as_deref())?;
             let resp = http
                 .post(valid)
@@ -691,17 +929,22 @@ pub async fn execute_generation(
                 return Err(format_http_error("Google Lyria", resp, &[token]).await);
             }
             let rj: Value = resp.json().await.map_err(|e| e.to_string())?;
-            let b64 = rj["predictions"][0]["bytesBase64Encoded"].as_str().ok_or("Lyria response missing bytesBase64Encoded")?;
+            let b64 = rj["predictions"][0]["audioContent"]
+                .as_str()
+                .or_else(|| rj["predictions"][0]["bytesBase64Encoded"].as_str())
+                .ok_or("Lyria response missing audioContent/bytesBase64Encoded")?;
             let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())?;
+            let fmt = sniff_audio_format(&bytes).unwrap_or("wav");
             Ok(GenerateTrackOutput {
                 bytes,
-                audio_format: "wav".into(),
+                audio_format: fmt.into(),
                 model_revision: model_rev,
                 external_job_id: None,
+                is_demo: false,
             })
         }
         ProviderKind::ElevenlabsMusic => {
-            let key = secret.ok_or("Chybí ElevenLabs API klíč v OS Keychainu.")?;
+            let key = secret.ok_or("Missing ElevenLabs API key in OS Keychain.")?;
             let url = provider.base_url.as_deref().unwrap_or("https://api.elevenlabs.io/v1/music");
             let valid = validate_provider_url(url, false, provider.allowed_host.as_deref())?;
             let resp = http
@@ -718,11 +961,13 @@ pub async fn execute_generation(
                 return Err(format_http_error("ElevenLabs", resp, &[key]).await);
             }
             let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+            let fmt = sniff_audio_format(&bytes).unwrap_or("mp3");
             Ok(GenerateTrackOutput {
                 bytes,
-                audio_format: "mp3".into(),
+                audio_format: fmt.into(),
                 model_revision: model_rev,
                 external_job_id: None,
+                is_demo: false,
             })
         }
         ProviderKind::ComfyuiLocal => {
@@ -730,7 +975,7 @@ pub async fn execute_generation(
             let valid_http = validate_provider_url(&format!("{base}/prompt"), true, provider.allowed_host.as_deref())?;
             let client_id = Uuid::new_v4().to_string();
             let workflow_tmpl = if provider.config_json.trim().is_empty() || provider.config_json.trim() == "{}" {
-                return Err("Nahrajte ComfyUI API Workflow JSON v nastavení providera.".into());
+                return Err("Upload a ComfyUI API Workflow JSON in provider settings.".into());
             } else {
                 &provider.config_json
             };
@@ -777,46 +1022,76 @@ pub async fn execute_generation(
                 }
             }
 
-            let hist_resp = http
-                .get(format!("{base}/history/{prompt_id}"))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            let hist: Value = hist_resp.json().await.map_err(|e| e.to_string())?;
-            if let Some(outputs) = hist[&prompt_id]["outputs"].as_object() {
-                for (_node_id, node_out) in outputs {
-                    if let Some(audio) = node_out["audio"].as_array().and_then(|a| a.first()) {
-                        let filename = audio["filename"].as_str().unwrap_or("");
-                        let subfolder = audio["subfolder"].as_str().unwrap_or("");
-                        let ftype = audio["type"].as_str().unwrap_or("output");
-                        let view_resp = http
-                            .get(format!("{base}/view"))
-                            .query(&[("filename", filename), ("subfolder", subfolder), ("type", ftype)])
-                            .send()
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        let bytes = view_resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
-                        return Ok(GenerateTrackOutput {
-                            bytes,
-                            audio_format: if filename.ends_with(".flac") { "flac" } else { "wav" }.into(),
-                            model_revision: model_rev,
-                            external_job_id: Some(prompt_id),
-                        });
+            // Poll /history/{prompt_id} so dropped/unavailable WebSockets still wait for completion.
+            for attempt in 0..90 {
+                let hist_resp = http
+                    .get(format!("{base}/history/{prompt_id}"))
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if hist_resp.status().is_success() {
+                    let hist: Value = hist_resp.json().await.map_err(|e| e.to_string())?;
+                    if hist[&prompt_id]["status"]["status_str"].as_str() == Some("error") {
+                        return Err("ComfyUI workflow ended with error status.".into());
+                    }
+                    if let Some(outputs) = hist[&prompt_id]["outputs"].as_object() {
+                        for node_out in outputs.values() {
+                            if let Some(audio) = node_out["audio"].as_array().and_then(|a| a.first()) {
+                                let filename = audio["filename"].as_str().unwrap_or("");
+                                let subfolder = audio["subfolder"].as_str().unwrap_or("");
+                                let ftype = audio["type"].as_str().unwrap_or("output");
+                                let view_resp = http
+                                    .get(format!("{base}/view"))
+                                    .query(&[("filename", filename), ("subfolder", subfolder), ("type", ftype)])
+                                    .send()
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                if !view_resp.status().is_success() {
+                                    return Err(format!("ComfyUI audio view HTTP {}", view_resp.status().as_u16()));
+                                }
+                                let bytes = view_resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+                                let fmt = sniff_audio_format(&bytes)
+                                    .unwrap_or(if filename.ends_with(".flac") { "flac" } else { "wav" });
+                                return Ok(GenerateTrackOutput {
+                                    bytes,
+                                    audio_format: fmt.into(),
+                                    model_revision: model_rev,
+                                    external_job_id: Some(prompt_id),
+                                    is_demo: false,
+                                });
+                            }
+                        }
+                        if hist[&prompt_id]["status"]["completed"].as_bool() == Some(true) {
+                            return Err("ComfyUI workflow completed without audio output node.".into());
+                        }
                     }
                 }
+                if attempt < 89 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
             }
-            Err("ComfyUI workflow completed without audio output node.".into())
+            Err("ComfyUI workflow timed out before producing audio output.".into())
         }
         ProviderKind::LocalCli => {
-            let bin = provider.base_url.as_deref().ok_or("Chybí cesta k lokální binárce/skriptu.")?;
-            if !std::path::Path::new(bin).exists() {
-                return Err(format!("Soubor '{bin}' neexistuje."));
+            let bin = provider.base_url.as_deref().ok_or("Missing path to local CLI binary/script.")?;
+            let bin_path = std::path::Path::new(bin);
+            if !bin_path.is_file() {
+                return Err(format!("Executable '{bin}' does not exist."));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(bin_path).map(|m| m.permissions().mode()).unwrap_or(0);
+                if mode & 0o111 == 0 {
+                    return Err(format!("Executable '{bin}' does not have execute permission (chmod +x)."));
+                }
             }
             let out_path = std::env::temp_dir().join(format!("ls_cli_{}.wav", Uuid::new_v4()));
             let mut child = Command::new(bin)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
                 .spawn()
                 .map_err(|e| format!("Failed starting local CLI: {e}"))?;
             let payload = json!({
@@ -830,8 +1105,18 @@ pub async fn execute_generation(
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(payload.to_string().as_bytes()).await;
             }
-            let output = child.wait_with_output().await.map_err(|e| e.to_string())?;
+            let output = tokio::time::timeout(Duration::from_secs(300), child.wait_with_output())
+                .await
+                .map_err(|_| {
+                    let _ = std::fs::remove_file(&out_path);
+                    "Local CLI timed out after 300s.".to_string()
+                })?
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&out_path);
+                    e.to_string()
+                })?;
             if !output.status.success() {
+                let _ = std::fs::remove_file(&out_path);
                 return Err(format!("CLI exited with status {}: {}", output.status, String::from_utf8_lossy(&output.stderr)));
             }
             let chosen_path = {
@@ -839,15 +1124,23 @@ pub async fn execute_generation(
                 if !stdout_str.is_empty() && std::path::Path::new(&stdout_str).exists() {
                     std::path::PathBuf::from(stdout_str)
                 } else {
-                    out_path
+                    out_path.clone()
                 }
             };
-            let bytes = tokio::fs::read(&chosen_path).await.map_err(|e| format!("Cannot read CLI output file: {e}"))?;
+            let bytes_res = tokio::fs::read(&chosen_path).await;
+            if chosen_path == out_path {
+                let _ = tokio::fs::remove_file(&out_path).await;
+            }
+            let bytes = bytes_res.map_err(|e| format!("Cannot read CLI output file: {e}"))?;
+            let fmt = sniff_audio_format(&bytes).unwrap_or(
+                if chosen_path.extension().and_then(|s| s.to_str()) == Some("flac") { "flac" } else { "wav" },
+            );
             Ok(GenerateTrackOutput {
                 bytes,
-                audio_format: if chosen_path.extension().and_then(|s| s.to_str()) == Some("flac") { "flac" } else { "wav" }.into(),
+                audio_format: fmt.into(),
                 model_revision: model_rev,
                 external_job_id: None,
+                is_demo: false,
             })
         }
         ProviderKind::CustomHttp | ProviderKind::SunoGateway => {
@@ -1155,5 +1448,71 @@ mod tests {
 
         let plain = "  Service   temporarily\nunavailable  ";
         assert_eq!(extract_error_detail(plain, &[]), "Service temporarily unavailable");
+    }
+
+    #[test]
+    fn builds_valid_localiosound_cloud_payload_and_marks_demo() {
+        let base_req = GenerateTrackRequest {
+            prompt: "a".repeat(450),
+            lyrics: None,
+            negative_prompt: None,
+            genre: "cinematic".into(),
+            mood: "warm".into(),
+            bpm: 110,
+            duration_sec: 15,
+            voice: "instrumental".into(),
+            vocal_language: "en".into(),
+            voiceover_safe: true,
+            seed: 42,
+            demo_fallback: true,
+            musical_key: None,
+            reference_audio_path: None,
+            style_strength: None,
+            sections_prompt: None,
+            generation_mode: "generate".into(),
+            source_audio_path: None,
+            inpaint_start_sec: None,
+            inpaint_end_sec: None,
+            energy_level: Some(3),
+            role_hint: Some("main".into()),
+            idempotency_key: None,
+        };
+
+        // Instrumental 15s & 30s must NEVER serialize "lyrics": null
+        let p15 = build_localiosound_cloud_payload(&base_req).unwrap();
+        assert_eq!(p15["durationSec"], 15);
+        assert!(p15.get("lyrics").is_none());
+        assert_eq!(p15["description"].as_str().unwrap().chars().count(), 400);
+
+        let mut req30 = base_req.clone();
+        req30.duration_sec = 30;
+        let p30 = build_localiosound_cloud_payload(&req30).unwrap();
+        assert_eq!(p30["durationSec"], 30);
+        assert!(p30.get("lyrics").is_none());
+
+        // Unsupported duration (60s) must be rejected instead of silently coerced to 30s
+        let mut req60 = base_req.clone();
+        req60.duration_sec = 60;
+        assert!(build_localiosound_cloud_payload(&req60).is_err());
+
+        // Vocal without lyrics or non-English rejected
+        let mut vocal = base_req.clone();
+        vocal.voice = "female".into();
+        assert!(build_localiosound_cloud_payload(&vocal).is_err());
+
+        vocal.lyrics = Some("Bright morning light".into());
+        vocal.vocal_language = "cs".into();
+        assert!(build_localiosound_cloud_payload(&vocal).is_err());
+
+        vocal.vocal_language = "en".into();
+        let pv = build_localiosound_cloud_payload(&vocal).unwrap();
+        assert_eq!(pv["lyrics"], "Bright morning light");
+
+        // Demo output explicitly marked
+        let mut short_demo = base_req;
+        short_demo.duration_sec = 3;
+        let demo = demo_fallback_output(&short_demo, "ace-step").unwrap();
+        assert!(demo.is_demo);
+        assert!(demo.model_revision.ends_with("-demo"));
     }
 }

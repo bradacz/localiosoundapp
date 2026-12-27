@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { ChevronDown, Download, HardDrive, Laptop, LogOut, Monitor, Moon, RefreshCw, Settings, ShieldCheck, Sun, Trash2 } from 'lucide-react';
 import type {
   AccountOverview,
+  AppIdentity,
   AppUpdateCheckResult,
   AppUpdateProgressEvent,
   CuratorQueueItem,
@@ -10,8 +11,10 @@ import type {
   PkceStartInfo,
   StorageStats,
   ThemeMode,
+  UpdateCheckStatus,
 } from '../types';
 import { desktopApi } from '../lib/ipc';
+import { formatIdentityVersionLabel, type AboutTab } from './AboutDialog';
 import { CuratorView } from './CuratorView';
 import type { Lang } from '../i18n/strings';
 
@@ -25,15 +28,28 @@ interface AccountViewProps {
   initialOpenCurator?: boolean;
   autoStartSignInToken?: number;
   onRefresh: () => Promise<void>;
+  onTracksSynced?: (syncedIds: string[]) => Promise<void>;
+  onTracksSyncFailed?: () => void;
   onRefreshCurator: () => Promise<void>;
   onCuratorReview: (trackId: string, decision: 'approve' | 'reject', note?: string) => Promise<void>;
   onCleanupStorage: () => Promise<number>;
+  appIdentity?: AppIdentity | null;
+  identityError?: boolean;
   updateInfo?: AppUpdateCheckResult | null;
+  updateStatus?: UpdateCheckStatus;
+  lastUpdateCheckAt?: string | null;
+  updateError?: string | null;
   updateProgress?: AppUpdateProgressEvent | null;
   checkingUpdate?: boolean;
   installingUpdate?: boolean;
   onCheckUpdate?: () => Promise<void>;
   onInstallUpdate?: () => Promise<void>;
+  onOpenAbout?: (tab?: AboutTab) => void;
+  onOpenHelp?: () => void;
+  onOpenTrash?: () => void;
+  onOpenBackup?: () => void;
+  onVerifyStatuses?: () => Promise<void>;
+  trashCount?: number;
 }
 
 function fmtMb(bytes: number): string {
@@ -50,22 +66,40 @@ export const AccountView: React.FC<AccountViewProps> = ({
   initialOpenCurator = false,
   autoStartSignInToken = 0,
   onRefresh,
+  onTracksSynced,
+  onTracksSyncFailed,
   onRefreshCurator,
   onCuratorReview,
   onCleanupStorage,
+  appIdentity = null,
+  identityError = false,
   updateInfo = null,
+  updateStatus = 'idle',
+  lastUpdateCheckAt = null,
+  updateError = null,
   updateProgress = null,
   checkingUpdate = false,
   installingUpdate = false,
   onCheckUpdate,
   onInstallUpdate,
+  onOpenAbout,
+  onOpenHelp,
+  onOpenTrash,
+  onOpenBackup,
+  onVerifyStatuses,
+  trashCount = 0,
 }) => {
   const [pkce, setPkce] = useState<PkceStartInfo | null>(null);
   const [authCode, setAuthCode] = useState('');
   const [cloudUrl, setCloudUrl] = useState<string>('https://localiosound.com');
   const [devices, setDevices] = useState<DesktopDeviceInfo[]>([]);
   const [myTracks, setMyTracks] = useState<MyDesktopTrack[]>([]);
+  const [myTracksCursor, setMyTracksCursor] = useState<string | null>(null);
+  const [myTracksHasMore, setMyTracksHasMore] = useState(false);
+  const [myTracksFilter, setMyTracksFilter] = useState<'all' | 'pending_review' | 'approved' | 'rejected' | 'private'>('all');
+  const [loadingMoreTracks, setLoadingMoreTracks] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const [confirmCleanup, setConfirmCleanup] = useState(false);
   const lastAutoTokenRef = useRef(0);
 
   useEffect(() => {
@@ -126,18 +160,64 @@ export const AccountView: React.FC<AccountViewProps> = ({
     return () => window.removeEventListener('focus', onFocus);
   }, [pkce?.loopback_active, onRefresh]);
 
+  const loadMyTracksPage = async (cursor?: string | null) => {
+    if (!account) {
+      setMyTracks([]);
+      setMyTracksCursor(null);
+      setMyTracksHasMore(false);
+      return;
+    }
+    if (cursor) setLoadingMoreTracks(true);
+    try {
+      const page = await desktopApi.fetchMyDesktopTracksPage({ limit: 25, cursor: cursor ?? undefined });
+      const incoming = page.items || [];
+      setMyTracks((prev) => {
+        if (!cursor) return incoming;
+        const seen = new Set(prev.map((x) => x.id));
+        return [...prev, ...incoming.filter((x) => !seen.has(x.id))];
+      });
+      setMyTracksCursor(page.next_cursor ?? null);
+      setMyTracksHasMore(Boolean(page.has_more && page.next_cursor));
+    } catch {
+      onTracksSyncFailed?.();
+      setMsg(
+        lang === 'cs'
+          ? 'Nepodařilo se načíst historii skladeb ze serveru. Zobrazují se poslední známé údaje.'
+          : 'Could not load track history from the server. Showing last known data.',
+      );
+    } finally {
+      setLoadingMoreTracks(false);
+    }
+  };
+
   const loadAccountExtras = async () => {
     if (!account) {
       setDevices([]);
       setMyTracks([]);
+      setMyTracksCursor(null);
+      setMyTracksHasMore(false);
       return;
     }
-    const [devRes, tracksRes] = await Promise.all([
+    const [devRes] = await Promise.all([
       desktopApi.listDesktopDevices().catch(() => ({ devices: [] })),
-      desktopApi.fetchMyDesktopTracks().catch(() => ({ items: [] })),
+      loadMyTracksPage(null),
+      onVerifyStatuses
+        ? onVerifyStatuses()
+        : (async () => {
+            try {
+              const tracksRes = await desktopApi.fetchMyDesktopTracks();
+              await onTracksSynced?.(tracksRes.synced_track_ids ?? (tracksRes.items || []).map((i) => i.id));
+            } catch {
+              onTracksSyncFailed?.();
+              setMsg(
+                lang === 'cs'
+                  ? 'Nepodařilo se ověřit aktuální stav skladeb na serveru. Zobrazují se poslední známé údaje.'
+                  : 'Could not verify track status with the server. Showing last known data.',
+              );
+            }
+          })(),
     ]);
     setDevices(devRes.devices || []);
-    setMyTracks(tracksRes.items || []);
   };
 
   useEffect(() => {
@@ -361,39 +441,62 @@ export const AccountView: React.FC<AccountViewProps> = ({
                 {lang === 'cs' ? 'Aktualizace aplikace' : 'App Updates'}
               </h2>
               <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] text-[#9AA3B2]">
-                v{updateInfo?.current_version ?? '1.0.0'}
+                {formatIdentityVersionLabel(appIdentity, identityError, lang)}
               </span>
               <span
                 className={`text-[10.5px] font-mono px-2 py-0.5 rounded border ${
-                  updateInfo?.configured
+                  updateInfo?.configured && appIdentity?.auto_update_supported !== false
                     ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
                     : 'bg-white/[0.04] border-white/[0.08] text-[#687283]'
                 }`}
               >
-                {updateInfo?.configured
-                  ? 'Bunny.net CDN'
-                  : lang === 'cs'
-                    ? 'Nenastaveno'
-                    : 'Not configured'}
+                {appIdentity?.install_type === 'browser_preview'
+                  ? lang === 'cs'
+                    ? 'Náhled rozhraní'
+                    : 'UI Preview'
+                  : appIdentity?.auto_update_supported === false
+                    ? appIdentity.install_type
+                    : updateInfo?.configured
+                      ? 'Bunny.net CDN'
+                      : lang === 'cs'
+                        ? 'Nenastaveno'
+                        : 'Not configured'}
               </span>
             </div>
             <p className="text-[12px] text-[#9AA3B2]">
-              {!updateInfo
+              {updateStatus === 'checking'
                 ? lang === 'cs'
-                  ? 'Kontrola nových verzí přes Bunny.net CDN.'
-                  : 'Check for new releases via Bunny.net CDN.'
-                : !updateInfo.configured
-                  ? lang === 'cs'
-                    ? 'Auto-updater není v tomto buildu nakonfigurován.'
-                    : 'Auto-updater is not configured in this build.'
-                  : updateInfo.available && updateInfo.version
+                  ? 'Probíhá kontrola aktualizací…'
+                  : 'Checking for updates…'
+                : updateStatus === 'error'
+                  ? updateError ||
+                    (lang === 'cs' ? 'Kontrola aktualizací selhala.' : 'Update check failed.')
+                  : updateStatus === 'available' && updateInfo?.version
                     ? lang === 'cs'
                       ? `Je dostupná nová verze v${updateInfo.version}.`
                       : `New version v${updateInfo.version} is available.`
-                    : lang === 'cs'
-                      ? `Používáte nejnovější verzi v${updateInfo.current_version}.`
-                      : `You are running the latest version v${updateInfo.current_version}.`}
+                    : updateStatus === 'up_to_date' && updateInfo
+                      ? lang === 'cs'
+                        ? `Používáte nejnovější verzi v${updateInfo.current_version}.`
+                        : `You are running the latest version v${updateInfo.current_version}.`
+                      : updateStatus === 'managed_external'
+                        ? lang === 'cs'
+                          ? 'Aktualizace jsou spravovány externě (správce balíčků / vývojové sestavení).'
+                          : 'Updates are managed externally for this package format or development build.'
+                        : updateStatus === 'unconfigured'
+                          ? lang === 'cs'
+                            ? 'Kontrola aktualizací není v tomto sestavení povolena.'
+                            : 'Update checks are not enabled in this build.'
+                          : lang === 'cs'
+                            ? 'Zatím nezkontrolováno.'
+                            : 'Not checked yet.'}
             </p>
+            {lastUpdateCheckAt && (
+              <div className="text-[10.5px] font-mono text-[#687283]">
+                {lang === 'cs' ? 'Poslední kontrola: ' : 'Last checked: '}
+                {new Date(lastUpdateCheckAt).toLocaleString(lang === 'cs' ? 'cs-CZ' : 'en-US')}
+              </div>
+            )}
             {updateInfo?.endpoint && (
               <div className="text-[11px] font-mono text-[#687283] truncate max-w-md">
                 {(() => {
@@ -440,7 +543,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
                   </div>
                 )}
               </div>
-              {onInstallUpdate && (
+              {onInstallUpdate && appIdentity?.auto_update_supported !== false && (
                 <button
                   type="button"
                   disabled={installingUpdate}
@@ -456,6 +559,13 @@ export const AccountView: React.FC<AccountViewProps> = ({
                       ? 'Stáhnout a nainstalovat'
                       : 'Download & Install'}
                 </button>
+              )}
+              {appIdentity && !appIdentity.auto_update_supported && (
+                <span className="text-[11px] font-mono text-amber-300">
+                  {lang === 'cs'
+                    ? `Balíček ${appIdentity.install_type}: aktualizujte ručně.`
+                    : `${appIdentity.install_type} package: update manually.`}
+                </span>
               )}
             </div>
 
@@ -498,9 +608,17 @@ export const AccountView: React.FC<AccountViewProps> = ({
 
         {!updateInfo?.configured && (
           <div className="text-[11.5px] text-[#9AA3B2] bg-[#090A0D] border border-white/[0.06] rounded-lg px-3 py-2">
-            {lang === 'cs'
-              ? 'Pro zapnutí automatických aktualizací nastavte Bunny.net Pull Zone URL a veřejný podpisový klíč v GitHub Variables/Secrets (viz RELEASING.md).'
-              : 'To enable auto-updates, configure your Bunny.net Pull Zone URL and public signing key in GitHub Variables/Secrets (see RELEASING.md).'}
+            {appIdentity?.install_type === 'deb'
+              ? lang === 'cs'
+                ? 'U instalace DEB probíhá aktualizace přes správce balíčků nebo stažením novějšího souboru DEB.'
+                : 'For DEB packages, update via your package manager or download the newer DEB installer.'
+              : appIdentity?.install_type === 'msi'
+                ? lang === 'cs'
+                  ? 'U instalace MSI stáhněte novější instalátor z oficiálního zdroje.'
+                  : 'For MSI installations, download the newer installer from the official release page.'
+                : lang === 'cs'
+                  ? 'Pro toto sestavení není automatická aktualizace aktivní.'
+                  : 'Automatic updates are not active for this build.'}
           </div>
         )}
       </section>
@@ -520,24 +638,72 @@ export const AccountView: React.FC<AccountViewProps> = ({
               {lang === 'cs' ? 'vybraných' : 'kept'}) · {lang === 'cs' ? 'Nevybrané: ' : 'Unkept: '}
               {fmtMb(storage.unapproved_bytes)} ({storage.unapproved_count})
             </div>
-            <button
-              type="button"
-              disabled={storage.unapproved_count === 0}
-              onClick={async () => {
-                const removed = await onCleanupStorage();
-                setMsg(
-                  lang === 'cs'
-                    ? `Smazáno ${removed} nevybraných pokusů.`
-                    : `Removed ${removed} unkept takes.`,
-                );
-              }}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-40 border border-rose-500/30 text-[12px] text-rose-300"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              {lang === 'cs' ? 'Uklidit nevybrané' : 'Clean unkept'}
-            </button>
+            {confirmCleanup ? (
+              <div className="w-full p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 space-y-2 text-[12px]">
+                <div className="text-rose-200">
+                  {lang === 'cs'
+                    ? `Opravdu trvale smazat ${storage.unapproved_count} nevybraných skladeb (${fmtMb(storage.unapproved_bytes)})? Chráněné položky (vybrané, publikované, kotvy Style DNA a položky ve frontě) zůstanou zachovány.`
+                    : `Permanently delete ${storage.unapproved_count} unkept takes (${fmtMb(storage.unapproved_bytes)})? Kept, published, Style DNA anchors, and queued uploads are protected.`}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const removed = await onCleanupStorage();
+                      setConfirmCleanup(false);
+                      setMsg(
+                        lang === 'cs'
+                          ? `Smazáno ${removed} nevybraných pokusů.`
+                          : `Removed ${removed} unkept takes.`,
+                      );
+                    }}
+                    className="px-3 py-1 rounded bg-rose-500 hover:bg-rose-600 text-white font-medium"
+                  >
+                    {lang === 'cs' ? 'Potvrdit smazání' : 'Confirm delete'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmCleanup(false)}
+                    className="px-3 py-1 rounded bg-white/[0.06] text-[#C4CBD6] hover:text-white"
+                  >
+                    {lang === 'cs' ? 'Zrušit' : 'Cancel'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={storage.unapproved_count === 0}
+                onClick={() => setConfirmCleanup(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-40 border border-rose-500/30 text-[12px] text-rose-300"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {lang === 'cs' ? 'Uklidit nevybrané' : 'Clean unkept'}
+              </button>
+            )}
           </div>
         )}
+        <div className="pt-2 border-t border-white/[0.06] flex flex-wrap gap-2">
+          {onOpenTrash && (
+            <button
+              type="button"
+              onClick={onOpenTrash}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-[12px] text-white"
+            >
+              <Trash2 className="w-3.5 h-3.5 text-[#FF8A3D]" />
+              {lang === 'cs' ? `Koš (${trashCount})` : `Trash (${trashCount})`}
+            </button>
+          )}
+          {onOpenBackup && (
+            <button
+              type="button"
+              onClick={onOpenBackup}
+              className="px-3 py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-[12px] text-white"
+            >
+              {lang === 'cs' ? 'Záloha a obnova projektu…' : 'Project Backup & Restore…'}
+            </button>
+          )}
+        </div>
       </section>
 
       {/* Optional Public Library & Curator Review Section (only in Settings, collapsed by default) */}
@@ -600,13 +766,54 @@ export const AccountView: React.FC<AccountViewProps> = ({
               </div>
             </div>
 
-            {myTracks.length > 0 && (
+            {myTracks.length > 0 && (() => {
+              const filteredTracks = myTracks.filter((mt) => {
+                if (myTracksFilter === 'all') return true;
+                if (myTracksFilter === 'private') return mt.visibility === 'project_private' && mt.review_status === 'approved';
+                return mt.review_status === myTracksFilter;
+              });
+              return (
               <div className="space-y-2">
-                <h3 className="text-[12px] font-semibold text-white">
-                  {lang === 'cs' ? 'Moje nahrané skladby & stav schválení' : 'My uploaded tracks & review status'}
-                </h3>
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h3 className="text-[12px] font-semibold text-white">
+                    {lang === 'cs' ? 'Moje nahrané skladby & stav schválení' : 'My uploaded tracks & review status'}
+                  </h3>
+                  <div className="flex items-center gap-1 flex-wrap text-[10.5px]">
+                    {(
+                      [
+                        ['all', lang === 'cs' ? 'Vše' : 'All'],
+                        ['pending_review', lang === 'cs' ? 'Čeká' : 'Pending'],
+                        ['approved', lang === 'cs' ? 'Schváleno' : 'Approved'],
+                        ['rejected', lang === 'cs' ? 'Zamítnuto' : 'Rejected'],
+                        ['private', lang === 'cs' ? 'Soukromé' : 'Private'],
+                      ] as const
+                    ).map(([fid, flabel]) => (
+                      <button
+                        key={fid}
+                        type="button"
+                        onClick={() => setMyTracksFilter(fid)}
+                        className={`px-2 py-0.5 rounded border ${
+                          myTracksFilter === fid
+                            ? 'bg-[#FF5A36]/20 border-[#FF5A36]/40 text-white'
+                            : 'bg-white/[0.04] border-white/[0.08] text-[#9AA3B2] hover:text-white'
+                        }`}
+                      >
+                        {flabel}
+                      </button>
+                    ))}
+                    {onVerifyStatuses && (
+                      <button
+                        type="button"
+                        onClick={() => void onVerifyStatuses()}
+                        className="ml-1 px-2 py-0.5 rounded bg-white/[0.06] hover:bg-white/[0.12] text-white"
+                      >
+                        {lang === 'cs' ? 'Ověřit nyní' : 'Verify now'}
+                      </button>
+                    )}
+                  </div>
+                </div>
                 <div className="space-y-1.5">
-                  {myTracks.map((mt) => (
+                  {filteredTracks.map((mt) => (
                     <div
                       key={mt.id}
                       className="px-3 py-2 rounded-lg bg-[#090A0D] border border-white/[0.06] text-[12px] space-y-0.5"
@@ -636,9 +843,31 @@ export const AccountView: React.FC<AccountViewProps> = ({
                       )}
                     </div>
                   ))}
+                  {filteredTracks.length === 0 && (
+                    <div className="py-3 text-center text-[11.5px] text-[#687283]">
+                      {lang === 'cs' ? 'Žádné skladby pro zvolený filtr.' : 'No tracks match this filter.'}
+                    </div>
+                  )}
                 </div>
+                {myTracksHasMore && (
+                  <button
+                    type="button"
+                    disabled={loadingMoreTracks}
+                    onClick={() => void loadMyTracksPage(myTracksCursor)}
+                    className="w-full py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] text-[11.5px] text-white"
+                  >
+                    {loadingMoreTracks
+                      ? lang === 'cs'
+                        ? 'Načítám…'
+                        : 'Loading…'
+                      : lang === 'cs'
+                        ? 'Načíst další'
+                        : 'Load more'}
+                  </button>
+                )}
               </div>
-            )}
+              );
+            })()}
 
             {isCurator && (
               <div className="pt-3 border-t border-white/[0.07]">
@@ -654,6 +883,62 @@ export const AccountView: React.FC<AccountViewProps> = ({
           </div>
         </details>
       )}
+
+      {/* Windows-style expandable About section at bottom of Settings */}
+      <details className="group bg-[#111318] border border-white/[0.08] rounded-xl overflow-hidden">
+        <summary className="px-5 py-4 cursor-pointer list-none flex items-center justify-between gap-3 hover:bg-white/[0.02] transition">
+          <div className="min-w-0">
+            <div className="text-[14px] font-semibold text-white">
+              {lang === 'cs' ? 'O aplikaci LocalioSound Studio' : 'About LocalioSound Studio'}
+            </div>
+            <div className="text-[11.5px] font-mono text-[#9AA3B2] mt-0.5">
+              {formatIdentityVersionLabel(appIdentity, identityError, lang)}
+            </div>
+          </div>
+          <ChevronDown className="w-4 h-4 text-[#687283] transition-transform group-open:rotate-180 shrink-0" />
+        </summary>
+        <div className="px-5 pb-5 pt-2 border-t border-white/[0.06] space-y-3 text-[12px]">
+          <div className="text-[#9AA3B2]">
+            © 2026 Localio Labs s.r.o. · MIT · {appIdentity?.os_family ?? '—'} ({appIdentity?.arch ?? '—'})
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {onOpenAbout && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onOpenAbout('overview')}
+                  className="px-3 py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-white"
+                >
+                  {lang === 'cs' ? 'Otevřít O aplikaci' : 'Open About'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenAbout('whats-new')}
+                  className="px-3 py-1.5 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[#C4CBD6]"
+                >
+                  {lang === 'cs' ? 'Co je nového' : 'What’s New'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenAbout('diagnostics')}
+                  className="px-3 py-1.5 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[#C4CBD6]"
+                >
+                  {lang === 'cs' ? 'Diagnostika' : 'Diagnostics'}
+                </button>
+              </>
+            )}
+            {onOpenHelp && (
+              <button
+                type="button"
+                onClick={onOpenHelp}
+                className="px-3 py-1.5 rounded-md bg-[#FF5A36]/15 hover:bg-[#FF5A36]/25 border border-[#FF5A36]/35 text-[#FF8A3D]"
+              >
+                {lang === 'cs' ? 'Nápověda (offline)' : 'Help (offline)'}
+              </button>
+            )}
+          </div>
+        </div>
+      </details>
     </div>
   );
 };

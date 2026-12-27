@@ -2,21 +2,31 @@ import React, { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Film, FolderOpen, Loader2, Volume2, VolumeX, AlertTriangle } from 'lucide-react';
 import type { MediaToolsStatus, TakeRecord, VideoMixResult, VideoProbeResult } from '../types';
 import { desktopApi, isTauriRuntime, mediaUrlFromPath } from '../lib/ipc';
-import { WaveformCanvas } from './WaveformCanvas';
+import { WaveformCanvas, type WaveformStyle } from './WaveformCanvas';
 import type { Lang } from '../i18n/strings';
 
 interface VideoMixPanelProps {
   lang: Lang;
   take: TakeRecord | null;
+  pinnedVideoPath: string | null;
   pinnedVideoDuration: number | null;
-  onPinVideoDuration: (dur: number | null) => void;
+  onSetPinnedVideo: (path: string | null, dur: number | null) => void;
+  onOpenHelp?: () => void;
+  onOpenTimeline?: () => void;
+  onRenderingChange?: (busy: boolean) => void;
+  waveformStyle?: WaveformStyle;
 }
 
 export const VideoMixPanel: React.FC<VideoMixPanelProps> = ({
   lang,
   take,
+  pinnedVideoPath,
   pinnedVideoDuration,
-  onPinVideoDuration,
+  onSetPinnedVideo,
+  onOpenHelp,
+  onOpenTimeline,
+  onRenderingChange,
+  waveformStyle = 'ribbon',
 }) => {
   const [tools, setTools] = useState<MediaToolsStatus | null>(null);
   const [videoPath, setVideoPath] = useState<string | null>(null);
@@ -35,10 +45,26 @@ export const VideoMixPanel: React.FC<VideoMixPanelProps> = ({
   const [rendering, setRendering] = useState(false);
   const [result, setResult] = useState<VideoMixResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [prevStart, setPrevStart] = useState(0);
+  const [prevDur, setPrevDur] = useState<10 | 15 | 20>(12 as 10 | 15 | 20);
+  const [prevBusy, setPrevBusy] = useState(false);
+  const [prevAudioUrl, setPrevAudioUrl] = useState<string | null>(null);
+  const [prevCacheHit, setPrevCacheHit] = useState<boolean | null>(null);
+
+  // Invalidate accurate preview whenever any mix parameter changes
+  useEffect(() => {
+    setPrevAudioUrl(null);
+    setPrevCacheHit(null);
+  }, [videoPath, take?.id, offsetSec, duckingMode, duckingDb, shortMusicMode, loudnessPreset, prevStart, prevDur]);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const musicRef = useRef<HTMLAudioElement | null>(null);
   const blobUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    onRenderingChange?.(rendering);
+    return () => onRenderingChange?.(false);
+  }, [rendering, onRenderingChange]);
 
   useEffect(() => {
     void desktopApi.checkMediaTools().then(setTools).catch(() => setTools(null));
@@ -49,6 +75,22 @@ export const VideoMixPanel: React.FC<VideoMixPanelProps> = ({
       }
     };
   }, []);
+
+  // Sync video state when switching sessions
+  useEffect(() => {
+    setResult(null);
+    setError(null);
+    setProbe(null);
+    if (!pinnedVideoPath) {
+      setVideoPath(null);
+      setVideoName(null);
+      setVideoUrl(null);
+      return;
+    }
+    setVideoPath(pinnedVideoPath);
+    setVideoName(pinnedVideoPath.split(/[\\/]/).pop() || pinnedVideoPath);
+    setVideoUrl(mediaUrlFromPath(pinnedVideoPath));
+  }, [pinnedVideoPath]);
 
   const musicUrl = take ? mediaUrlFromPath(take.file_path) : null;
 
@@ -93,10 +135,13 @@ export const VideoMixPanel: React.FC<VideoMixPanelProps> = ({
         try {
           const p = await desktopApi.probeLocalVideo(path);
           setProbe(p);
-          if (p.duration_sec > 0) onPinVideoDuration(p.duration_sec);
+          onSetPinnedVideo(path, p.duration_sec > 0 ? p.duration_sec : null);
         } catch {
           setProbe(null);
+          onSetPinnedVideo(path, null);
         }
+      } else {
+        onSetPinnedVideo(path, null);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -206,6 +251,22 @@ export const VideoMixPanel: React.FC<VideoMixPanelProps> = ({
             />
             {lang === 'cs' ? 'Náhled souboru' : 'Load preview'}
           </label>
+          {(videoPath || pinnedVideoDuration) && (
+            <button
+              type="button"
+              onClick={() => {
+                setVideoPath(null);
+                setVideoName(null);
+                setVideoUrl(null);
+                setProbe(null);
+                setResult(null);
+                onSetPinnedVideo(null, null);
+              }}
+              className="px-2 py-1 rounded-md bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-[11px] text-rose-300"
+            >
+              {lang === 'cs' ? 'Odpojit' : 'Unlink'}
+            </button>
+          )}
         </div>
         <div className="text-[10.5px] text-[#687283]">
           {lang === 'cs' ? 'Video nikdy neopustí váš počítač.' : 'Video never leaves your computer.'}
@@ -223,7 +284,14 @@ export const VideoMixPanel: React.FC<VideoMixPanelProps> = ({
               className="w-full max-h-[200px]"
               onLoadedMetadata={(e) => {
                 const dur = e.currentTarget.duration;
-                if (Number.isFinite(dur) && dur > 0) onPinVideoDuration(dur);
+                if (Number.isFinite(dur) && dur > 0) onSetPinnedVideo(videoPath, dur);
+              }}
+              onError={() => {
+                setError(
+                  lang === 'cs'
+                    ? 'Soubor videa nelze načíst (možná byl přesunut nebo smazán).'
+                    : 'Video file could not be loaded (it may have been moved or deleted).',
+                );
               }}
               onPlay={() => syncMusicToVideo(true)}
               onPause={() => musicRef.current?.pause()}
@@ -287,6 +355,12 @@ export const VideoMixPanel: React.FC<VideoMixPanelProps> = ({
             <WaveformCanvas
               peaksHex={take.peaks_hex}
               height={28}
+              styleMode={waveformStyle}
+              variant={
+                take.source_origin_kind === 'imported' || take.provider_origin.startsWith('import:')
+                  ? 'imported'
+                  : 'default'
+              }
               onSeek={(ratio) => setOffsetSec(Math.round(ratio * take.duration_sec * 10) / 10)}
             />
           </div>
@@ -373,6 +447,89 @@ export const VideoMixPanel: React.FC<VideoMixPanelProps> = ({
         </label>
       </div>
 
+      {/* M1 Accurate 10-20s Preview + M2 Multi-clip Timeline */}
+      <div className="p-2.5 rounded-lg bg-[#111318] border border-white/[0.07] space-y-2 text-[11.5px]">
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-medium text-white">
+            {lang === 'cs' ? 'Přesný náhled (FFmpeg, 10–20 s)' : 'Accurate preview (FFmpeg, 10–20 s)'}
+          </span>
+          {prevCacheHit !== null && (
+            <span className="text-[10px] font-mono text-emerald-400">
+              {prevCacheHit ? 'cached' : 'fresh'}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          <label className="flex items-center gap-1 text-[#9AA3B2]">
+            {lang === 'cs' ? 'Od:' : 'From:'}
+            <input
+              type="number"
+              min={0}
+              step={1}
+              value={prevStart}
+              onChange={(e) => setPrevStart(Math.max(0, Number(e.target.value) || 0))}
+              className="w-14 bg-[#090A0D] border border-white/[0.08] rounded px-1.5 py-0.5 font-mono text-white"
+            />
+            s
+          </label>
+          <select
+            value={prevDur}
+            onChange={(e) => setPrevDur(Number(e.target.value) as 10 | 15 | 20)}
+            className="bg-[#090A0D] border border-white/[0.08] rounded px-1.5 py-0.5 font-mono text-white"
+          >
+            <option value={10}>10s</option>
+            <option value={15}>15s</option>
+            <option value={20}>20s</option>
+          </select>
+          <button
+            type="button"
+            disabled={prevBusy || !videoPath || !take?.file_path || !tools?.ffmpeg_found}
+            onClick={async () => {
+              if (!videoPath || !take?.file_path) return;
+              setPrevBusy(true);
+              setError(null);
+              try {
+                const res = await desktopApi.renderAccurateVideoPreview({
+                  video_path: videoPath,
+                  music_path: take.file_path,
+                  preview_start_sec: prevStart,
+                  preview_duration_sec: prevDur,
+                  video_duration_sec: probe?.duration_sec ?? pinnedVideoDuration ?? 30,
+                  music_duration_sec: take.duration_sec,
+                  source_has_audio: probe?.has_audio ?? true,
+                  music_offset_sec: offsetSec,
+                  fade_in_sec: 0.3,
+                  fade_out_sec: 1.0,
+                  short_music_mode: shortMusicMode,
+                  ducking_mode: duckingMode,
+                  ducking_db: duckingDb,
+                  loudness_preset: loudnessPreset,
+                });
+                setPrevAudioUrl(mediaUrlFromPath(res.wav_path));
+                setPrevCacheHit(res.cached);
+              } catch (e) {
+                setError(e instanceof Error ? e.message : String(e));
+              } finally {
+                setPrevBusy(false);
+              }
+            }}
+            className="ml-auto px-2.5 py-1 rounded bg-white/[0.08] hover:bg-white/[0.15] text-white disabled:opacity-40"
+          >
+            {prevBusy ? '…' : (lang === 'cs' ? 'Vypočítat' : 'Render')}
+          </button>
+        </div>
+        {prevAudioUrl && <audio controls src={prevAudioUrl} className="w-full h-8" />}
+        {onOpenTimeline && (
+          <button
+            type="button"
+            onClick={onOpenTimeline}
+            className="w-full py-1.5 rounded bg-[#FF5A36]/15 hover:bg-[#FF5A36]/25 border border-[#FF5A36]/35 text-[#FF8A3D] font-medium"
+          >
+            {lang === 'cs' ? 'Otevřít časovou osu videa (více klipů)' : 'Open Video Timeline (multi-clip)'}
+          </button>
+        )}
+      </div>
+
       <button
         type="button"
         disabled={rendering || !videoPath || !take || !tools?.ffmpeg_found}
@@ -390,8 +547,17 @@ export const VideoMixPanel: React.FC<VideoMixPanelProps> = ({
       </button>
 
       {error && (
-        <div className="p-2.5 rounded-lg bg-rose-500/12 border border-rose-500/30 text-[11.5px] text-rose-300">
-          {error}
+        <div className="p-2.5 rounded-lg bg-rose-500/12 border border-rose-500/30 text-[11.5px] text-rose-300 space-y-1.5">
+          <div>{error}</div>
+          {onOpenHelp && (
+            <button
+              type="button"
+              onClick={onOpenHelp}
+              className="underline text-[#FF8A3D] hover:text-white text-[11px]"
+            >
+              {lang === 'cs' ? 'Nedaří se export videa? Otevřít návod →' : 'Video export troubleshooting guide →'}
+            </button>
+          )}
         </div>
       )}
 

@@ -46,6 +46,7 @@ export interface StyleMatchReport {
 
 export interface StemFileOutput {
   stem_kind: string;
+  stem_role?: string;
   label: string;
   file_path: string;
   file_bytes: number;
@@ -179,6 +180,7 @@ export interface TakeRecord {
   tags: string[];
   bpm: number;
   duration_sec: number;
+  requested_duration_sec?: number | null;
   duration_bucket: 'short_15' | 'short_30' | 'medium_60' | 'full' | string;
   vocal_mode: 'instrumental' | 'vocals' | string;
   vocal_language: string;
@@ -201,8 +203,21 @@ export interface TakeRecord {
   approved: boolean;
   published_track_id: string | null;
   review_status: string | null;
+  published_visibility?: string | null;
+  review_note?: string | null;
+  reviewed_at?: string | null;
+  verified_at?: string | null;
+  verified_account_id?: string | null;
+  deleted_at?: string | null;
   style_match_json?: string | null;
   take_role?: string;
+  branch_name?: string | null;
+  user_notes?: string | null;
+  rating?: number | null;
+  color_label?: string | null;
+  revision_of_track_id?: string | null;
+  original_file_path?: string | null;
+  source_origin_kind?: 'generated' | 'imported' | string;
   created_at: string;
   updated_at: string;
 }
@@ -222,6 +237,12 @@ export interface TakeCutRecord {
   peaks_hex: string;
   published_track_id: string | null;
   review_status: string | null;
+  published_visibility?: string | null;
+  review_note?: string | null;
+  reviewed_at?: string | null;
+  verified_at?: string | null;
+  verified_account_id?: string | null;
+  deleted_at?: string | null;
   created_at: string;
 }
 
@@ -236,6 +257,11 @@ export interface UploadQueueRecord {
   upload_id: string | null;
   track_id: string | null;
   attempts: number;
+  attest_ai_generated?: boolean | null;
+  attest_no_third_party_copyright?: boolean | null;
+  attest_license_grant?: boolean | null;
+  source_sha256?: string | null;
+  original_source_sha256?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -303,6 +329,9 @@ export interface CuratorQueueItem {
   duration_sec: number;
   duration_bucket: string;
   parent_track_id: string | null;
+  revision_of_track_id?: string | null;
+  revision_of_title?: string | null;
+  revision_of_review_note?: string | null;
   voiceover_safe: boolean;
   audio_format: string;
   has_preview: boolean;
@@ -423,4 +452,576 @@ export interface AppUpdateProgressEvent {
   downloaded_bytes: number;
   total_bytes: number | null;
   progress_pct: number | null;
+}
+
+export interface AppIdentity {
+  product_name: string;
+  publisher: string;
+  version: string;
+  build_number: string | null;
+  build_date: string;
+  git_sha: string | null;
+  channel: string;
+  os_family: string;
+  desktop_env: 'macos' | 'windows' | 'gnome' | 'kde' | 'linux_other' | string;
+  arch: string;
+  install_type: string;
+  auto_update_supported: boolean;
+  license: string;
+  copyright: string;
+}
+
+export interface DiagnosticsSnapshot {
+  product_name: string;
+  version: string;
+  build_number: string | null;
+  build_date: string;
+  git_sha: string | null;
+  channel: string;
+  install_type: string;
+  os_family: string;
+  desktop_env: string;
+  arch: string;
+  lang: string;
+  updater_status: string;
+  ffmpeg_available: boolean;
+  ffprobe_available: boolean;
+  demucs_available: boolean;
+  summary_text: string;
+}
+
+export type UpdateCheckStatus =
+  | 'idle'
+  | 'checking'
+  | 'up_to_date'
+  | 'available'
+  | 'error'
+  | 'managed_external'
+  | 'unconfigured';
+
+export interface StatusChangeEvent {
+  track_id: string;
+  kind: 'take' | 'cut' | string;
+  item_id: string;
+  title: string;
+  old_status: string | null;
+  new_status: string;
+  visibility: string;
+  review_note: string | null;
+}
+
+export interface StatusSyncReport {
+  synced_track_ids: string[];
+  failed_track_ids: string[];
+  missing_on_server_ids: string[];
+  changes: StatusChangeEvent[];
+  verified_at: string;
+  account_user_id: string | null;
+}
+
+export interface TrashOverview {
+  sessions: SessionRecord[];
+  takes: TakeRecord[];
+  cuts: TakeCutRecord[];
+  total_items: number;
+  total_bytes: number;
+}
+
+export interface DeleteImpact {
+  kind: string;
+  id: string;
+  take_count: number;
+  cut_count: number;
+  derived_take_count: number;
+  active_queue_count: number;
+  total_bytes: number;
+}
+
+export interface BackupPreview {
+  session_id: string;
+  session_title: string;
+  take_count: number;
+  cut_count: number;
+  has_video: boolean;
+  include_video: boolean;
+  estimated_bytes: number;
+  excluded_sensitive: string[];
+  missing_files?: string[];
+  original_file_count?: number;
+  stem_file_count?: number;
+  edit_state_count?: number;
+  mixer_state_count?: number;
+  has_video_timeline?: boolean;
+}
+
+export interface BackupExportResult {
+  output_path: string;
+  output_bytes: number;
+  take_count: number;
+  cut_count: number;
+  included_video: boolean;
+  manifest_sha256: string;
+}
+
+// ---------- Stage 1.2 Types ----------
+
+export interface CostEstimate {
+  provider_id: string;
+  billing_mode: string;
+  variants: number;
+  duration_sec: number;
+  amount_per_variant: number | null;
+  total_amount: number | null;
+  unit: 'local_free' | 'credits' | 'unknown' | string;
+  source: string;
+  estimated_at: string;
+}
+
+export interface GenerationJobRecord {
+  id: string;
+  batch_id: string;
+  session_id: string;
+  parent_take_id: string | null;
+  revision_of_track_id: string | null;
+  provider_id: string;
+  provider_kind: string;
+  billing_mode: string;
+  model_revision: string | null;
+  prompt: string;
+  payload_json: string;
+  seed: number;
+  variant_index: number;
+  variant_total: number;
+  idempotency_key: string;
+  estimated_cost_amount: number | null;
+  estimated_cost_unit: string;
+  estimated_cost_source: string;
+  estimated_at: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'unknown_outcome' | 'cancelled' | string;
+  progress_pct: number;
+  error_message: string | null;
+  external_job_id: string | null;
+  result_take_id: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  duration_ms: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CollectionRecord {
+  id: string;
+  name: string;
+  color: string;
+  take_ids: string[];
+  created_at: string;
+}
+
+export interface SavedFilterRecord {
+  id: string;
+  name: string;
+  filter_json: string;
+  created_at: string;
+}
+
+export interface DuplicateGroupRecord {
+  sha256: string;
+  take_ids: string[];
+  total_bytes: number;
+}
+
+export interface ProviderAnalyticsItem {
+  provider_id: string;
+  provider_origin: string;
+  takes_count: number;
+  completed_jobs: number;
+  failed_jobs: number;
+  total_audio_sec: number;
+}
+
+export interface ProductionAnalytics {
+  period_days: number | null;
+  session_id: string | null;
+  total_takes: number;
+  total_audio_sec: number;
+  kept_takes: number;
+  kept_ratio_pct: number;
+  rated_takes: number;
+  avg_rating: number | null;
+  median_generation_ms: number | null;
+  disk_usage_bytes: number;
+  curator_approved: number;
+  curator_pending: number;
+  curator_rejected: number;
+  curator_revoked: number;
+  by_provider: ProviderAnalyticsItem[];
+  local_free_jobs: number;
+  localiosound_credit_jobs: number;
+  estimated_localiosound_credits: number;
+  external_unknown_jobs: number;
+}
+
+export interface CuratorPublishedTrack {
+  id: string;
+  title_en: string;
+  title_cs: string;
+  genre: string;
+  bpm: number;
+  duration_sec: number;
+  submitter_email: string | null;
+  reviewed_at: string | null;
+  provider_origin: string | null;
+  revision_of_track_id: string | null;
+  audio_url: string;
+  preview_url: string;
+}
+
+export interface SmartLibraryFilter {
+  bucket?: string;
+  sessionId?: string;
+  vocalMode?: string;
+  voSafeOnly?: boolean;
+  qaStatus?: 'all' | 'passed' | 'issues';
+  reviewStatus?: string;
+  minRating?: number;
+  colorLabel?: string;
+  bpmMin?: string;
+  bpmMax?: string;
+  collectionId?: string;
+  query?: string;
+}
+
+// ---------- Stage 1.3 Audio Studio Types ----------
+
+export interface WavSampleInfo {
+  sample_rate: number;
+  channels: number;
+  total_samples: number;
+  duration_sec: number;
+  peaks_hex_hi: string;
+}
+
+export interface EditorClip {
+  id: string;
+  source_start_sample: number;
+  source_end_sample: number;
+  timeline_start_sample: number;
+  fade_in_samples: number;
+  fade_out_samples: number;
+  crossfade_in_samples: number;
+  gain_db: number;
+  label?: string | null;
+}
+
+export interface EditorState {
+  sample_rate: number;
+  total_source_samples: number;
+  bpm: number;
+  bpm_source: string;
+  beat_origin_sample: number;
+  clips: EditorClip[];
+}
+
+export interface MixerChannel {
+  id: string;
+  label: string;
+  file_path: string;
+  stem_role: string;
+  engine: string;
+  gain_db: number;
+  pan: number;
+  mute: boolean;
+  solo: boolean;
+  eq_low_db: number;
+  eq_mid_db: number;
+  eq_high_db: number;
+}
+
+export interface MixerState {
+  channels: MixerChannel[];
+  master_gain_db: number;
+  target_sample_rate: number;
+}
+
+export interface MixerRenderResult {
+  output: {
+    file_path: string;
+    file_bytes: number;
+    sha256: string;
+    peaks_hex: string;
+    duration_sec: number;
+    duration_bucket: string;
+  };
+  channel_peaks_dbfs: [string, number][];
+  master_peak_dbfs: number;
+  any_imported: boolean;
+}
+
+export interface DawExportMarker {
+  label: string;
+  sample_offset: number;
+  time_sec: number;
+}
+
+export interface DawExportPlanItem {
+  channel_id: string;
+  role: string;
+  filename: string;
+  full_path: string;
+  collision: boolean;
+}
+
+export interface DawExportOptions {
+  session_title: string;
+  take_title: string;
+  bpm: number;
+  template: string;
+  include_mix: boolean;
+  output_dir: string;
+  channels: MixerChannel[];
+  markers: DawExportMarker[];
+  master_gain_db: number;
+  embed_ai_act: boolean;
+  model_revision: string;
+  job_id: string;
+}
+
+export interface DawExportResult {
+  output_dir: string;
+  exported_files: string[];
+  manifest_path: string;
+  markers_csv_path: string;
+  sample_rate: number;
+  total_samples: number;
+}
+
+// ---------- Stage 1.4 Optional AI Assistance Types ----------
+
+export interface TimeRange {
+  start_sec: number;
+  end_sec: number;
+}
+
+export interface DetectedSection {
+  id: string;
+  label: string;
+  start_sec: number;
+  end_sec: number;
+  confidence: number;
+  avg_energy_db: number;
+  source: 'detected_dsp' | 'manual' | string;
+}
+
+export interface AudioAnalysisReport {
+  method: string;
+  duration_sec: number;
+  sample_rate: number;
+  estimated_bpm: number;
+  bpm_confidence: number;
+  beats_sec: number[];
+  estimated_key: string;
+  key_confidence: number;
+  energy_curve: number[];
+  energy_hop_sec: number;
+  silence_regions: TimeRange[];
+  detected_sections: DetectedSection[];
+}
+
+export interface SmartCutCandidate {
+  rank: number;
+  start_sec: number;
+  duration_sec: number;
+  score: number;
+  reason: string;
+  beat_aligned: boolean;
+  fade_in_sec: number;
+  fade_out_sec: number;
+}
+
+export interface MasteringIssue {
+  code: string;
+  severity: 'info' | 'warn' | 'critical' | string;
+  explanation_cs: string;
+  explanation_en: string;
+}
+
+export interface MasteringAdvice {
+  current_lufs: number;
+  peak_dbfs: number;
+  dynamic_range_db: number;
+  low_ratio: number;
+  mid_ratio: number;
+  high_ratio: number;
+  issues: MasteringIssue[];
+  recommended_lufs: number;
+  recommended_vo_pocket: boolean;
+  recommended_warmth_eq: boolean;
+  recommended_fade_in_sec: number;
+  recommended_fade_out_sec: number;
+}
+
+export interface PromptTemplateRecord {
+  id: string;
+  name: string;
+  category: string;
+  prompt: string;
+  negative_prompt: string | null;
+  genre: string;
+  mood: string;
+  bpm: number;
+  duration_sec: number;
+  sections_json: string | null;
+  voice: string;
+  vocal_language: string;
+  voiceover_safe: boolean;
+  notes: string | null;
+  created_at: string;
+}
+
+// ---------- Stage 1.5 Video Studio Types ----------
+
+export interface AccuratePreviewOptions {
+  video_path: string;
+  music_path: string;
+  preview_start_sec: number;
+  preview_duration_sec: number;
+  video_duration_sec: number;
+  music_duration_sec: number;
+  source_has_audio: boolean;
+  music_offset_sec: number;
+  fade_in_sec: number;
+  fade_out_sec: number;
+  short_music_mode: string;
+  ducking_mode: string;
+  ducking_db: number;
+  loudness_preset: string;
+}
+
+export interface AccuratePreviewResult {
+  wav_path: string;
+  cache_key: string;
+  start_sec: number;
+  duration_sec: number;
+  cached: boolean;
+}
+
+export interface VideoCutMarker {
+  id: string;
+  time_sec: number;
+  label: string;
+  kind: 'scene_cut' | 'logo' | 'manual' | string;
+  confidence: number;
+  confirmed: boolean;
+}
+
+export interface SpeechSegment {
+  start_sec: number;
+  end_sec: number;
+  confidence: number;
+  needs_confirmation: boolean;
+  kind: 'speech' | 'ambient' | string;
+}
+
+export interface VideoAnalysisReport {
+  video_path: string;
+  duration_sec: number;
+  fps: number | null;
+  has_audio: boolean;
+  scene_cuts: VideoCutMarker[];
+  speech_segments: SpeechSegment[];
+  method: string;
+}
+
+export interface VideoTimelineClip {
+  id: string;
+  take_id: string;
+  label: string;
+  file_path: string;
+  video_start_sec: number;
+  duration_sec: number;
+  music_offset_sec: number;
+  fade_in_sec: number;
+  fade_out_sec: number;
+  gain_db: number;
+  ducking_db: number;
+}
+
+export interface VideoTimelineState {
+  video_path: string;
+  video_duration_sec: number;
+  fps: number | null;
+  has_audio: boolean;
+  clips: VideoTimelineClip[];
+  markers: VideoCutMarker[];
+  ducking_mode: string;
+  loudness_preset: String | string;
+  video_mode: 'copy' | 'hw_h264' | 'audio_only_wav' | string;
+}
+
+export interface MusicCueSuggestion {
+  id: string;
+  start_sec: number;
+  end_sec: number;
+  role: string;
+  mood: string;
+  energy_hint: string;
+  voiceover_safe_needed: boolean;
+  reason: string;
+  matched_local_take_id: string | null;
+  matched_local_title: string | null;
+  match_score: number | null;
+}
+
+// ---------- Stage 2.0 Feasibility Prototype Types ----------
+
+export interface LocalHardwareReport {
+  os: string;
+  arch: string;
+  cpu_cores: number;
+  total_ram_mb: number | null;
+  gpu_summary: string;
+  recommended_tier: string;
+  recommended_model: string;
+  manual_override_allowed: boolean;
+  notes: string;
+}
+
+export interface ArchiveDiffItem {
+  take_title: string;
+  status: 'unchanged' | 'only_in_archive' | 'only_local' | 'conflict_modified' | string;
+  archive_sha256: string | null;
+  local_sha256: string | null;
+  delta_bytes: number;
+}
+
+export interface ArchiveSyncPreview {
+  archive_path: string;
+  session_id: string;
+  unchanged_count: number;
+  delta_file_count: number;
+  delta_bytes: number;
+  conflict_count: number;
+  items: ArchiveDiffItem[];
+  grants_public_rights: boolean;
+}
+
+export interface LocalioBuzzDraftPreview {
+  take_id: string;
+  title: string;
+  description: string;
+  tags: string[];
+  bpm: number;
+  duration_sec: number;
+  audio_filename: string;
+  output_dir: string;
+  idempotency_key: string;
+  auto_publish: boolean;
+  provenance_note: string;
+}
+
+export interface LocalioBuzzDraftResult {
+  output_dir: string;
+  manifest_path: string;
+  audio_path: string;
+  auto_publish: boolean;
 }

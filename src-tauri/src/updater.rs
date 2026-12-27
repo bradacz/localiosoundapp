@@ -163,6 +163,13 @@ pub async fn check_update(app: &AppHandle) -> Result<AppUpdateCheckResult, Strin
 }
 
 pub async fn download_and_install_update(app: &AppHandle) -> Result<String, String> {
+    let identity = crate::app_info::get_app_identity();
+    if !identity.auto_update_supported {
+        return Err(format!(
+            "In-app auto-updates are not supported for package type '{}'. Download the new package manually.",
+            identity.install_type
+        ));
+    }
     let cfg = resolve_updater_config();
     if !cfg.configured {
         return Err("Auto-updater is not configured in this build.".into());

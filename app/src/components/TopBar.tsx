@@ -1,12 +1,24 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Command, Moon, PanelRightClose, PanelRightOpen, RefreshCw, Sparkles, Sun } from 'lucide-react';
+import {
+  Command,
+  HelpCircle,
+  Menu,
+  Moon,
+  PanelRightClose,
+  PanelRightOpen,
+  RefreshCw,
+  Sparkles,
+  Sun,
+} from 'lucide-react';
 import { isTauriRuntime } from '../lib/ipc';
 import type { ProviderCreditsInfo, ProviderView, SessionRecord } from '../types';
+import type { DesktopEnvKind } from '../lib/actions';
 import { STRINGS, type Lang } from '../i18n/strings';
 
 interface TopBarProps {
   lang: Lang;
+  desktopEnv?: DesktopEnvKind;
   onToggleLang: () => void;
   resolvedTheme: 'dark' | 'light';
   onToggleTheme: () => void;
@@ -19,6 +31,13 @@ interface TopBarProps {
   loadingCredits?: boolean;
   onRefreshCredits?: () => void;
   onOpenCommand: () => void;
+  onOpenHelp?: () => void;
+  onOpenShortcuts?: () => void;
+  onOpenWhatsNew?: () => void;
+  onOpenAbout?: () => void;
+  onOpenSettings?: () => void;
+  onOpenBugReport?: () => void;
+  onCheckUpdate?: () => void;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
 }
@@ -32,6 +51,7 @@ function billingBadge(provider: ProviderView | undefined, lang: Lang): string {
 
 export const TopBar: React.FC<TopBarProps> = ({
   lang,
+  desktopEnv = 'macos',
   onToggleLang,
   resolvedTheme,
   onToggleTheme,
@@ -44,15 +64,42 @@ export const TopBar: React.FC<TopBarProps> = ({
   loadingCredits = false,
   onRefreshCredits,
   onOpenCommand,
+  onOpenHelp,
+  onOpenShortcuts,
+  onOpenWhatsNew,
+  onOpenAbout,
+  onOpenSettings,
+  onOpenBugReport,
+  onCheckUpdate,
   inspectorOpen,
   onToggleInspector,
 }) => {
   const t = STRINGS[lang];
+  const cs = lang === 'cs';
   const activeProvider = providers.find((p) => p.id === activeProviderId);
+  const useGnomeMenu = desktopEnv === 'gnome' || desktopEnv === 'linux_other';
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuWrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      if (!menuWrapRef.current?.contains(e.target as Node)) setMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onOutside);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onOutside);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [menuOpen]);
 
   const handleDragMouseDown = (e: React.MouseEvent<HTMLElement>) => {
     if (!isTauriRuntime() || e.button !== 0) return;
-    if ((e.target as HTMLElement).closest('button, select, input, a')) return;
+    if ((e.target as HTMLElement).closest('button, select, input, a, [role="menu"]')) return;
     if (e.detail === 2) {
       void getCurrentWindow().toggleMaximize();
     } else {
@@ -62,7 +109,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header
-      className="h-12 shrink-0 bg-[#0D0F14]/90 backdrop-blur border-b border-white/[0.07] px-4 flex items-center justify-between gap-3 select-none"
+      className="h-12 shrink-0 bg-[#0D0F14]/90 backdrop-blur border-b border-white/[0.07] px-4 flex items-center justify-between gap-3 select-none relative z-30"
       data-tauri-drag-region
       onMouseDown={handleDragMouseDown}
     >
@@ -87,7 +134,9 @@ export const TopBar: React.FC<TopBarProps> = ({
         >
           <Command className="w-3.5 h-3.5" />
           <span className="hidden sm:inline">{t.commandHint}</span>
-          <kbd className="text-[10px] font-mono px-1 rounded bg-white/[0.06] text-[#9AA3B2]">⌘K</kbd>
+          <kbd className="text-[10px] font-mono px-1 rounded bg-white/[0.06] text-[#9AA3B2]">
+            {desktopEnv === 'macos' ? '⌘K' : 'Ctrl+K'}
+          </kbd>
         </button>
 
         {/* Active AI Engine Selector */}
@@ -110,7 +159,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             title={
               activeProviderCredits
                 ? `${activeProviderCredits.message}${activeProviderCredits.local_take_count > 0 ? ` · ${activeProviderCredits.local_take_count} takes` : ''}`
-                : lang === 'cs'
+                : cs
                   ? 'Obnovit kredity'
                   : 'Refresh credits'
             }
@@ -139,19 +188,19 @@ export const TopBar: React.FC<TopBarProps> = ({
           onClick={onToggleTheme}
           title={
             resolvedTheme === 'light'
-              ? lang === 'cs'
+              ? cs
                 ? 'Tmavý režim'
                 : 'Dark mode'
-              : lang === 'cs'
+              : cs
                 ? 'Světlý režim'
                 : 'Light mode'
           }
           aria-label={
             resolvedTheme === 'light'
-              ? lang === 'cs'
+              ? cs
                 ? 'Tmavý režim'
                 : 'Dark mode'
-              : lang === 'cs'
+              : cs
                 ? 'Světlý režim'
                 : 'Light mode'
           }
@@ -168,6 +217,128 @@ export const TopBar: React.FC<TopBarProps> = ({
         >
           {lang.toUpperCase()}
         </button>
+
+        {/* Help / GNOME Primary Menu */}
+        {useGnomeMenu ? (
+          <div className="relative" ref={menuWrapRef}>
+            <button
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              aria-label={cs ? 'Hlavní nabídka' : 'Main menu'}
+              title={cs ? 'Hlavní nabídka' : 'Main menu'}
+              onClick={() => setMenuOpen((o) => !o)}
+              className="p-1.5 rounded-md bg-[#111318] border border-white/[0.08] text-[#9AA3B2] hover:text-white transition"
+            >
+              <Menu className="w-4 h-4" />
+            </button>
+            {menuOpen && (
+              <div
+                role="menu"
+                className="absolute right-0 mt-1.5 w-60 rounded-xl bg-[#111318] border border-white/[0.14] shadow-2xl p-1.5 text-[12.5px] z-50"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onCheckUpdate?.();
+                  }}
+                  className="w-full text-left px-3 py-1.5 rounded-md text-[#E5E7EB] hover:bg-white/[0.08]"
+                >
+                  {cs ? 'Zkontrolovat aktualizace…' : 'Check for Updates…'}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenWhatsNew?.();
+                  }}
+                  className="w-full text-left px-3 py-1.5 rounded-md text-[#E5E7EB] hover:bg-white/[0.08]"
+                >
+                  {cs ? 'Co je nového' : 'What’s New'}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenBugReport?.();
+                  }}
+                  className="w-full text-left px-3 py-1.5 rounded-md text-[#E5E7EB] hover:bg-white/[0.08]"
+                >
+                  {cs ? 'Nahlásit chybu…' : 'Report a Bug…'}
+                </button>
+                <div className="my-1 border-t border-white/[0.08]" />
+                {/* GNOME HIG order: Preferences, Keyboard Shortcuts, Help, About */}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenSettings?.();
+                  }}
+                  className="w-full flex items-center justify-between px-3 py-1.5 rounded-md text-[#E5E7EB] hover:bg-white/[0.08]"
+                >
+                  <span>{cs ? 'Předvolby' : 'Preferences'}</span>
+                  <kbd className="text-[10px] font-mono text-[#687283]">Ctrl+,</kbd>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenShortcuts?.();
+                  }}
+                  className="w-full flex items-center justify-between px-3 py-1.5 rounded-md text-[#E5E7EB] hover:bg-white/[0.08]"
+                >
+                  <span>{cs ? 'Klávesové zkratky' : 'Keyboard Shortcuts'}</span>
+                  <kbd className="text-[10px] font-mono text-[#687283]">Ctrl+?</kbd>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenHelp?.();
+                  }}
+                  className="w-full flex items-center justify-between px-3 py-1.5 rounded-md text-[#E5E7EB] hover:bg-white/[0.08]"
+                >
+                  <span>{cs ? 'Nápověda' : 'Help'}</span>
+                  <kbd className="text-[10px] font-mono text-[#687283]">F1</kbd>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenAbout?.();
+                  }}
+                  className="w-full text-left px-3 py-1.5 rounded-md text-[#E5E7EB] hover:bg-white/[0.08]"
+                >
+                  {cs ? 'O aplikaci LocalioSound Studio' : 'About LocalioSound Studio'}
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          onOpenHelp && (
+            <button
+              type="button"
+              onClick={onOpenHelp}
+              title={
+                cs
+                  ? `Nápověda (${desktopEnv === 'macos' ? '⌘?' : 'F1'})`
+                  : `Help (${desktopEnv === 'macos' ? '⌘?' : 'F1'})`
+              }
+              aria-label={cs ? 'Nápověda pro LocalioSound Studio' : 'LocalioSound Studio Help'}
+              className="p-1.5 rounded-md bg-[#111318] border border-white/[0.08] text-[#9AA3B2] hover:text-white transition"
+            >
+              <HelpCircle className="w-4 h-4" />
+            </button>
+          )
+        )}
 
         {/* Toggle Inspector */}
         <button

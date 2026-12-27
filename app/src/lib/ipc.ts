@@ -1,32 +1,90 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+
+export interface SimilarStyleSeed {
+  take_id: string;
+  title_en: string;
+  title_cs: string;
+  is_imported: boolean;
+  source_duration_sec: number;
+  detected_bpm: number;
+  bpm_confidence: number;
+  detected_key: string;
+  key_confidence: number;
+  estimated_lufs: number;
+  dynamic_range_db: number;
+  spectral_brightness_hz: number;
+  low_ratio: number;
+  mid_ratio: number;
+  high_ratio: number;
+  suggested_genre: string;
+  suggested_mood: string;
+  suggested_prompt: string;
+  tonal_summary_en: string;
+  tonal_summary_cs: string;
+  has_audio_file: boolean;
+}
 import type {
   AccountOverview,
+  AccuratePreviewOptions,
+  AccuratePreviewResult,
+  AppIdentity,
   AppUpdateCheckResult,
   AppUpdateProgressEvent,
+  ArchiveSyncPreview,
+  AudioAnalysisReport,
+  BackupExportResult,
+  BackupPreview,
   CloudLibraryTrack,
+  CollectionRecord,
   ConnectionTestResult,
+  CostEstimate,
+  CuratorPublishedTrack,
   CuratorQueueItem,
+  DawExportOptions,
+  DawExportPlanItem,
+  DawExportResult,
+  DeleteImpact,
   DesktopDeviceInfo,
+  DiagnosticsSnapshot,
+  DuplicateGroupRecord,
+  EditorState,
+  GenerationJobRecord,
   LlmView,
+  LocalHardwareReport,
+  LocalioBuzzDraftPreview,
+  LocalioBuzzDraftResult,
+  MasteringAdvice,
   MediaToolsStatus,
+  MixerRenderResult,
+  MixerState,
+  MusicCueSuggestion,
   MyDesktopTrack,
   PkceStartInfo,
+  ProductionAnalytics,
   ProjectPackResult,
+  PromptTemplateRecord,
   ProviderCreditsInfo,
   ProviderKind,
   ProviderView,
+  SavedFilterRecord,
   SecretStatus,
   SessionRecord,
   SessionStyleDna,
+  SmartCutCandidate,
+  StatusSyncReport,
   StemFileOutput,
   StorageStats,
   SuggestedMetadata,
   TakeCutRecord,
   TakeRecord,
+  TrashOverview,
   UploadQueueRecord,
+  VideoAnalysisReport,
   VideoMixResult,
   VideoProbeResult,
+  VideoTimelineState,
+  WavSampleInfo,
 } from '../types';
 
 export function isTauriRuntime(): boolean {
@@ -82,7 +140,7 @@ const previewState = {
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
       archived: false,
-      take_count: 2,
+      take_count: 3,
       approved_count: 1,
     },
     {
@@ -143,11 +201,12 @@ const previewState = {
       phase: 'ready',
       error_message: null,
       external_job_id: null,
-      file_path: null,
+      file_path: '/Users/studio/Music/silent-clockwork-piano.wav',
       audio_format: 'wav',
       file_bytes: 5_760_000,
       sha256: 'a9f10b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a',
-      peaks_hex: '1828406880a8c0e0d098786090b8e8ffcca080586090c8f0e0b08860405880b0d8f0c8987058486898c0d8e0b088604038587898b09070584030282018120e',
+      peaks_hex:
+        '141a222a34404c56606c788492a0acb6c0c8d0d6dcded8ccbeb09e8e80746c748292a4b6c6d4e0ecf4fcf8eedecab49e8a7a7068707c8ca0b4c6d4e0e8e4d8c8b6a4928274685e56505866788aa0b2c2d0dce6eef4f6eee2d2beaa9684766c645e58524c4844403c3834302c2824201c1a1816141210100e0e0c0c0a0a080808',
       qa_json: JSON.stringify({
         duration_sec: 30,
         duration_bucket: 'short_30',
@@ -180,6 +239,63 @@ const previewState = {
       updated_at: new Date(Date.now() - 120000).toISOString(),
     },
     {
+      id: 'take_preview_3',
+      session_id: 'sess_preview_1',
+      parent_take_id: null,
+      title_en: 'Acoustic Reference (FLAC Import)',
+      title_cs: 'Akustická reference (FLAC import)',
+      prompt: 'Imported local audio (FLAC)',
+      lyrics: null,
+      genre: 'import',
+      mood: 'neutral',
+      tags: ['import', 'flac'],
+      bpm: 104,
+      duration_sec: 72,
+      duration_bucket: 'medium_60',
+      vocal_mode: 'instrumental',
+      vocal_language: 'en',
+      voiceover_safe: true,
+      seed: 0,
+      provider_id: 'import_local',
+      provider_origin: 'import:local-file',
+      model_revision: 'import-flac',
+      status: 'ready',
+      progress_pct: 100,
+      phase: 'ready',
+      error_message: null,
+      external_job_id: null,
+      file_path: '/Users/studio/Music/acoustic-reference.flac',
+      audio_format: 'flac',
+      file_bytes: 14_220_000,
+      sha256: 'c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5',
+      peaks_hex:
+        '18202a343c444e5a68768492a0aeb8c2cad2d8dedad0c4b6a89c90867e787478828e9caab8c6d2dce4eaf0f4f0e8dcd0c2b4a6988a7c70665e58545c6672808e9eacb8c4ced6dce2e8eee8e0d4c6b8a8988a7c70645a524a443e38322e2a2622201c1a1816141210100e0e0c0c0a0a0808080606060404040404040404040404',
+      qa_json: JSON.stringify({
+        duration_sec: 72,
+        duration_bucket: 'medium_60',
+        sample_rate_hz: 48000,
+        channels: 2,
+        peak_dbfs: -1.4,
+        estimated_lufs: -15.6,
+        intro_silence_sec: 0.08,
+        total_silence_ratio: 0.01,
+        has_ai_act_marker: false,
+        clipping_detected: false,
+        passed: true,
+        issues: [],
+      }),
+      style_match_json: null,
+      take_role: 'import',
+      branch_name: 'Import',
+      approved: false,
+      published_track_id: null,
+      review_status: null,
+      source_origin_kind: 'imported',
+      original_file_path: '/Users/studio/Music/acoustic-reference.flac',
+      created_at: new Date(Date.now() - 60000).toISOString(),
+      updated_at: new Date(Date.now() - 60000).toISOString(),
+    },
+    {
       id: 'take_preview_2',
       session_id: 'sess_preview_1',
       parent_take_id: 'take_preview_1',
@@ -205,11 +321,12 @@ const previewState = {
       phase: 'ready',
       error_message: null,
       external_job_id: null,
-      file_path: null,
+      file_path: '/Users/studio/Music/clockwork-reveal-extended.wav',
       audio_format: 'wav',
       file_bytes: 17_280_000,
       sha256: 'b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2',
-      peaks_hex: '1422385068788898b0c8d0c0a08870607898b8d0e8f8fff0d8c0a8908098b8d8f0f8e8c8a8907860586880a0b8c8d8b09878605040383028201814100c0a08',
+      peaks_hex:
+        '10161e263038424c566068727c848c949ca4aeb6bec6ced6dee4eaf0f4f8fcf6ece0d4c6b8aa9c8e8278706a646c788696a8b8c8d6e2ecf4fafefaf2e6d6c4b2a08e7e70665c544e5662708090a2b2c0ccd8e0e6eae4dad0c4b6a89a8c8074685e544c443e38322e2a26221e1a18161412100e0e0c0c0a0a0808060606040404',
       qa_json: JSON.stringify({
         duration_sec: 90,
         duration_bucket: 'full',
@@ -304,8 +421,8 @@ const previewState = {
         supported_vocal_languages: ['en', 'cs', 'sk', 'de', 'es', 'fr', 'other'],
         supports_bpm: true,
         supports_seed: true,
-        supports_negative_prompt: false,
-        supports_reference_audio: false,
+        supports_negative_prompt: true,
+        supports_reference_audio: true,
         supports_continuation: true,
         supports_cancel: false,
         max_batch_size: 4,
@@ -375,7 +492,7 @@ const previewState = {
         supports_bpm: true,
         supports_seed: true,
         supports_negative_prompt: true,
-        supports_reference_audio: true,
+        supports_reference_audio: false,
         supports_continuation: true,
         supports_cancel: false,
         max_batch_size: 4,
@@ -416,6 +533,7 @@ const previewState = {
   queue: [] as UploadQueueRecord[],
 };
 
+
 export const desktopApi = {
   listSessions: () => call<SessionRecord[]>('list_sessions', undefined, () => [...previewState.sessions]),
   createSession: (title: string, description = '', provider_id: string | null = null) =>
@@ -433,6 +551,7 @@ export const desktopApi = {
         take_count: 0,
         approved_count: 0,
       };
+
       previewState.sessions.unshift(s);
       return s;
     }),
@@ -443,13 +562,20 @@ export const desktopApi = {
     active_provider_id?: string | null;
     pinned_video_path?: string | null;
     pinned_video_duration_sec?: number | null;
+    clear_pinned_video?: boolean;
   }) =>
     call<void>('update_session', args, () => {
       const target = previewState.sessions.find((s) => s.id === args.id);
       if (target) {
         if (args.title !== undefined) target.title = args.title;
         if (args.active_provider_id !== undefined) target.active_provider_id = args.active_provider_id;
-        if (args.pinned_video_duration_sec !== undefined) target.pinned_video_duration_sec = args.pinned_video_duration_sec;
+        if (args.clear_pinned_video) {
+          target.pinned_video_path = null;
+          target.pinned_video_duration_sec = null;
+        } else {
+          if (args.pinned_video_path !== undefined) target.pinned_video_path = args.pinned_video_path;
+          if (args.pinned_video_duration_sec !== undefined) target.pinned_video_duration_sec = args.pinned_video_duration_sec;
+        }
       }
     }),
   deleteSession: (id: string) =>
@@ -485,6 +611,11 @@ export const desktopApi = {
     energy_level?: number | null;
     role_hint?: string | null;
     seamless_loop?: boolean;
+    revision_of_track_id?: string | null;
+    branch_name?: string | null;
+    reference_take_id?: string | null;
+    style_strength_override?: number | null;
+    allow_custom_tempo?: boolean;
   }) =>
     call<TakeRecord>('generate_track', { input }, async () => {
       const id = `take_${crypto.randomUUID().slice(0, 8)}`;
@@ -541,6 +672,7 @@ export const desktopApi = {
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       };
+
       previewState.takes.push(take);
       return take;
     }),
@@ -571,6 +703,8 @@ export const desktopApi = {
     call<TakeCutRecord[]>('list_cuts', { parent_take_id }, () =>
       previewState.cuts.filter((c) => c.parent_take_id === parent_take_id),
     ),
+  listAllCuts: () =>
+    call<TakeCutRecord[]>('list_all_cuts', undefined, () => [...previewState.cuts]),
   createSocialCut: (input: {
     parent_take_id: string;
     label: string;
@@ -597,6 +731,7 @@ export const desktopApi = {
         review_status: null,
         created_at: new Date().toISOString(),
       };
+
       previewState.cuts.unshift(cut);
       return cut;
     }),
@@ -620,6 +755,7 @@ export const desktopApi = {
       if (existing) {
         Object.assign(existing, input);
         if (input.api_key) existing.secret_status = { configured: true, masked_tail: `••••${input.api_key.slice(-4)}` };
+
         return existing;
       }
       const created: ProviderView = {
@@ -636,6 +772,7 @@ export const desktopApi = {
           ? { configured: true, masked_tail: `••••${input.api_key.slice(-4)}` }
           : { configured: false, masked_tail: null },
       };
+
       previewState.providers.push(created);
       return created;
     }),
@@ -671,6 +808,7 @@ export const desktopApi = {
           checked_at: now,
           message: 'Pro · 42 credits available (preview)',
         };
+
       }
       if (prov?.kind === 'runpod_serverless') {
         return {
@@ -687,6 +825,7 @@ export const desktopApi = {
           checked_at: now,
           message: 'RunPod balance: $12.40 (preview)',
         };
+
       }
       return {
         provider_id,
@@ -702,6 +841,7 @@ export const desktopApi = {
         checked_at: now,
         message: 'Local free run — no credits used.',
       };
+
     }),
   setProviderSecret: (id: string, secret: string) =>
     call<SecretStatus>('set_provider_secret', { id, secret }, () => ({
@@ -743,6 +883,7 @@ export const desktopApi = {
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       };
+
       previewState.llms.push(created);
       return created;
     }),
@@ -798,6 +939,7 @@ export const desktopApi = {
     handler: (payload: { ok: boolean; error?: string | null }) => void,
   ): Promise<() => void> => {
     if (!isTauriRuntime()) return () => {};
+
     return listen<{ ok: boolean; error?: string | null }>('desktop-auth-complete', (ev) => {
       handler(ev.payload);
     });
@@ -820,14 +962,30 @@ export const desktopApi = {
       attest_no_third_party_copyright: boolean;
       attest_license_grant: boolean;
     };
+
+    expected_source_sha256?: string | null;
   }) =>
-    call<{ track_id: string; review_status: string; visibility: string }>('publish_track', args),
+    call<{ track_id: string; review_status: string; visibility: string; status_verified?: boolean }>(
+      'publish_track',
+      args,
+    ),
   listUploadQueue: () => call<UploadQueueRecord[]>('list_upload_queue', undefined, () => [...previewState.queue]),
-  fetchCloudLibrary: (args: { genre?: string; vocal?: string; duration_bucket?: string; q?: string }) =>
-    call<{ items: CloudLibraryTrack[]; total: number }>('fetch_cloud_library_cmd', args, () => ({
-      items: [],
-      total: 0,
-    })),
+  fetchCloudLibrary: (args: {
+    genre?: string;
+    vocal?: string;
+    duration_bucket?: string;
+    q?: string;
+    cursor?: string;
+  }) =>
+    call<{ items: CloudLibraryTrack[]; total: number; next_cursor?: string | null }>(
+      'fetch_cloud_library_cmd',
+      args,
+      () => ({
+        items: [],
+        total: 0,
+        next_cursor: null,
+      }),
+    ),
 
   curatorListQueue: () => call<{ items: CuratorQueueItem[]; total: number }>('curator_list_queue'),
   curatorReviewTrack: (track_id: string, payload: Record<string, unknown>) =>
@@ -887,12 +1045,20 @@ export const desktopApi = {
   revokeDesktopDevice: (device_id: string) =>
     call<{ revoked: boolean }>('revoke_desktop_device_cmd', { device_id }),
   fetchMyDesktopTracks: () =>
-    call<{ items: MyDesktopTrack[]; total: number }>('fetch_my_desktop_tracks_cmd', undefined, () => ({
-      items: [],
-      total: 0,
-    })),
+    call<{ items: MyDesktopTrack[]; total: number; synced_track_ids?: string[] }>(
+      'fetch_my_desktop_tracks_cmd',
+      undefined,
+      () => ({
+        items: [],
+        total: 0,
+        synced_track_ids: [],
+      }),
+    ),
   retryUploadItem: (id: string) =>
-    call<{ track_id: string; review_status: string; visibility: string }>('retry_upload_item', { id }),
+    call<{ track_id: string; review_status: string; visibility: string; status_verified?: boolean }>(
+      'retry_upload_item',
+      { id },
+    ),
   openExternalUrl: (url: string) => call<void>('open_external_url', { url }),
 
   // Project Style DNA, Studio DSP & Sound Pack
@@ -923,6 +1089,7 @@ export const desktopApi = {
         anchor_take_ids: [],
         style_strength: 75,
       };
+
     }),
   saveSessionStyleDna: (session_id: string, dna: SessionStyleDna) =>
     call<SessionStyleDna>('save_session_style_dna', { session_id, dna }, () => dna),
@@ -974,7 +1141,7 @@ export const desktopApi = {
   // App Auto-Updater (Bunny.net Storage / CDN)
   getAppUpdateInfo: () =>
     call<AppUpdateCheckResult>('get_app_update_info', undefined, () => ({
-      current_version: '1.0.0',
+      current_version: 'preview',
       configured: false,
       endpoint: null,
       available: false,
@@ -985,7 +1152,7 @@ export const desktopApi = {
     })),
   checkAppUpdate: () =>
     call<AppUpdateCheckResult>('check_app_update', undefined, () => ({
-      current_version: '1.0.0',
+      current_version: 'preview',
       configured: false,
       endpoint: null,
       available: false,
@@ -999,8 +1166,531 @@ export const desktopApi = {
     handler: (payload: AppUpdateProgressEvent) => void,
   ): Promise<() => void> => {
     if (!isTauriRuntime()) return () => {};
+
     return listen<AppUpdateProgressEvent>('app-update-progress', (ev) => {
       handler(ev.payload);
     });
   },
+
+  // App Identity, Safe Diagnostics & Native Menus (1.1 A)
+  getAppIdentity: () =>
+    call<AppIdentity>('get_app_identity', undefined, () => ({
+      product_name: 'LocalioSound Studio',
+      publisher: 'Localio Labs s.r.o.',
+      version: 'preview',
+      build_number: null,
+      build_date: new Date().toISOString().slice(0, 10),
+      git_sha: null,
+      channel: 'preview',
+      os_family: 'browser',
+      desktop_env: 'linux_other',
+      arch: 'web',
+      install_type: 'browser_preview',
+      auto_update_supported: false,
+      license: 'MIT',
+      copyright: '© 2026 Localio Labs s.r.o.',
+    })),
+  getSafeDiagnostics: (lang?: string) =>
+    call<DiagnosticsSnapshot>('get_safe_diagnostics', { lang: lang ?? 'cs' }, () => ({
+      product_name: 'LocalioSound Studio',
+      version: 'preview',
+      build_number: null,
+      build_date: new Date().toISOString().slice(0, 10),
+      git_sha: null,
+      channel: 'preview',
+      install_type: 'browser_preview',
+      os_family: 'browser',
+      desktop_env: 'linux_other',
+      arch: 'web',
+      lang: lang === 'en' ? 'en' : 'cs',
+      updater_status: 'browser_preview',
+      ffmpeg_available: false,
+      ffprobe_available: false,
+      demucs_available: false,
+      summary_text:
+        'Product: LocalioSound Studio\nMode: browser_preview\nNote: Use the native desktop app for real diagnostics.',
+    })),
+  setMenuLanguage: (lang: string) =>
+    call<void>('set_menu_language', { lang }, () => {
+      /* browser preview has no native menu bar */
+    }),
+  onStudioMenuAction: async (
+    handler: (action: string) => void,
+  ): Promise<() => void> => {
+    if (!isTauriRuntime()) return () => {};
+
+    return listen<{ action: string }>('studio-menu-action', (ev) => {
+      if (ev.payload?.action) handler(ev.payload.action);
+    });
+  },
+  // Stage 1.1 B: Separated History, Per-Batch Sync, Trash & Portable Backup
+  fetchMyDesktopTracksPage: (args?: { limit?: number; cursor?: string | null }) =>
+    call<{
+      items: MyDesktopTrack[];
+      total: number;
+      has_more: boolean;
+      next_offset: number | null;
+      next_cursor: string | null;
+    }>('fetch_my_desktop_tracks_page_cmd', args ?? {}, () => ({
+      items: [],
+      total: 0,
+      has_more: false,
+      next_offset: null,
+      next_cursor: null,
+    })),
+  syncPublishedStatuses: (account_user_id?: string | null) =>
+    call<StatusSyncReport>('sync_published_statuses_cmd', { account_user_id: account_user_id ?? null }, () => ({
+      synced_track_ids: [],
+      failed_track_ids: [],
+      missing_on_server_ids: [],
+      changes: [],
+      verified_at: new Date().toISOString(),
+      account_user_id: account_user_id ?? null,
+    })),
+  trashSession: (id: string) =>
+    call<void>('trash_session_cmd', { id }, () => {
+      previewState.sessions = previewState.sessions.filter((s) => s.id !== id);
+    }),
+  trashTake: (id: string) =>
+    call<void>('trash_take_cmd', { id }, () => {
+      previewState.takes = previewState.takes.filter((t) => t.id !== id);
+    }),
+  trashCut: (id: string) =>
+    call<void>('trash_cut_cmd', { id }, () => {
+      previewState.cuts = previewState.cuts.filter((c) => c.id !== id);
+    }),
+  restoreTrashItem: (kind: 'session' | 'take' | 'cut', id: string) =>
+    call<void>('restore_trash_item_cmd', { kind, id }),
+  listTrash: () =>
+    call<TrashOverview>('list_trash_cmd', undefined, () => ({
+      sessions: [],
+      takes: [],
+      cuts: [],
+      total_items: 0,
+      total_bytes: 0,
+    })),
+  previewDeleteImpact: (kind: 'session' | 'take' | 'cut', id: string) =>
+    call<DeleteImpact>('preview_delete_impact_cmd', { kind, id }, () => ({
+      kind,
+      id,
+      take_count: 1,
+      cut_count: 0,
+      derived_take_count: 0,
+      active_queue_count: 0,
+      total_bytes: 0,
+    })),
+  emptyTrash: () => call<number>('empty_trash_cmd', undefined, () => 0),
+  previewProjectBackup: (session_id: string, include_video: boolean) =>
+    call<BackupPreview>('preview_project_backup', { session_id, include_video }, () => ({
+      session_id,
+      session_title: 'Preview Session',
+      take_count: 0,
+      cut_count: 0,
+      has_video: false,
+      include_video: false,
+      estimated_bytes: 4096,
+      excluded_sensitive: ['API keys', 'Tokens', 'Local URLs'],
+    })),
+  exportProjectBackup: (session_id: string, include_video: boolean, output_path?: string | null) =>
+    call<BackupExportResult>('export_project_backup', {
+      session_id,
+      include_video,
+      output_path: output_path ?? null,
+    }),
+  pickBackupArchive: () => call<string | null>('pick_backup_archive', undefined, () => null),
+  restoreProjectBackup: (archive_path: string) =>
+    call<SessionRecord>('restore_project_backup', { archive_path }),
+
+  // ---------- Stage 1.2 IPC ----------
+  estimateGenerationCost: (provider_id: string, variants: number, duration_sec: number) =>
+    call<CostEstimate>('estimate_generation_cost_cmd', { provider_id, variants, duration_sec }, () => {
+      const prov = previewState.providers.find((p) => p.id === provider_id);
+      const billing = prov?.capabilities.billing_mode ?? 'byok_cloud';
+      if (billing === 'local_free') {
+        return {
+          provider_id,
+          billing_mode: billing,
+          variants,
+          duration_sec,
+          amount_per_variant: 0,
+          total_amount: 0,
+          unit: 'local_free',
+          source: 'local_runtime',
+          estimated_at: new Date().toISOString(),
+        };
+      }
+      if (billing === 'localiosound_credits') {
+        return {
+          provider_id,
+          billing_mode: billing,
+          variants,
+          duration_sec,
+          amount_per_variant: 1,
+          total_amount: variants,
+          unit: 'credits',
+          source: 'localiosound_credit_table',
+          estimated_at: new Date().toISOString(),
+        };
+      }
+      return {
+        provider_id,
+        billing_mode: billing,
+        variants,
+        duration_sec,
+        amount_per_variant: null,
+        total_amount: null,
+        unit: 'unknown',
+        source: 'external_provider_unknown',
+        estimated_at: new Date().toISOString(),
+      };
+    }),
+  enqueueGenerationBatch: (input: {
+    session_id: string;
+    parent_take_id: string | null;
+    provider_id: string;
+    title_en?: string;
+    title_cs?: string;
+    prompt: string;
+    lyrics: string | null;
+    negative_prompt?: string | null;
+    genre: string;
+    mood: string;
+    bpm: number;
+    duration_sec: number;
+    voice: string;
+    vocal_language: string;
+    voiceover_safe: boolean;
+    seed?: number | null;
+    demo_fallback?: boolean;
+    musical_key?: string | null;
+    sections_prompt?: string | null;
+    generation_mode?: 'generate' | 'inpaint' | 'extend' | 'loop';
+    energy_level?: number | null;
+    role_hint?: string | null;
+    seamless_loop?: boolean;
+    revision_of_track_id?: string | null;
+    branch_name?: string | null;
+    reference_take_id?: string | null;
+    style_strength_override?: number | null;
+    allow_custom_tempo?: boolean;
+    variants: number;
+    matrix_mode?: 'seed' | 'energy';
+    max_batch_credits?: number | null;
+  }) => call<GenerationJobRecord[]>('enqueue_generation_batch', { input }, () => []),
+  runGenerationJob: (job_id: string, confirm_unknown_retry = false) =>
+    call<TakeRecord>('run_generation_job', { job_id, confirm_unknown_retry }),
+  listGenerationQueue: (limit = 200) =>
+    call<GenerationJobRecord[]>('list_generation_queue', { limit }, () => []),
+  cancelGenerationJob: (job_id: string) =>
+    call<boolean>('cancel_generation_job', { job_id }, () => true),
+  clearFinishedGenerationJobs: () =>
+    call<number>('clear_finished_generation_jobs', undefined, () => 0),
+  updateTakeAnnotations: (args: {
+    id: string;
+    branch_name?: string | null;
+    user_notes?: string | null;
+    rating?: number | null;
+    color_label?: string | null;
+  }) =>
+    call<void>('update_take_annotations_cmd', args, () => {
+      const target = previewState.takes.find((t) => t.id === args.id);
+      if (target) {
+        if (args.branch_name !== undefined) target.branch_name = args.branch_name;
+        if (args.user_notes !== undefined) target.user_notes = args.user_notes;
+        if (args.rating !== undefined) target.rating = args.rating;
+        if (args.color_label !== undefined) target.color_label = args.color_label;
+      }
+    }),
+  listCollections: () => call<CollectionRecord[]>('list_collections_cmd', undefined, () => []),
+  createCollection: (name: string, color = '#FF5A36') =>
+    call<CollectionRecord>('create_collection_cmd', { name, color }),
+  deleteCollection: (id: string) => call<void>('delete_collection_cmd', { id }),
+  toggleTakeCollection: (collection_id: string, take_id: string, included: boolean) =>
+    call<void>('toggle_take_collection_cmd', { collection_id, take_id, included }),
+  listSavedFilters: () => call<SavedFilterRecord[]>('list_saved_filters_cmd', undefined, () => []),
+  saveFilter: (name: string, filter_json: string) =>
+    call<SavedFilterRecord>('save_filter_cmd', { name, filter_json }),
+  deleteSavedFilter: (id: string) => call<void>('delete_saved_filter_cmd', { id }),
+  bulkUpdateTakeTags: (take_ids: string[], add_tags: string[], remove_tags: string[]) =>
+    call<number>('bulk_update_take_tags_cmd', { take_ids, add_tags, remove_tags }, () => take_ids.length),
+  findDuplicateTakes: () => call<DuplicateGroupRecord[]>('find_duplicate_takes_cmd', undefined, () => []),
+  getProductionAnalytics: (period_days: number | null = 30, session_id: string | null = null) =>
+    call<ProductionAnalytics>('get_production_analytics_cmd', { period_days, session_id }, () => ({
+      period_days,
+      session_id,
+      total_takes: previewState.takes.length,
+      total_audio_sec: previewState.takes.reduce((a, b) => a + b.duration_sec, 0),
+      kept_takes: previewState.takes.filter((t) => t.approved).length,
+      kept_ratio_pct: 0,
+      rated_takes: 0,
+      avg_rating: null,
+      median_generation_ms: null,
+      disk_usage_bytes: 0,
+      curator_approved: 0,
+      curator_pending: 0,
+      curator_rejected: 0,
+      curator_revoked: 0,
+      by_provider: [],
+      local_free_jobs: 0,
+      localiosound_credit_jobs: 0,
+      estimated_localiosound_credits: 0,
+      external_unknown_jobs: 0,
+    })),
+  fetchCuratorRecentTracks: () =>
+    call<{ items: CuratorPublishedTrack[] }>('fetch_curator_recent_tracks_cmd', undefined, () => ({ items: [] })),
+
+  // ---------- Stage 1.3 Audio Studio IPC ----------
+  pickLocalAudio: () => call<string | null>('pick_local_audio_cmd', undefined, () => null),
+  importLocalAudio: (args: {
+    session_id: string;
+    file_path: string;
+    title_cs?: string | null;
+    title_en?: string | null;
+    bpm?: number | null;
+  }) => call<TakeRecord>('import_local_audio_cmd', args),
+  buildSimilarStyleSeed: (take_id: string) =>
+    call<SimilarStyleSeed>('build_similar_style_seed_cmd', { take_id }, () => {
+      const target = previewState.takes.find((t) => t.id === take_id);
+      const isImp =
+        target?.source_origin_kind === 'imported' ||
+        Boolean(target?.provider_origin?.startsWith('import:'));
+      return {
+        take_id,
+        title_en: target?.title_en ?? 'Reference Track',
+        title_cs: target?.title_cs ?? 'Referenční skladba',
+        is_imported: isImp,
+        source_duration_sec: target?.duration_sec ?? 30,
+        detected_bpm: target?.bpm ?? 112,
+        bpm_confidence: 0.72,
+        detected_key: 'A minor',
+        key_confidence: 0.68,
+        estimated_lufs: -15.8,
+        dynamic_range_db: 9.2,
+        spectral_brightness_hz: 1240,
+        low_ratio: 0.34,
+        mid_ratio: 0.46,
+        high_ratio: 0.2,
+        suggested_genre: isImp ? 'cinematic' : target?.genre || 'cinematic',
+        suggested_mood: isImp ? 'warm' : target?.mood || 'warm',
+        suggested_prompt: isImp
+          ? 'Original cinematic instrumental track with a warm atmosphere, balanced full-range studio mix, smooth controlled dynamics, harmonic feel inspired by A minor, cohesive arrangement with a clean intro and decisive ending'
+          : target?.prompt ?? 'Balanced instrumental track with cohesive arrangement',
+        tonal_summary_en: 'balanced full-range studio mix, smooth controlled dynamics (-15.8 LUFS, DR 9.2 dB)',
+        tonal_summary_cs: 'vyvážený plnorozsahový studiový zvuk, plynulá vyrovnaná dynamika (-15.8 LUFS, DR 9.2 dB)',
+        has_audio_file: Boolean(target?.file_path),
+      };
+    }),
+  inspectWavSamples: (take_id: string) =>
+    call<WavSampleInfo>('inspect_wav_samples_cmd', { take_id }, () => ({
+      sample_rate: 48000,
+      channels: 2,
+      total_samples: 48000 * 30,
+      duration_sec: 30,
+      peaks_hex_hi: '446688aacc'.repeat(51),
+    })),
+  getTakeEditState: (take_id: string) =>
+    call<string | null>('get_take_edit_state_cmd', { take_id }, () => null),
+  saveTakeEditState: (take_id: string, state_json: string) =>
+    call<void>('save_take_edit_state_cmd', { take_id, state_json }),
+  renderEditedTake: (take_id: string, editor_state: EditorState, title_suffix?: string | null) =>
+    call<TakeRecord>('render_edited_take_cmd', { take_id, editor_state, title_suffix: title_suffix ?? null }),
+  getMixerState: (session_id: string, take_id?: string | null) =>
+    call<string | null>('get_mixer_state_cmd', { session_id, take_id: take_id ?? null }, () => null),
+  saveMixerState: (session_id: string, take_id: string | null, state_json: string) =>
+    call<void>('save_mixer_state_cmd', { session_id, take_id, state_json }),
+  renderMixerTake: (args: {
+    session_id: string;
+    parent_take_id?: string | null;
+    mixer_state: MixerState;
+    title_suffix?: string | null;
+  }) =>
+    call<[TakeRecord, MixerRenderResult]>('render_mixer_take_cmd', {
+      session_id: args.session_id,
+      parent_take_id: args.parent_take_id ?? null,
+      mixer_state: args.mixer_state,
+      title_suffix: args.title_suffix ?? null,
+    }),
+  previewDawExport: (opts: DawExportOptions) =>
+    call<DawExportPlanItem[]>('preview_daw_export_cmd', { opts }, () => []),
+  executeDawExport: (opts: DawExportOptions) =>
+    call<DawExportResult>('execute_daw_export_cmd', { opts }),
+
+  // ---------- Stage 1.4 Optional AI Assistance IPC ----------
+  analyzeTakeAudio: (take_id: string, force_recompute = false) =>
+    call<AudioAnalysisReport>('analyze_take_audio_cmd', { take_id, force_recompute }, () => {
+      const target = previewState.takes.find((t) => t.id === take_id);
+      const dur = target?.duration_sec ?? 72;
+      const bpm = target?.bpm ?? 104;
+      const curve = [
+        0.18, 0.24, 0.31, 0.38, 0.46, 0.54, 0.62, 0.58, 0.69, 0.78, 0.84, 0.91,
+        0.86, 0.79, 0.88, 0.94, 0.9, 0.82, 0.74, 0.66, 0.72, 0.85, 0.92, 0.96,
+        0.88, 0.81, 0.72, 0.64, 0.58, 0.51, 0.44, 0.38, 0.31, 0.24, 0.19, 0.14,
+      ];
+      return {
+        method: 'local_dsp_v1',
+        duration_sec: dur,
+        sample_rate: 48000,
+        estimated_bpm: bpm,
+        bpm_confidence: 0.78,
+        beats_sec: Array.from({ length: 124 }, (_, i) => Number((0.45 + i * (60 / bpm)).toFixed(2))),
+        estimated_key: 'A minor',
+        key_confidence: 0.71,
+        energy_curve: curve,
+        energy_hop_sec: dur / curve.length,
+        silence_regions: [],
+        detected_sections: [
+          {
+            id: 'sec_1',
+            label: 'Intro',
+            start_sec: 0,
+            end_sec: Math.round(dur * 0.2),
+            confidence: 0.76,
+            avg_energy_db: -21.4,
+            source: 'detected_dsp',
+          },
+          {
+            id: 'sec_2',
+            label: 'Main Theme',
+            start_sec: Math.round(dur * 0.2),
+            end_sec: Math.round(dur * 0.65),
+            confidence: 0.82,
+            avg_energy_db: -14.8,
+            source: 'detected_dsp',
+          },
+          {
+            id: 'sec_3',
+            label: 'Peak / Lift',
+            start_sec: Math.round(dur * 0.65),
+            end_sec: Math.round(dur * 0.85),
+            confidence: 0.74,
+            avg_energy_db: -13.2,
+            source: 'detected_dsp',
+          },
+          {
+            id: 'sec_4',
+            label: 'Outro',
+            start_sec: Math.round(dur * 0.85),
+            end_sec: dur,
+            confidence: 0.79,
+            avg_energy_db: -23.1,
+            source: 'detected_dsp',
+          },
+        ],
+      };
+    }),
+  saveTakeAnalysis: (take_id: string, analysis: AudioAnalysisReport) =>
+    call<void>('save_take_analysis_cmd', { take_id, analysis }, () => {}),
+  proposeSmartCuts: (take_id: string, target_sec: number) =>
+    call<SmartCutCandidate[]>('propose_smart_cuts_cmd', { take_id, target_sec }, () => [
+      {
+        rank: 1,
+        start_sec: 16.0,
+        duration_sec: target_sec,
+        score: 0.92,
+        reason: 'Strongest energy peak aligned to beat grid',
+        beat_aligned: true,
+        fade_in_sec: 0.2,
+        fade_out_sec: 0.6,
+      },
+      {
+        rank: 2,
+        start_sec: 34.5,
+        duration_sec: target_sec,
+        score: 0.84,
+        reason: 'Smooth dynamic arc ideal for voiceover beds',
+        beat_aligned: true,
+        fade_in_sec: 0.15,
+        fade_out_sec: 0.5,
+      },
+    ]),
+  analyzeMasteringAdvice: (take_id: string, target_lufs = -16) =>
+    call<MasteringAdvice>('analyze_mastering_advice_cmd', { take_id, target_lufs }, () => ({
+      current_lufs: -15.6,
+      peak_dbfs: -1.4,
+      dynamic_range_db: 9.2,
+      low_ratio: 0.34,
+      mid_ratio: 0.46,
+      high_ratio: 0.2,
+      issues: [
+        {
+          code: 'vo_mid_density',
+          severity: 'info',
+          explanation_cs: 'Středové pásmo lze jemně uvolnit pro lepší srozumitelnost mluveného slova.',
+          explanation_en: 'Midrange can be gently sculpted for clearer voiceover intelligibility.',
+        },
+      ],
+      recommended_lufs: target_lufs,
+      recommended_vo_pocket: true,
+      recommended_warmth_eq: false,
+      recommended_fade_in_sec: 0.1,
+      recommended_fade_out_sec: 0.5,
+    })),
+  renderMasteringPreview: (args: {
+    take_id: string;
+    target_lufs: number;
+    voiceover_pocket: boolean;
+    warmth_eq: boolean;
+    fade_in_sec: number;
+    fade_out_sec: number;
+  }) => call<string>('render_mastering_preview_cmd', args),
+  listPromptTemplates: () =>
+    call<PromptTemplateRecord[]>('list_prompt_templates_cmd', undefined, () => []),
+  savePromptTemplate: (template: PromptTemplateRecord) =>
+    call<PromptTemplateRecord>('save_prompt_template_cmd', { template }),
+  deletePromptTemplate: (id: string) =>
+    call<void>('delete_prompt_template_cmd', { id }),
+  exportPromptTemplatesJson: () =>
+    call<string>('export_prompt_templates_json_cmd', undefined, () => '{"templates":[]}'),
+  importPromptTemplatesJson: (json_str: string) =>
+    call<number>('import_prompt_templates_json_cmd', { json_str }, () => 0),
+
+  // ---------- Stage 1.5 Video Studio IPC ----------
+  renderAccurateVideoPreview: (opts: AccuratePreviewOptions) =>
+    call<AccuratePreviewResult>('render_accurate_video_preview_cmd', { opts }),
+  analyzeVideoLocal: (video_path: string, detect_scenes = true, detect_speech = true) =>
+    call<VideoAnalysisReport>('analyze_video_local_cmd', { video_path, detect_scenes, detect_speech }),
+  buildVideoMusicPlan: (session_id: string, analysis: VideoAnalysisReport) =>
+    call<MusicCueSuggestion[]>('build_video_music_plan_cmd', { session_id, analysis }, () => []),
+  getVideoTimeline: (session_id: string) =>
+    call<string | null>('get_video_timeline_cmd', { session_id }, () => null),
+  saveVideoTimeline: (session_id: string, state_json: string) =>
+    call<void>('save_video_timeline_cmd', { session_id, state_json }),
+  renderMulticlipVideoTimeline: (
+    timeline: VideoTimelineState,
+    output_path?: string | null,
+    session_id?: string | null,
+  ) =>
+    call<VideoMixResult>('render_multiclip_video_timeline_cmd', {
+      timeline,
+      output_path: output_path ?? null,
+      session_id: session_id ?? null,
+    }),
+
+  // ---------- Stage 2.0 Feasibility Prototypes IPC ----------
+  inspectLocalHardware: () =>
+    call<LocalHardwareReport>('inspect_local_hardware_cmd', undefined, () => ({
+      os: 'browser',
+      arch: 'wasm',
+      cpu_cores: 4,
+      total_ram_mb: null,
+      gpu_summary: 'Unknown in browser preview',
+      recommended_tier: 'cloud_recommended',
+      recommended_model: 'Cloud / BYOK endpoint',
+      manual_override_allowed: true,
+      notes: 'Browser preview mode.',
+    })),
+  compareBackupWithSession: (session_id: string, archive_path: string) =>
+    call<ArchiveSyncPreview>('compare_backup_with_session_cmd', { session_id, archive_path }),
+  previewLocalioBuzzDraft: (args: {
+    take_id: string;
+    description: string;
+    tags: string[];
+    output_dir?: string | null;
+  }) => call<LocalioBuzzDraftPreview>('preview_localiobuzz_draft_cmd', args),
+  exportLocalioBuzzDraft: (args: {
+    take_id: string;
+    description: string;
+    tags: string[];
+    output_dir?: string | null;
+  }) => call<LocalioBuzzDraftResult>('export_localiobuzz_draft_cmd', args),
 };

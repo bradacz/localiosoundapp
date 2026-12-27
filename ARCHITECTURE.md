@@ -10,33 +10,50 @@ LocalioSound Studio is a standalone **Tauri 2** desktop application pairing a **
 localiosoundapp/
 ├── app/                        # Standalone React 19 + Vite 6 + Tailwind v4 frontend
 │   └── src/
-│       ├── components/         # Studio, Sidebar, TopBar, StyleDnaBar, ComposerBar,
-│       │                       # TakeCard, InspectorPanel, WaveformCanvas, VideoMixPanel,
-│       │                       # ProvidersView, LibraryView, QueueView, CuratorView,
-│       │                       # AccountView, TransportBar, CommandPalette
+│       ├── components/         # Sidebar, TopBar, StyleDnaBar, ComposerBar, TakeCard,
+│       │                       # InspectorPanel, WaveformCanvas, SimilarTrackModal,
+│       │                       # AudioEditorModal, MultitrackMixerModal, AiAssistModal,
+│       │                       # VideoMixPanel, VideoTimelineModal, VersionTreeModal,
+│       │                       # LibraryView, AnalyticsView, ProvidersView, QueueView,
+│       │                       # PromptTemplatesModal, ModelCompareModal, TrashModal,
+│       │                       # BackupModal, AboutDialog, HelpPanel, PrototypesModal,
+│       │                       # CuratorView, AccountView, TransportBar, CommandPalette
+│       ├── help/               # Bilingual offline Help manual (EN / CS)
 │       ├── lib/
 │       │   ├── ipc.ts          # Typed Tauri IPC bridge + browser preview fallback
-│       │   ├── audio-engine.ts # 4-slot A/B/C/D Web Audio engine with LUFS matching
-│       │   └── catalog.ts      # Standalone genre & duration eligibility rules
+│       │   ├── audio-engine.ts # HMR-safe 4-slot A/B/C/D audio engine with LUFS matching
+│       │   ├── catalog.ts      # Standalone genre & duration eligibility rules
+│       │   ├── publishStatus.ts# Account-scoped curator status formatting helpers
+│       │   └── actions.ts      # Cross-platform shortcut & environment labels
 │       ├── i18n/strings.ts     # EN / CS UI strings
-│       ├── styles/studio.css   # Dark / Light theme tokens
+│       ├── styles/studio.css   # Dark / Light / System theme tokens
 │       └── types.ts            # Shared TypeScript interfaces matching Rust structs
 ├── src-tauri/                  # Rust + Tauri 2 native backend
 │   ├── capabilities/default.json
 │   ├── icons/                  # .icns (macOS), .ico (Windows), PNG & Appx icons
+│   ├── build.rs                # Injects macOS CFBundleVersion & build metadata
 │   ├── tauri.conf.json         # Base config (unsigned local builds work out of the box)
 │   ├── tauri.updater.conf.json # CI overlay enabling createUpdaterArtifacts: true
 │   └── src/
-│       ├── main.rs             # App bootstrap + 68 registered IPC commands
-│       ├── db.rs               # Local SQLite (studio.db) + forward-compatible migrations
+│       ├── main.rs             # App bootstrap + 135 registered IPC commands
+│       ├── db.rs               # Local SQLite (studio.db), trash, analytics & migrations
 │       ├── secrets.rs          # Native OS Keychain (keyring v3) + write-through cache
-│       ├── audio.rs            # Pure-Rust DSP: loop, extend, inpaint, EQ, stems, QA
+│       ├── audio.rs            # Pure-Rust DSP: loop, extend, inpaint, EQ, stems, 128-pt peaks, QA
+│       ├── studio_audio.rs     # Local import, sample-accurate editor, multitrack mixer, DAW export
+│       ├── ai_assist.rs        # Local BPM/key/silence/energy/section analysis, Smart Cut, Mastering advice
 │       ├── style.rs            # Goertzel chroma, Krumhansl key estimation, drift scoring
+│       ├── video_studio.rs     # Accurate video preview, scene/speech detection, multi-clip timeline
 │       ├── media.rs            # FFmpeg/FFprobe detection, offline video mix, file pickers
-│       ├── sync.rs             # PKCE S256 loopback auth, chunked upload, curator API
+│       ├── backup.rs           # Portable project ZIP backup & restore with integrity checks
+│       ├── app_info.rs         # Identity, OS/DE detection, safe redacted diagnostics
+│       ├── menu.rs             # Native OS menus (macOS, Windows, Linux)
+│       ├── sync.rs             # PKCE S256 loopback auth, chunked upload, atomic status sync
 │       ├── updater.rs          # Bunny.net Tauri v2 auto-updater (check/download/restart)
+│       ├── prototypes.rs       # Labs 2.0 feasibility prototypes (hardware, archive diff, draft bundle)
 │       └── providers/          # 11 music drivers, Custom HTTP Blueprint, 6 LLMs, SSRF guard
 ├── scripts/
+│   ├── check_versions.py       # Version parity checker across Cargo, package.json & tauri.conf
+│   ├── test_check_versions.py  # Unit tests for version consistency checks
 │   ├── publish_bunny.py        # Stdlib Python uploader for Bunny.net Storage & CDN purge
 │   └── test_publish_bunny.py   # Unit tests for manifests, checksums, and dry-run CLI
 └── .github/workflows/
@@ -46,24 +63,29 @@ localiosoundapp/
 
 ---
 
-## 2. Tauri IPC Command Reference (68 Commands)
+## 2. Tauri IPC Command Reference (135 Commands)
 
 All multi-argument commands use `#[tauri::command(rename_all = "snake_case")]`.
 
-| Domain | Commands |
-| --- | --- |
-| **Sessions & Takes** (9) | `list_sessions`, `create_session`, `update_session`, `delete_session`, `list_takes`, `generate_track`, `update_take`, `approve_take`, `delete_take` |
-| **Social Cuts** (3) | `create_social_cut`, `delete_cut`, `list_cuts` |
-| **Style DNA & Studio DSP** (10) | `get_session_style_dna`, `save_session_style_dna`, `extract_style_dna_from_take`, `pin_style_anchor`, `inpaint_take`, `extend_take`, `create_seamless_loop`, `apply_mastering_chain`, `separate_take_stems`, `export_project_sound_pack` |
-| **AI Music Providers** (9) | `list_providers`, `save_provider`, `delete_provider`, `test_provider`, `get_provider_credits`, `set_provider_secret`, `delete_provider_secret`, `export_provider_blueprint`, `import_provider_blueprint` |
-| **LLM Co-pilot** (7) | `list_llms`, `save_llm`, `delete_llm`, `test_llm`, `copilot_enhance_prompt`, `copilot_draft_lyrics`, `copilot_suggest_metadata` |
-| **Cloud Auth & Sync** (12) | `auth_begin_pkce`, `auth_exchange_code`, `auth_logout`, `account_me`, `get_cloud_url`, `open_external_url`, `list_desktop_devices`, `revoke_desktop_device_cmd`, `fetch_my_desktop_tracks_cmd`, `download_authed_audio`, `publish_track`, `retry_upload_item` |
-| **Library & Curator** (5) | `list_upload_queue`, `fetch_cloud_library_cmd`, `curator_list_queue`, `curator_review_track`, `curator_revoke_track` |
-| **Offline Video & Files** (6) | `check_media_tools`, `probe_local_video`, `pick_local_video`, `render_offline_video_mix`, `reveal_in_finder`, `export_take_copy` |
-| **Storage & Settings** (4) | `get_storage_stats`, `cleanup_unapproved_takes`, `get_app_setting`, `set_app_setting` |
-| **Auto-Updater** (3) | `get_app_update_info`, `check_app_update`, `install_app_update` |
+| Domain | Count | Commands |
+| --- | --- | --- |
+| **Sessions & Takes** | 9 | `list_sessions`, `create_session`, `update_session`, `delete_session`, `list_takes`, `generate_track`, `update_take`, `approve_take`, `delete_take` |
+| **Social Cuts** | 4 | `create_social_cut`, `delete_cut`, `list_cuts`, `list_all_cuts` |
+| **Style DNA & Studio DSP** | 10 | `get_session_style_dna`, `save_session_style_dna`, `extract_style_dna_from_take`, `pin_style_anchor`, `inpaint_take`, `extend_take`, `create_seamless_loop`, `apply_mastering_chain`, `separate_take_stems`, `export_project_sound_pack` |
+| **Generation Queue & Costing** | 6 | `estimate_generation_cost_cmd`, `enqueue_generation_batch`, `run_generation_job`, `list_generation_queue`, `cancel_generation_job`, `clear_finished_generation_jobs` |
+| **Import, Similar Style & Audio Studio** | 12 | `pick_local_audio_cmd`, `import_local_audio_cmd`, `build_similar_style_seed_cmd`, `inspect_wav_samples_cmd`, `get_take_edit_state_cmd`, `save_take_edit_state_cmd`, `render_edited_take_cmd`, `get_mixer_state_cmd`, `save_mixer_state_cmd`, `render_mixer_take_cmd`, `preview_daw_export_cmd`, `execute_daw_export_cmd` |
+| **AI Analysis, Smart Cut, Mastering & Templates** | 10 | `analyze_take_audio_cmd`, `save_take_analysis_cmd`, `propose_smart_cuts_cmd`, `analyze_mastering_advice_cmd`, `render_mastering_preview_cmd`, `list_prompt_templates_cmd`, `save_prompt_template_cmd`, `delete_prompt_template_cmd`, `export_prompt_templates_json_cmd`, `import_prompt_templates_json_cmd` |
+| **Smart Library & Analytics** | 11 | `update_take_annotations_cmd`, `list_collections_cmd`, `create_collection_cmd`, `delete_collection_cmd`, `toggle_take_collection_cmd`, `list_saved_filters_cmd`, `save_filter_cmd`, `delete_saved_filter_cmd`, `bulk_update_take_tags_cmd`, `find_duplicate_takes_cmd`, `get_production_analytics_cmd` |
+| **AI Music Providers** | 9 | `list_providers`, `save_provider`, `delete_provider`, `test_provider`, `get_provider_credits`, `set_provider_secret`, `delete_provider_secret`, `export_provider_blueprint`, `import_provider_blueprint` |
+| **LLM Co-pilot** | 7 | `list_llms`, `save_llm`, `delete_llm`, `test_llm`, `copilot_enhance_prompt`, `copilot_draft_lyrics`, `copilot_suggest_metadata` |
+| **Cloud Auth, Sync & Devices** | 14 | `auth_begin_pkce`, `auth_exchange_code`, `auth_logout`, `account_me`, `get_cloud_url`, `open_external_url`, `list_desktop_devices`, `revoke_desktop_device_cmd`, `fetch_my_desktop_tracks_cmd`, `fetch_my_desktop_tracks_page_cmd`, `sync_published_statuses_cmd`, `download_authed_audio`, `publish_track`, `retry_upload_item` |
+| **Library & Curator** | 6 | `list_upload_queue`, `fetch_cloud_library_cmd`, `curator_list_queue`, `curator_review_track`, `curator_revoke_track`, `fetch_curator_recent_tracks_cmd` |
+| **Trash & Portable Backup** | 11 | `trash_session_cmd`, `trash_take_cmd`, `trash_cut_cmd`, `restore_trash_item_cmd`, `list_trash_cmd`, `preview_delete_impact_cmd`, `empty_trash_cmd`, `preview_project_backup`, `export_project_backup`, `pick_backup_archive`, `restore_project_backup` |
+| **Video Mix & Multi-Clip Timeline** | 12 | `check_media_tools`, `probe_local_video`, `pick_local_video`, `render_offline_video_mix`, `reveal_in_finder`, `export_take_copy`, `render_accurate_video_preview_cmd`, `analyze_video_local_cmd`, `build_video_music_plan_cmd`, `get_video_timeline_cmd`, `save_video_timeline_cmd`, `render_multiclip_video_timeline_cmd` |
+| **Storage, Settings & App Shell** | 10 | `get_storage_stats`, `cleanup_unapproved_takes`, `get_app_setting`, `set_app_setting`, `get_app_update_info`, `check_app_update`, `install_app_update`, `get_app_identity`, `get_safe_diagnostics`, `set_menu_language` |
+| **Labs 2.0 Feasibility Prototypes** | 4 | `inspect_local_hardware_cmd`, `compare_backup_with_session_cmd`, `preview_localiobuzz_draft_cmd`, `export_localiobuzz_draft_cmd` |
 
-> **Notes on low-level commands:** `set_provider_secret` and `get_session_style_dna` are exposed on `desktopApi` for tooling/programmatic use (the main UI passes secrets inline via `saveProvider` and hydrates Style DNA directly from `SessionRecord.style_dna_json`). `curator_revoke_track` is wired on the backend and `desktopApi` for curator moderation workflows; the embedded queue UI currently surfaces approve/reject via `curator_review_track`.
+> **Reference audio honesty:** Only `LocalAcestep` and `RunpodServerless` accept and transmit `reference_audio_base64` (`provider_sends_reference_audio`). All other providers guide style via the measured text profile, key, and BPM. `ComfyuiLocal` and DB rows dynamically enforce `supports_reference_audio = false` when loading providers.
 
 ---
 
@@ -72,11 +94,11 @@ All multi-argument commands use `#[tauri::command(rename_all = "snake_case")]`.
 | Capability | macOS | Windows | Linux |
 | --- | --- | --- | --- |
 | **Keychain vault (`keyring` v3)** | macOS Keychain (`apple-native`) | Windows Credential Manager (`windows-native`) | Secret Service (`sync-secret-service`) |
-| **Video file picker** | `osascript` native chooser | PowerShell `OpenFileDialog` (`CREATE_NO_WINDOW`) | `zenity` → fallback `kdialog` |
+| **Video / audio file picker** | `osascript` native chooser | PowerShell `OpenFileDialog` (`CREATE_NO_WINDOW`) | `zenity` → fallback `kdialog` |
 | **Reveal in folder** | `open -R` | `explorer /select,` | `xdg-open` parent directory |
 | **Open external URL** | `open` | `cmd /C start` (`CREATE_NO_WINDOW`) | `xdg-open` |
 | **FFmpeg H.264 encoder** | `h264_videotoolbox` | `h264_mf` | `libx264` |
-| **Window top bar** | Overlay traffic lights (`40px` drag spacer) | Native title bar (`8px` spacer) | Native title bar (`8px` spacer) |
+| **Window top bar & menus** | Overlay traffic lights (`40px` drag spacer) + macOS menu bar | Native title bar (`8px` spacer) + menu | Native title bar (`8px` spacer) + GNOME/KDE menu |
 | **Release bundles** | `.dmg` + signed `.app.tar.gz` | `.msi` + `.exe` (NSIS) | `.AppImage` + `.deb` |
 
 All subprocess invocations of `ffmpeg`, `ffprobe`, `powershell`, and `cmd` on Windows use `CREATE_NO_WINDOW` (`0x0800_0000`) to avoid flashing console windows.
@@ -87,10 +109,12 @@ All subprocess invocations of `ffmpeg`, `ffprobe`, `powershell`, and `cmd` on Wi
 
 - **OS Keychain Vault:** API keys, LLM keys, and optional cloud tokens live strictly in native OS keystores under `com.localiolabs.localiosound`, backed by an in-memory write-through cache and delete-before-set overwrite logic. Secrets never enter WebView JS state and are redacted from error messages.
 - **SSRF Protection:** Every outbound provider and LLM URL is validated through `src-tauri/src/providers/security.rs::validate_provider_url`. Loopback hosts are allowed exclusively for local engines (`local_acestep`, `comfyui_local`, `ollama`, `lm_studio`).
-- **OAuth PKCE S256:** Optional cloud sign-in uses a random loopback port with strict `state` verification, `/favicon.ico` filtering, automatic window focus, and best-effort server-side device revocation on logout.
+- **OAuth PKCE S256 & Account Isolation:** Optional cloud sign-in uses a random loopback port with strict `state` verification, `/favicon.ico` filtering, automatic window focus, best-effort server-side device revocation on logout, and atomic per-account status reconciliation (`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`).
+- **Idempotency & Billing Safety:** Generation queue transitions are conditionally guarded (`WHERE status = 'queued'`), dropped connections/timeouts/5xx responses transition to `unknown_outcome`, and confirmed retries preserve `Idempotency-Key` headers.
+- **Project Isolation & Shared-Media Protection:** Timeline saves/renders reject foreign-session clips (`TIMELINE_FOREIGN_CLIP`), reference audio enforces session ownership (`REFERENCE_FOREIGN_SESSION`), and Trash emptying protects files still referenced by any active project timeline or mixer state.
 - **Signed Auto-Updates (Ed25519):** Release builds compile in the Bunny.net HTTPS endpoint and public key (`LOCALIOSOUND_UPDATER_ENDPOINT`, `LOCALIOSOUND_UPDATER_PUBKEY`). `tauri-plugin-updater` cryptographically verifies every downloaded payload before installing and restarting.
-- **EU AI Act Art. 50 Metadata:** Generated WAV files carry RIFF provenance metadata and SHA-256 digests.
-- **Live Credits & Balance Display (`get_provider_credits`):** Fetches remaining credits directly in `TopBar` and `ProvidersView` for **LocalioSound Cloud** (`/api/v1/desktop/me`), **ElevenLabs** (`/v1/user/subscription`), **RunPod** GraphQL (`clientBalance`), and **Custom HTTP / Suno Gateway** (`balance_url`, `balance_path`, `balance_unit`), with automatic refresh after generation. Providers whose API keys do not expose billing balances display local SQLite usage stats (`takes` + minutes) and a quick **Billing ↗** link.
+- **EU AI Act Art. 50 Metadata:** Generated WAV files carry RIFF provenance metadata and SHA-256 digests (`DEFAULT_WAVEFORM_PEAK_BINS = 128` -> 256 hex chars, matching the cloud upload limit). Imported audio and its cuts/stems omit AI Act watermarks and remain strictly private.
+- **Live Credits & Balance Display (`get_provider_credits`):** Fetches remaining credits directly in `TopBar` and `ProvidersView` for **LocalioSound Cloud**, **ElevenLabs**, **RunPod** GraphQL (`clientBalance`), and **Custom HTTP / Suno Gateway**, with automatic refresh after generation.
 
 ---
 

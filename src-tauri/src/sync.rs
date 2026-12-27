@@ -1,5 +1,8 @@
-use crate::audio::{compute_bytes_sha256, ensure_wav_ai_act_metadata, extract_wav_peaks_hex};
-use crate::db::{StudioDb, UploadQueueRecord};
+use crate::audio::{
+    compute_bytes_sha256, compute_file_sha256, ensure_wav_ai_act_metadata,
+    extract_wav_peaks_hex, DEFAULT_WAVEFORM_PEAK_BINS,
+};
+use crate::db::{StatusChangeEvent, StudioDb, UploadQueueRecord};
 use crate::media::{check_media_tools, transcode_for_library_upload};
 use crate::providers::security::{is_localhost_host, validate_path_segment, validate_same_origin_url};
 use crate::secrets::{
@@ -11,8 +14,9 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -37,12 +41,18 @@ pub struct PublishAttestations {
     pub attest_license_grant: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublishResult {
     pub track_id: String,
     pub review_status: String,
     pub visibility: String,
     pub contributor_trust: Value,
+    #[serde(default = "default_true")]
+    pub status_verified: bool,
 }
 
 pub fn validate_browser_url(raw: &str) -> Result<url::Url, String> {
@@ -72,7 +82,7 @@ pub fn open_system_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         Command::new("open").arg(parsed.as_str()).spawn().map_err(|e| e.to_string())?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "windows")]
     {
@@ -124,6 +134,7 @@ pub fn build_pkce_auth_url(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_pkce_loopback_listener<F>(
     listener: TcpListener,
     http: reqwest::Client,
@@ -426,6 +437,154 @@ pub async fn fetch_my_desktop_tracks(http: &reqwest::Client, cloud_url: &str) ->
     resp.json().await.map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusSyncReport {
+    pub synced_track_ids: Vec<String>,
+    pub failed_track_ids: Vec<String>,
+    pub missing_on_server_ids: Vec<String>,
+    pub changes: Vec<StatusChangeEvent>,
+    pub verified_at: String,
+    pub account_user_id: Option<String>,
+}
+
+pub async fn fetch_my_desktop_tracks_page(
+    http: &reqwest::Client,
+    cloud_url: &str,
+    limit: u32,
+    cursor: Option<&str>,
+) -> Result<Value, String> {
+    let base = cloud_url.trim_end_matches('/');
+    let clamped = limit.clamp(1, 200);
+    let url = if let Some(c) = cursor.filter(|s| !s.trim().is_empty()) {
+        let enc: String = url::form_urlencoded::byte_serialize(c.trim().as_bytes()).collect();
+        format!("{base}/api/v1/desktop/library/my-tracks?limit={clamped}&cursor={enc}")
+    } else {
+        format!("{base}/api/v1/desktop/library/my-tracks?limit={clamped}")
+    };
+    let resp = authed_send(http, cloud_url, |token| http.get(&url).bearer_auth(token)).await?;
+    if !resp.status().is_success() {
+        return Err(format!("My tracks page HTTP {}", resp.status().as_u16()));
+    }
+    resp.json().await.map_err(|e| e.to_string())
+}
+
+pub async fn reconcile_local_published_statuses(
+    http: &reqwest::Client,
+    cloud_url: &str,
+    db: &Mutex<StudioDb>,
+    account_user_id: Option<&str>,
+) -> Result<StatusSyncReport, String> {
+    let local_ids = {
+        let guard = db.lock().map_err(|_| "DB lock error".to_string())?;
+        guard.list_published_track_ids()?
+    };
+    let verified_at = Utc::now().to_rfc3339();
+    if local_ids.is_empty() {
+        return Ok(StatusSyncReport {
+            synced_track_ids: Vec::new(),
+            failed_track_ids: Vec::new(),
+            missing_on_server_ids: Vec::new(),
+            changes: Vec::new(),
+            verified_at,
+            account_user_id: account_user_id.map(String::from),
+        });
+    }
+
+    let mut synced_track_ids = Vec::new();
+    let mut failed_track_ids = Vec::new();
+    let mut missing_on_server_ids = Vec::new();
+    let mut changes = Vec::new();
+
+    for chunk in local_ids.chunks(80) {
+        match fetch_my_desktop_tracks_by_ids(http, cloud_url, chunk).await {
+            Ok(val) => {
+                let mut found_in_chunk = HashSet::new();
+                if let Some(items) = val["items"].as_array() {
+                    let db_write_res = db
+                        .lock()
+                        .map_err(|_| "DB lock".to_string())
+                        .and_then(|guard| {
+                            guard.sync_published_statuses_from_server_items_with_account(
+                                items,
+                                Some(&verified_at),
+                                account_user_id,
+                            )
+                        });
+                    match db_write_res {
+                        Ok(batch_changes) => {
+                            changes.extend(batch_changes);
+                            for item in items {
+                                if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
+                                    found_in_chunk.insert(id.to_string());
+                                    synced_track_ids.push(id.to_string());
+                                }
+                            }
+                            for req_id in chunk {
+                                if !found_in_chunk.contains(req_id) {
+                                    missing_on_server_ids.push(req_id.clone());
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            failed_track_ids.extend(chunk.iter().cloned());
+                        }
+                    }
+                } else {
+                    for req_id in chunk {
+                        missing_on_server_ids.push(req_id.clone());
+                    }
+                }
+            }
+            Err(_) => {
+                failed_track_ids.extend(chunk.iter().cloned());
+            }
+        }
+    }
+
+    Ok(StatusSyncReport {
+        synced_track_ids,
+        failed_track_ids,
+        missing_on_server_ids,
+        changes,
+        verified_at,
+        account_user_id: account_user_id.map(String::from),
+    })
+}
+
+pub async fn fetch_my_desktop_tracks_by_ids(
+    http: &reqwest::Client,
+    cloud_url: &str,
+    track_ids: &[String],
+) -> Result<Value, String> {
+    let mut seen = HashSet::new();
+    let unique_ids: Vec<String> = track_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .collect();
+    if unique_ids.is_empty() {
+        return Ok(json!({ "items": [], "total": 0 }));
+    }
+
+    let base = cloud_url.trim_end_matches('/');
+    let mut merged: Vec<Value> = Vec::new();
+    for chunk in unique_ids.chunks(80) {
+        let csv = chunk.join(",");
+        let encoded: String = url::form_urlencoded::byte_serialize(csv.as_bytes()).collect();
+        let url = format!("{base}/api/v1/desktop/library/my-tracks?ids={encoded}");
+        let resp = authed_send(http, cloud_url, |token| http.get(&url).bearer_auth(token)).await?;
+        if !resp.status().is_success() {
+            return Err(format!("My tracks by IDs HTTP {}", resp.status().as_u16()));
+        }
+        let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+        if let Some(items) = body["items"].as_array() {
+            merged.extend(items.iter().cloned());
+        }
+    }
+    let total = merged.len();
+    Ok(json!({ "items": merged, "total": total }))
+}
+
 pub async fn download_authenticated_audio_to_temp(
     http: &reqwest::Client,
     cloud_url: &str,
@@ -465,15 +624,118 @@ pub async fn download_authenticated_audio_to_temp(
     Ok(out_path.to_string_lossy().to_string())
 }
 
+pub fn reconcile_completed_from_my_tracks_value(
+    db: &Mutex<StudioDb>,
+    take_id: &str,
+    cut_id: Option<&str>,
+    existing_tid: &str,
+    val: &Value,
+) -> Option<(String, String)> {
+    let items = val["items"].as_array()?;
+    let guard = db.lock().ok()?;
+    let _ = guard.sync_published_statuses_from_server_items(items);
+    let matched = items.iter().find(|item| item["id"].as_str() == Some(existing_tid))?;
+    let (eff_review, eff_vis) = if matched["rights_status"].as_str() == Some("revoked") {
+        ("revoked".to_string(), "project_private".to_string())
+    } else {
+        let rev = matched["review_status"].as_str().unwrap_or("pending_review").to_string();
+        let vis = matched["visibility"]
+            .as_str()
+            .unwrap_or(if rev == "approved" {
+                "social_library"
+            } else {
+                "project_private"
+            })
+            .to_string();
+        (rev, vis)
+    };
+    if let Some(cid) = cut_id {
+        let _ = guard.mark_cut_published(cid, existing_tid, &eff_review, &eff_vis);
+    } else {
+        let _ = guard.mark_take_published(take_id, existing_tid, &eff_review, &eff_vis);
+    }
+    Some((eff_review, eff_vis))
+}
+
+pub fn is_public_upload_blocked(provider_origin: &str, model_revision: &str) -> bool {
+    let origin = provider_origin.trim().to_ascii_lowercase();
+    let rev = model_revision.trim().to_ascii_lowercase();
+    origin.starts_with("demo:")
+        || origin.starts_with("private:")
+        || origin.starts_with("dsp:")
+        || origin.starts_with("import:")
+        || rev.ends_with("-demo")
+        || rev.contains("+dsp-synth")
+}
+
+pub struct PublishParams<'a> {
+    pub media_dir: &'a Path,
+    pub take_id: &'a str,
+    pub cut_id: Option<&'a str>,
+    pub target_visibility: &'a str,
+    pub attestations: &'a PublishAttestations,
+    pub expected_source_sha256: Option<&'a str>,
+    pub retry_queue_id: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StagedUploadMeta {
+    original_source_sha256: String,
+    audio_format: String,
+    has_preview: bool,
+}
+
+fn check_public_eligibility_chain(db: &StudioDb, take: &crate::db::TakeRecord) -> Result<(), String> {
+    let mut cur_opt = Some(take.clone());
+    for _ in 0..16 {
+        let Some(cur) = cur_opt else {
+            break;
+        };
+        if is_public_upload_blocked(&cur.provider_origin, &cur.model_revision) {
+            return Err(
+                "Demo, DSP-synthesized, or private-only tracks cannot be submitted to the public Social Library."
+                    .to_string(),
+            );
+        }
+        match db.get_provider(&cur.provider_id)? {
+            Some(p) if p.distribution_rights != "eligible_for_public_library" => {
+                return Err(
+                    "This track originates from a private-library-only provider and cannot be submitted publicly."
+                        .to_string(),
+                );
+            }
+            None if cur.provider_origin != "localiosound-cloud" => {
+                return Err(
+                    "The original provider for this track is missing; public submission is blocked."
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+        cur_opt = match cur.parent_take_id.as_deref() {
+            Some(pid) => db.get_take(pid)?,
+            None => None,
+        };
+    }
+    Ok(())
+}
+
 pub async fn publish_to_library(
     http: &reqwest::Client,
     cloud_url: &str,
     db: &Mutex<StudioDb>,
-    take_id: &str,
-    cut_id: Option<&str>,
-    target_visibility: &str,
-    attestations: &PublishAttestations,
+    params: PublishParams<'_>,
 ) -> Result<PublishResult, String> {
+    let PublishParams {
+        media_dir,
+        take_id,
+        cut_id,
+        target_visibility,
+        attestations,
+        expected_source_sha256,
+        retry_queue_id,
+    } = params;
+
     let (take, cut, custom_ff, custom_fp) = {
         let guard = db.lock().map_err(|_| "DB lock error".to_string())?;
         let t = guard.get_take(take_id)?.ok_or("Skladba nebyla nalezena.")?;
@@ -481,6 +743,16 @@ pub async fn publish_to_library(
             Some(cid) => Some(guard.get_cut(cid)?.ok_or("Social Cut nebyl nalezen.")?),
             None => None,
         };
+        // R1: Verify cut actually belongs to the specified parent take before reading any audio.
+        if let Some(ref cut_rec) = c {
+            if cut_rec.parent_take_id != t.id {
+                return Err("Social Cut does not belong to the specified take.".to_string());
+            }
+        }
+        // R3: Defense-in-depth rights check across provider config and parent chain.
+        if target_visibility == "social_library" {
+            check_public_eligibility_chain(&guard, &t)?;
+        }
         let ff = guard.get_setting("ffmpeg_path").ok().flatten();
         let fp = guard.get_setting("ffprobe_path").ok().flatten();
         (t, c, ff, fp)
@@ -505,72 +777,322 @@ pub async fn publish_to_library(
         ),
     };
 
-    // Transcode to compact FLAC master + Opus preview when FFmpeg is available
-    let tools = check_media_tools(custom_ff.as_deref(), custom_fp.as_deref());
-    let mut temp_files: Vec<PathBuf> = Vec::new();
-    let (bytes, audio_format, preview_bytes_opt) = if let Some(ff_bin) = tools.ffmpeg_path.as_deref() {
-        let tmp_dir = std::env::temp_dir().join(format!("ls_pub_{}", Uuid::new_v4()));
-        let _ = fs::create_dir_all(&tmp_dir);
-        let out_flac = tmp_dir.join("master.flac");
-        let out_opus = tmp_dir.join("preview.ogg");
-        match transcode_for_library_upload(
-            Path::new(ff_bin),
-            Path::new(&source_path),
-            &out_flac,
-            &out_opus,
-            &take.model_revision,
-            cut_id.unwrap_or(take_id),
-        ) {
-            Ok(()) => {
-                temp_files.push(tmp_dir);
-                let flac_b = fs::read(&out_flac).map_err(|e| e.to_string())?;
-                let opus_b = fs::read(&out_opus).ok();
-                (flac_b, "flac".to_string(), opus_b)
-            }
-            Err(_) => {
-                let raw = fs::read(Path::new(&source_path)).map_err(|e| format!("Nelze přečíst audio: {e}"))?;
-                let prepared = if orig_format == "wav" {
-                    ensure_wav_ai_act_metadata(&raw, &take.model_revision, &take.id)
-                } else {
-                    raw
-                };
-                (prepared, orig_format, None)
+    // R2: Content-bind attestations to the exact source file BEFORE transcoding, queue updates, or network calls.
+    let raw_source_sha = compute_file_sha256(Path::new(&source_path))?;
+    if let Some(expected_sha) = expected_source_sha256 {
+        if expected_sha != raw_source_sha {
+            return Err(
+                "Source audio file changed since rights were attested. Please re-confirm attestations in the Inspector."
+                    .to_string(),
+            );
+        }
+    }
+    let stored_db_sha = cut
+        .as_ref()
+        .map(|c| c.sha256.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| take.sha256.as_deref().filter(|s| !s.is_empty()));
+    if let Some(db_sha) = stored_db_sha {
+        if db_sha != raw_source_sha {
+            return Err(
+                "Source audio file on disk changed since it was recorded. Re-import or regenerate the audio and confirm rights again."
+                    .to_string(),
+            );
+        }
+    }
+
+    // Bonus: Compute peaksHex from original PCM/stored peaks rather than transcoded FLAC.
+    let raw_peaks_hex = cut
+        .as_ref()
+        .map(|c| c.peaks_hex.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| take.peaks_hex.clone().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| {
+            fs::read(Path::new(&source_path))
+                .ok()
+                .map(|raw| extract_wav_peaks_hex(&raw, DEFAULT_WAVEFORM_PEAK_BINS))
+                .unwrap_or_default()
+        });
+    // Cloud upload init enforces peaksHex length <= 256 hex chars (128 bytes).
+    let peaks_hex = if raw_peaks_hex.len() > 256 {
+        let bytes_len = raw_peaks_hex.len() / 2;
+        let mut out = String::with_capacity(256);
+        for i in 0..128 {
+            let src_idx = (i * bytes_len) / 128;
+            let pos = src_idx * 2;
+            if pos + 2 <= raw_peaks_hex.len() {
+                out.push_str(&raw_peaks_hex[pos..pos + 2]);
             }
         }
+        out
     } else {
-        let raw = fs::read(Path::new(&source_path)).map_err(|e| format!("Nelze přečíst audio soubor: {e}"))?;
-        let prepared = if orig_format == "wav" {
-            ensure_wav_ai_act_metadata(&raw, &take.model_revision, &take.id)
+        raw_peaks_hex
+    };
+
+    // R4: Persist transcoded master + Opus preview under deterministic staging dir so retries send identical checksums.
+    let stage_key = format!(
+        "{}_{}_{}",
+        cut_id.unwrap_or(take_id),
+        target_visibility,
+        &raw_source_sha[..16]
+    );
+    let staging_dir = media_dir.join("upload_staging").join(&stage_key);
+    let staged_master = staging_dir.join("master.bin");
+    let staged_preview = staging_dir.join("preview.ogg");
+    let staged_meta = staging_dir.join("meta.json");
+
+    let cached_stage: Option<(Vec<u8>, String, Option<Vec<u8>>)> = fs::read_to_string(&staged_meta)
+        .ok()
+        .and_then(|s| serde_json::from_str::<StagedUploadMeta>(&s).ok())
+        .filter(|m| m.original_source_sha256 == raw_source_sha)
+        .and_then(|m| {
+            let master_b = fs::read(&staged_master).ok()?;
+            let prev_b = if m.has_preview {
+                Some(fs::read(&staged_preview).ok()?)
+            } else {
+                None
+            };
+            Some((master_b, m.audio_format, prev_b))
+        });
+
+    let (bytes, audio_format, preview_bytes_opt) = if let Some(cached) = cached_stage {
+        cached
+    } else {
+        let _ = fs::create_dir_all(&staging_dir);
+        let tools = check_media_tools(custom_ff.as_deref(), custom_fp.as_deref());
+        let prepared = if let Some(ff_bin) = tools.ffmpeg_path.as_deref() {
+            let out_flac = staging_dir.join("master.flac");
+            let out_opus = staging_dir.join("preview.ogg");
+            match transcode_for_library_upload(
+                Path::new(ff_bin),
+                Path::new(&source_path),
+                &out_flac,
+                &out_opus,
+                &take.model_revision,
+                cut_id.unwrap_or(take_id),
+            ) {
+                Ok(()) => {
+                    let flac_b = fs::read(&out_flac).map_err(|e| e.to_string())?;
+                    let opus_b = fs::read(&out_opus).ok();
+                    let _ = fs::remove_file(&out_flac);
+                    (flac_b, "flac".to_string(), opus_b)
+                }
+                Err(_) => {
+                    let raw = fs::read(Path::new(&source_path)).map_err(|e| format!("Nelze přečíst audio: {e}"))?;
+                    let buf = if orig_format == "wav" {
+                        ensure_wav_ai_act_metadata(&raw, &take.model_revision, &take.id)
+                    } else {
+                        raw
+                    };
+                    (buf, orig_format, None)
+                }
+            }
         } else {
-            raw
+            let raw = fs::read(Path::new(&source_path)).map_err(|e| format!("Nelze přečíst audio soubor: {e}"))?;
+            let buf = if orig_format == "wav" {
+                ensure_wav_ai_act_metadata(&raw, &take.model_revision, &take.id)
+            } else {
+                raw
+            };
+            (buf, orig_format, None)
         };
-        (prepared, orig_format, None)
+        let _ = fs::write(&staged_master, &prepared.0);
+        if let Some(ref pb) = prepared.2 {
+            let _ = fs::write(&staged_preview, pb);
+        } else {
+            let _ = fs::remove_file(&staged_preview);
+        }
+        let meta = StagedUploadMeta {
+            original_source_sha256: raw_source_sha.clone(),
+            audio_format: prepared.1.clone(),
+            has_preview: prepared.2.is_some(),
+        };
+        if let Ok(js) = serde_json::to_string(&meta) {
+            let _ = fs::write(&staged_meta, js);
+        }
+        prepared
     };
 
     let sha256 = compute_bytes_sha256(&bytes);
     let preview_sha = preview_bytes_opt.as_ref().map(|b| compute_bytes_sha256(b));
-    let peaks_hex = extract_wav_peaks_hex(&bytes, 64);
-    let idempotency_key = format!("desk_{}_{}", cut_id.unwrap_or(take_id), &sha256[..16]);
+    let idempotency_key = format!(
+        "desk_{}_{}_{}",
+        cut_id.unwrap_or(take_id),
+        target_visibility,
+        &sha256[..16]
+    );
     let now = Utc::now().to_rfc3339();
-    let queue_id = format!("uq_{}", Uuid::new_v4());
-
-    {
-        let guard = db.lock().map_err(|_| "DB lock error".to_string())?;
-        guard.upsert_upload_queue(&UploadQueueRecord {
-            id: queue_id.clone(),
-            take_id: take_id.to_string(),
-            cut_id: cut_id.map(|s| s.to_string()),
-            target_visibility: target_visibility.to_string(),
-            idempotency_key: idempotency_key.clone(),
-            status: "uploading".to_string(),
-            error_message: None,
-            upload_id: None,
-            track_id: None,
-            attempts: 1,
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        })?;
+    struct CompletedReplayInfo {
+        track_id: String,
+        stored_review: String,
+        stored_visibility: String,
     }
+    let (queue_id, attempt_num, created_at, completed_replay) = {
+        let guard = db.lock().map_err(|_| "DB lock error".to_string())?;
+        let existing = guard.get_upload_queue_by_idempotency(&idempotency_key)?;
+        if let Some(ref ex) = existing {
+            if ex.status == "completed" {
+                if let Some(ref existing_tid) = ex.track_id {
+                    let stored_review = cut
+                        .as_ref()
+                        .and_then(|c| c.review_status.clone())
+                        .or_else(|| take.review_status.clone())
+                        .unwrap_or_else(|| {
+                            if ex.target_visibility == "social_library" {
+                                "pending_review".to_string()
+                            } else {
+                                "approved".to_string()
+                            }
+                        });
+                    let stored_visibility = cut
+                        .as_ref()
+                        .and_then(|c| c.published_visibility.clone())
+                        .or_else(|| take.published_visibility.clone())
+                        .unwrap_or_else(|| {
+                            if stored_review == "approved" {
+                                ex.target_visibility.clone()
+                            } else {
+                                "project_private".to_string()
+                            }
+                        });
+                    (
+                        ex.id.clone(),
+                        ex.attempts,
+                        ex.created_at.clone(),
+                        Some(CompletedReplayInfo {
+                            track_id: existing_tid.clone(),
+                            stored_review,
+                            stored_visibility,
+                        }),
+                    )
+                } else {
+                    let qid = ex.id.clone();
+                    let att = ex.attempts + 1;
+                    let cat = ex.created_at.clone();
+                    guard.upsert_upload_queue(&UploadQueueRecord {
+                        id: qid.clone(),
+                        take_id: take_id.to_string(),
+                        cut_id: cut_id.map(|s| s.to_string()),
+                        target_visibility: target_visibility.to_string(),
+                        idempotency_key: idempotency_key.clone(),
+                        status: "uploading".to_string(),
+                        error_message: None,
+                        upload_id: None,
+                        track_id: None,
+                        attempts: att,
+                        attest_ai_generated: Some(attestations.attest_ai_generated),
+                        attest_no_third_party_copyright: Some(attestations.attest_no_third_party_copyright),
+                        attest_license_grant: Some(attestations.attest_license_grant),
+                        source_sha256: Some(sha256.clone()),
+                        original_source_sha256: Some(raw_source_sha.clone()),
+                        created_at: cat.clone(),
+                        updated_at: now.clone(),
+                    })?;
+                    (qid, att, cat, None)
+                }
+            } else {
+                let qid = ex.id.clone();
+                let att = ex.attempts + 1;
+                let cat = ex.created_at.clone();
+                guard.upsert_upload_queue(&UploadQueueRecord {
+                    id: qid.clone(),
+                    take_id: take_id.to_string(),
+                    cut_id: cut_id.map(|s| s.to_string()),
+                    target_visibility: target_visibility.to_string(),
+                    idempotency_key: idempotency_key.clone(),
+                    status: "uploading".to_string(),
+                    error_message: None,
+                    upload_id: None,
+                    track_id: None,
+                    attempts: att,
+                    attest_ai_generated: Some(attestations.attest_ai_generated),
+                    attest_no_third_party_copyright: Some(attestations.attest_no_third_party_copyright),
+                    attest_license_grant: Some(attestations.attest_license_grant),
+                    source_sha256: Some(sha256.clone()),
+                    original_source_sha256: Some(raw_source_sha.clone()),
+                    created_at: cat.clone(),
+                    updated_at: now.clone(),
+                })?;
+                (qid, att, cat, None)
+            }
+        } else {
+            let qid = retry_queue_id
+                .map(String::from)
+                .unwrap_or_else(|| format!("uq_{}", Uuid::new_v4()));
+            let att = 1;
+            let cat = now.clone();
+            guard.upsert_upload_queue(&UploadQueueRecord {
+                id: qid.clone(),
+                take_id: take_id.to_string(),
+                cut_id: cut_id.map(|s| s.to_string()),
+                target_visibility: target_visibility.to_string(),
+                idempotency_key: idempotency_key.clone(),
+                status: "uploading".to_string(),
+                error_message: None,
+                upload_id: None,
+                track_id: None,
+                attempts: att,
+                attest_ai_generated: Some(attestations.attest_ai_generated),
+                attest_no_third_party_copyright: Some(attestations.attest_no_third_party_copyright),
+                attest_license_grant: Some(attestations.attest_license_grant),
+                source_sha256: Some(sha256.clone()),
+                original_source_sha256: Some(raw_source_sha.clone()),
+                created_at: cat.clone(),
+                updated_at: now.clone(),
+            })?;
+            (qid, att, cat, None)
+        }
+    };
+
+    if let Some(info) = completed_replay {
+        let _ = fs::remove_dir_all(&staging_dir);
+        if let Ok(val) =
+            fetch_my_desktop_tracks_by_ids(http, cloud_url, std::slice::from_ref(&info.track_id)).await
+        {
+            if let Some((server_review, server_vis)) =
+                reconcile_completed_from_my_tracks_value(db, take_id, cut_id, &info.track_id, &val)
+            {
+                return Ok(PublishResult {
+                    track_id: info.track_id,
+                    review_status: server_review,
+                    visibility: server_vis,
+                    contributor_trust: Value::Null,
+                    status_verified: true,
+                });
+            }
+        }
+        return Ok(PublishResult {
+            track_id: info.track_id,
+            review_status: info.stored_review,
+            visibility: info.stored_visibility,
+            contributor_trust: Value::Null,
+            status_verified: false,
+        });
+    }
+
+    let record_failure = |err_msg: &str, upload_id_opt: Option<String>| {
+        if let Ok(guard) = db.lock() {
+            let _ = guard.upsert_upload_queue(&UploadQueueRecord {
+                id: queue_id.clone(),
+                take_id: take_id.to_string(),
+                cut_id: cut_id.map(|s| s.to_string()),
+                target_visibility: target_visibility.to_string(),
+                idempotency_key: idempotency_key.clone(),
+                status: "failed".to_string(),
+                error_message: Some(err_msg.to_string()),
+                upload_id: upload_id_opt,
+                track_id: None,
+                attempts: attempt_num,
+                attest_ai_generated: Some(attestations.attest_ai_generated),
+                attest_no_third_party_copyright: Some(attestations.attest_no_third_party_copyright),
+                attest_license_grant: Some(attestations.attest_license_grant),
+                source_sha256: Some(sha256.clone()),
+                original_source_sha256: Some(raw_source_sha.clone()),
+                created_at: created_at.clone(),
+                updated_at: Utc::now().to_rfc3339(),
+            });
+        }
+    };
 
     let base = cloud_url.trim_end_matches('/');
     let init_payload = json!({
@@ -585,6 +1107,7 @@ pub async fn publish_to_library(
         "vocalLanguage": take.vocal_language,
         "voiceoverSafe": take.voiceover_safe,
         "parentTrackId": parent_track_id,
+        "revisionOfTrackId": if cut.is_none() { take.revision_of_track_id.clone() } else { None },
         "providerOrigin": take.provider_origin,
         "modelRevision": take.model_revision,
         "audioFormat": audio_format,
@@ -599,101 +1122,234 @@ pub async fn publish_to_library(
         "attestLicenseGrant": attestations.attest_license_grant,
     });
 
-    let init_resp = authed_send(http, cloud_url, |token| {
+    let init_resp = match authed_send(http, cloud_url, |token| {
         http.post(format!("{base}/api/v1/desktop/uploads/init"))
             .bearer_auth(token)
             .header("Idempotency-Key", &idempotency_key)
             .json(&init_payload)
     })
-    .await?;
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            record_failure(&e, None);
+            return Err(e);
+        }
+    };
 
     if !init_resp.status().is_success() {
+        let status_code = init_resp.status().as_u16();
         let err_txt = init_resp.text().await.unwrap_or_default();
-        for dir in temp_files {
-            let _ = fs::remove_dir_all(dir);
+        // R4: Recover gracefully if server already committed this exact idempotent session.
+        if status_code == 409 {
+            if let Ok(v) = serde_json::from_str::<Value>(&err_txt) {
+                if v["error"].as_str() == Some("already_committed") {
+                    if let Some(tid) = v["trackId"].as_str().filter(|s| !s.is_empty()) {
+                        let rev_status = v["reviewStatus"].as_str().unwrap_or("approved").to_string();
+                        let vis = v["visibility"].as_str().unwrap_or(target_visibility).to_string();
+                        if let Ok(guard) = db.lock() {
+                            if let Some(cid) = cut_id {
+                                let _ = guard.mark_cut_published(cid, tid, &rev_status, &vis);
+                            } else {
+                                let _ = guard.mark_take_published(take_id, tid, &rev_status, &vis);
+                            }
+                            let _ = guard.upsert_upload_queue(&UploadQueueRecord {
+                                id: queue_id,
+                                take_id: take_id.to_string(),
+                                cut_id: cut_id.map(|s| s.to_string()),
+                                target_visibility: target_visibility.to_string(),
+                                idempotency_key,
+                                status: "completed".to_string(),
+                                error_message: None,
+                                upload_id: None,
+                                track_id: Some(tid.to_string()),
+                                attempts: attempt_num,
+                                attest_ai_generated: Some(attestations.attest_ai_generated),
+                                attest_no_third_party_copyright: Some(attestations.attest_no_third_party_copyright),
+                                attest_license_grant: Some(attestations.attest_license_grant),
+                                source_sha256: Some(sha256),
+                                original_source_sha256: Some(raw_source_sha),
+                                created_at,
+                                updated_at: Utc::now().to_rfc3339(),
+                            });
+                        }
+                        let _ = fs::remove_dir_all(&staging_dir);
+                        return Ok(PublishResult {
+                            track_id: tid.to_string(),
+                            review_status: rev_status,
+                            visibility: vis,
+                            contributor_trust: Value::Null,
+                            status_verified: true,
+                        });
+                    }
+                }
+            }
         }
+        let msg = format!("Upload init rejected: {err_txt}");
+        record_failure(&msg, None);
+        return Err(msg);
+    }
+
+    let init_data: Value = match init_resp.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("Invalid upload init JSON: {e}");
+            record_failure(&msg, None);
+            return Err(msg);
+        }
+    };
+    if init_data["promoted"].as_bool() == Some(true) {
+        let track_id = init_data["track"]["id"]
+            .as_str()
+            .or_else(|| init_data["trackId"].as_str())
+            .unwrap_or("")
+            .to_string();
+        if track_id.is_empty() {
+            let msg = "Promoted track response is missing trackId.".to_string();
+            record_failure(&msg, None);
+            return Err(msg);
+        }
+        let review_status = init_data["review_status"]
+            .as_str()
+            .or_else(|| init_data["reviewStatus"].as_str())
+            .unwrap_or("pending_review")
+            .to_string();
+        let visibility = init_data["track"]["visibility"]
+            .as_str()
+            .or_else(|| init_data["visibility"].as_str())
+            .unwrap_or(if review_status == "approved" {
+                target_visibility
+            } else {
+                "project_private"
+            })
+            .to_string();
         if let Ok(guard) = db.lock() {
+            if let Some(cid) = cut_id {
+                let _ = guard.mark_cut_published(cid, &track_id, &review_status, &visibility);
+            } else {
+                let _ = guard.mark_take_published(take_id, &track_id, &review_status, &visibility);
+            }
             let _ = guard.upsert_upload_queue(&UploadQueueRecord {
                 id: queue_id,
                 take_id: take_id.to_string(),
                 cut_id: cut_id.map(|s| s.to_string()),
                 target_visibility: target_visibility.to_string(),
                 idempotency_key,
-                status: "failed".to_string(),
-                error_message: Some(err_txt.clone()),
+                status: "completed".to_string(),
+                error_message: None,
                 upload_id: None,
-                track_id: None,
-                attempts: 1,
-                created_at: now,
+                track_id: Some(track_id.clone()),
+                attempts: attempt_num,
+                attest_ai_generated: Some(attestations.attest_ai_generated),
+                attest_no_third_party_copyright: Some(attestations.attest_no_third_party_copyright),
+                attest_license_grant: Some(attestations.attest_license_grant),
+                source_sha256: Some(sha256),
+                original_source_sha256: Some(raw_source_sha),
+                created_at,
                 updated_at: Utc::now().to_rfc3339(),
             });
         }
-        return Err(format!("Upload init rejected: {err_txt}"));
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Ok(PublishResult {
+            track_id,
+            review_status,
+            visibility,
+            contributor_trust: init_data["contributorTrust"].clone(),
+            status_verified: true,
+        });
     }
-
-    let init_data: Value = init_resp.json().await.map_err(|e| e.to_string())?;
-    let upload_id = init_data["uploadId"].as_str().ok_or("Missing uploadId")?.to_string();
-    let master_url = init_data["masterUploadUrl"].as_str().ok_or("Missing masterUploadUrl")?;
+    let Some(upload_id) = init_data["uploadId"].as_str().map(|s| s.to_string()) else {
+        record_failure("Missing uploadId", None);
+        return Err("Missing uploadId".to_string());
+    };
+    let Some(master_url) = init_data["masterUploadUrl"].as_str() else {
+        record_failure("Missing masterUploadUrl", Some(upload_id));
+        return Err("Missing masterUploadUrl".to_string());
+    };
     let mime = if audio_format == "flac" { "audio/flac" } else { "audio/wav" };
 
-    let bin_resp = authed_send(http, cloud_url, |token| {
+    let bin_resp = match authed_send(http, cloud_url, |token| {
         http.put(format!("{base}{master_url}"))
             .bearer_auth(token)
             .header("Content-Type", mime)
             .header("Content-Length", bytes.len().to_string())
             .body(bytes.clone())
     })
-    .await?;
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            record_failure(&e, Some(upload_id));
+            return Err(e);
+        }
+    };
     if !bin_resp.status().is_success() {
         let err_txt = bin_resp.text().await.unwrap_or_default();
-        for dir in temp_files {
-            let _ = fs::remove_dir_all(dir);
-        }
-        return Err(format!("Binary upload rejected: {err_txt}"));
+        let msg = format!("Binary upload rejected: {err_txt}");
+        record_failure(&msg, Some(upload_id));
+        return Err(msg);
     }
 
     if let (Some(preview_bytes), Some(preview_url)) = (preview_bytes_opt, init_data["previewUploadUrl"].as_str()) {
-        let p_resp = authed_send(http, cloud_url, |token| {
+        let p_resp = match authed_send(http, cloud_url, |token| {
             http.put(format!("{base}{preview_url}"))
                 .bearer_auth(token)
                 .header("Content-Type", "audio/ogg")
                 .header("Content-Length", preview_bytes.len().to_string())
                 .body(preview_bytes.clone())
         })
-        .await?;
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                record_failure(&e, Some(upload_id));
+                return Err(e);
+            }
+        };
         if !p_resp.status().is_success() {
             let err_txt = p_resp.text().await.unwrap_or_default();
-            for dir in temp_files {
-                let _ = fs::remove_dir_all(dir);
-            }
-            return Err(format!("Preview upload rejected: {err_txt}"));
+            let msg = format!("Preview upload rejected: {err_txt}");
+            record_failure(&msg, Some(upload_id));
+            return Err(msg);
         }
     }
 
-    for dir in temp_files {
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    let commit_resp = authed_send(http, cloud_url, |token| {
+    let commit_resp = match authed_send(http, cloud_url, |token| {
         http.post(format!("{base}/api/v1/desktop/uploads/{upload_id}/commit"))
             .bearer_auth(token)
     })
-    .await?;
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            record_failure(&e, Some(upload_id));
+            return Err(e);
+        }
+    };
     if !commit_resp.status().is_success() {
         let err_txt = commit_resp.text().await.unwrap_or_default();
-        return Err(format!("Upload commit rejected: {err_txt}"));
+        let msg = format!("Upload commit rejected: {err_txt}");
+        record_failure(&msg, Some(upload_id));
+        return Err(msg);
     }
 
-    let commit_data: Value = commit_resp.json().await.map_err(|e| e.to_string())?;
+    let commit_data: Value = match commit_resp.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("Invalid upload commit JSON: {e}");
+            record_failure(&msg, Some(upload_id));
+            return Err(msg);
+        }
+    };
     let track_id = commit_data["track"]["id"].as_str().unwrap_or("").to_string();
     let review_status = commit_data["review_status"].as_str().unwrap_or("approved").to_string();
     let visibility = commit_data["track"]["visibility"].as_str().unwrap_or(target_visibility).to_string();
 
     if let Ok(guard) = db.lock() {
         if let Some(cid) = cut_id {
-            let _ = guard.mark_cut_published(cid, &track_id, &review_status);
+            let _ = guard.mark_cut_published(cid, &track_id, &review_status, &visibility);
         } else {
-            let _ = guard.mark_take_published(take_id, &track_id, &review_status);
+            let _ = guard.mark_take_published(take_id, &track_id, &review_status, &visibility);
         }
         let _ = guard.upsert_upload_queue(&UploadQueueRecord {
             id: queue_id,
@@ -705,18 +1361,80 @@ pub async fn publish_to_library(
             error_message: None,
             upload_id: Some(upload_id),
             track_id: Some(track_id.clone()),
-            attempts: 1,
-            created_at: now,
+            attempts: attempt_num,
+            attest_ai_generated: Some(attestations.attest_ai_generated),
+            attest_no_third_party_copyright: Some(attestations.attest_no_third_party_copyright),
+            attest_license_grant: Some(attestations.attest_license_grant),
+            source_sha256: Some(sha256),
+            original_source_sha256: Some(raw_source_sha),
+            created_at,
             updated_at: Utc::now().to_rfc3339(),
         });
     }
+    let _ = fs::remove_dir_all(&staging_dir);
 
     Ok(PublishResult {
         track_id,
         review_status,
         visibility,
         contributor_trust: commit_data["contributorTrust"].clone(),
+        status_verified: true,
     })
+}
+
+pub fn cleanup_staging_for_targets(media_dir: &Path, target_ids: &[String]) {
+    if target_ids.is_empty() {
+        return;
+    }
+    let staging_root = media_dir.join("upload_staging");
+    let Ok(entries) = fs::read_dir(&staging_root) else {
+        return;
+    };
+    let prefixes: Vec<String> = target_ids
+        .iter()
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("{id}_"))
+        .collect();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if prefixes.iter().any(|p| name.starts_with(p)) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+pub fn prune_orphaned_upload_staging(media_dir: &Path, db: &StudioDb) {
+    let staging_root = media_dir.join("upload_staging");
+    let Ok(entries) = fs::read_dir(&staging_root) else {
+        return;
+    };
+    let Ok(queue) = db.list_upload_queue() else {
+        return;
+    };
+    let mut active_exact: HashSet<String> = HashSet::new();
+    let mut active_prefixes: Vec<String> = Vec::new();
+    for q in queue {
+        if q.status == "completed" {
+            continue;
+        }
+        let target = q.cut_id.as_deref().unwrap_or(&q.take_id);
+        if let Some(orig_sha) = q.original_source_sha256.as_deref().filter(|s| s.len() >= 16) {
+            active_exact.insert(format!("{}_{}_{}", target, q.target_visibility, &orig_sha[..16]));
+        } else {
+            active_prefixes.push(format!("{}_{}_", target, q.target_visibility));
+        }
+    }
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let keep = active_exact.contains(&name) || active_prefixes.iter().any(|p| name.starts_with(p));
+        if !keep {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
 }
 
 pub async fn fetch_cloud_library(
@@ -726,6 +1444,7 @@ pub async fn fetch_cloud_library(
     vocal: Option<&str>,
     duration_bucket: Option<&str>,
     q: Option<&str>,
+    cursor: Option<&str>,
 ) -> Result<Value, String> {
     let mut url = url::Url::parse(&format!("{}/api/v1/library/tracks", cloud_url.trim_end_matches('/')))
         .map_err(|e| e.to_string())?;
@@ -744,6 +1463,9 @@ pub async fn fetch_cloud_library(
         if let Some(query) = q.filter(|s| !s.trim().is_empty()) {
             qp.append_pair("q", query.trim());
         }
+        if let Some(c) = cursor.filter(|s| !s.trim().is_empty()) {
+            qp.append_pair("cursor", c.trim());
+        }
     }
     let resp = http.get(url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
@@ -757,6 +1479,18 @@ pub async fn fetch_curator_queue(http: &reqwest::Client, cloud_url: &str) -> Res
     let resp = authed_send(http, cloud_url, |token| http.get(&url).bearer_auth(token)).await?;
     if !resp.status().is_success() {
         return Err(format!("Curator queue HTTP {}", resp.status().as_u16()));
+    }
+    resp.json().await.map_err(|e| e.to_string())
+}
+
+pub async fn fetch_curator_recent_tracks(
+    http: &reqwest::Client,
+    cloud_url: &str,
+) -> Result<Value, String> {
+    let url = format!("{}/api/v1/desktop/curator/tracks/recent", cloud_url.trim_end_matches('/'));
+    let resp = authed_send(http, cloud_url, |token| http.get(&url).bearer_auth(token)).await?;
+    if !resp.status().is_success() {
+        return Err(format!("Curator recent tracks HTTP {}", resp.status().as_u16()));
     }
     resp.json().await.map_err(|e| e.to_string())
 }
@@ -885,8 +1619,199 @@ mod tests {
 
         task.await.unwrap();
         let outcome = recorded.lock().unwrap().clone().expect("callback should have fired");
-        assert_eq!(outcome.0, false);
+        assert!(!outcome.0);
         assert!(outcome.1.unwrap_or_default().contains("Invalid callback state"));
+    }
+
+    #[test]
+    fn blocks_demo_dsp_and_private_origins_from_public_library() {
+        assert!(is_public_upload_blocked("demo:local-synth", "ace-step"));
+        assert!(is_public_upload_blocked("local:acestep-mps", "ace-step-1.5-demo"));
+        assert!(is_public_upload_blocked("dsp:local-synth", "ace-step+dsp-synth"));
+        assert!(is_public_upload_blocked("private:local:acestep-mps", "ace-step"));
+        assert!(is_public_upload_blocked("import:local-file", "import-wav"));
+        assert!(is_public_upload_blocked("import:mixed-source", "multitrack-mix"));
+        assert!(!is_public_upload_blocked("local:acestep-mps", "ace-step-1.5-xl-turbo"));
+    }
+
+    #[tokio::test]
+    async fn publish_blocks_mismatched_cut_changed_source_and_legacy_private() {
+        let dir = std::env::temp_dir().join(format!("ls_sync_reg_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Mutex::new(StudioDb::open_in_memory().unwrap());
+        let http = reqwest::Client::new();
+        let now = Utc::now().to_rfc3339();
+
+        let wav_a = dir.join("a.wav");
+        fs::write(&wav_a, b"RIFF\x24\x00\x00\x00WAVEfmt test-a").unwrap();
+        let cut_a = dir.join("cut_a.wav");
+        fs::write(&cut_a, b"RIFF\x24\x00\x00\x00WAVEfmt cut-a").unwrap();
+        let cut_sha = compute_file_sha256(&cut_a).unwrap();
+
+        {
+            let guard = db.lock().unwrap();
+            let sess = guard.create_session("S", "", Some("prov_local_acestep")).unwrap();
+            let mk_take = |id: &str, prov: &str| crate::db::TakeRecord {
+                id: id.to_string(),
+                session_id: sess.id.clone(),
+                parent_take_id: None,
+                title_en: id.to_string(),
+                title_cs: id.to_string(),
+                prompt: "p".to_string(),
+                lyrics: None,
+                genre: "cinematic".to_string(),
+                mood: "warm".to_string(),
+                tags: vec![],
+                bpm: 100,
+                duration_sec: 8,
+                requested_duration_sec: Some(8),
+                duration_bucket: "short_15".to_string(),
+                vocal_mode: "instrumental".to_string(),
+                vocal_language: "en".to_string(),
+                voiceover_safe: true,
+                seed: 1,
+                provider_id: prov.to_string(),
+                provider_origin: "local:acestep-mps".to_string(),
+                model_revision: "ace-step".to_string(),
+                status: "ready".to_string(),
+                progress_pct: 100,
+                phase: "ready".to_string(),
+                error_message: None,
+                external_job_id: None,
+                file_path: Some(wav_a.to_string_lossy().to_string()),
+                audio_format: "wav".to_string(),
+                file_bytes: 24,
+                sha256: None,
+                peaks_hex: None,
+                qa_json: None,
+                approved: false,
+                published_track_id: None,
+                review_status: None,
+                published_visibility: None,
+                review_note: None,
+                reviewed_at: None,
+                verified_at: None,
+                verified_account_id: None,
+                deleted_at: None,
+                style_match_json: None,
+                take_role: "main".to_string(),
+                branch_name: None,
+                user_notes: None,
+                rating: None,
+                color_label: None,
+                revision_of_track_id: None,
+                original_file_path: None,
+                source_origin_kind: "generated".to_string(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            guard.insert_take(&mk_take("take_a", "prov_local_acestep")).unwrap();
+            guard.insert_take(&mk_take("take_b", "prov_local_acestep")).unwrap();
+            guard.insert_cut(&crate::db::TakeCutRecord {
+                id: "cut_a".to_string(),
+                parent_take_id: "take_a".to_string(),
+                label: "Cut A".to_string(),
+                start_sec: 0.0,
+                duration_sec: 5,
+                duration_bucket: "short_15".to_string(),
+                fade_in_sec: 0.1,
+                fade_out_sec: 0.1,
+                file_path: cut_a.to_string_lossy().to_string(),
+                file_bytes: 24,
+                sha256: cut_sha.clone(),
+                peaks_hex: String::new(),
+                published_track_id: None,
+                review_status: None,
+                published_visibility: None,
+                review_note: None,
+                reviewed_at: None,
+                verified_at: None,
+                verified_account_id: None,
+                deleted_at: None,
+                created_at: now.clone(),
+            }).unwrap();
+
+            // Legacy private provider with unprefixed take origin
+            guard.save_provider(&crate::db::ProviderConfigRecord {
+                id: "prov_legacy_priv".to_string(),
+                kind: crate::providers::types::ProviderKind::LocalAcestep,
+                name: "Legacy Private".to_string(),
+                enabled: true,
+                is_default: false,
+                base_url: Some("http://127.0.0.1:8000".to_string()),
+                model_id: Some("ace-step".to_string()),
+                endpoint_id: None,
+                distribution_rights: "private_library_only".to_string(),
+                allowed_host: Some("127.0.0.1".to_string()),
+                config_json: "{}".to_string(),
+                capabilities: crate::providers::types::default_capabilities(&crate::providers::types::ProviderKind::LocalAcestep),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            }).unwrap();
+            guard.insert_take(&mk_take("take_legacy_priv", "prov_legacy_priv")).unwrap();
+        }
+
+        let att = PublishAttestations {
+            attest_ai_generated: true,
+            attest_no_third_party_copyright: true,
+            attest_license_grant: true,
+        };
+
+        // R1: take_b paired with cut_a (belongs to take_a) -> rejected immediately
+        let r1 = publish_to_library(
+            &http,
+            "http://127.0.0.1:9",
+            &db,
+            PublishParams {
+                media_dir: &dir,
+                take_id: "take_b",
+                cut_id: Some("cut_a"),
+                target_visibility: "social_library",
+                attestations: &att,
+                expected_source_sha256: None,
+                retry_queue_id: None,
+            },
+        )
+        .await;
+        assert!(r1.unwrap_err().contains("does not belong"));
+
+        // R2: expected_source_sha256 mismatch -> rejected before queue/network
+        let r2 = publish_to_library(
+            &http,
+            "http://127.0.0.1:9",
+            &db,
+            PublishParams {
+                media_dir: &dir,
+                take_id: "take_a",
+                cut_id: Some("cut_a"),
+                target_visibility: "social_library",
+                attestations: &att,
+                expected_source_sha256: Some("0000000000000000000000000000000000000000000000000000000000000000"),
+                retry_queue_id: None,
+            },
+        )
+        .await;
+        assert!(r2.unwrap_err().contains("changed since rights were attested"));
+
+        // R3: unprefixed take from private_library_only provider -> blocked at runtime too
+        let r3 = publish_to_library(
+            &http,
+            "http://127.0.0.1:9",
+            &db,
+            PublishParams {
+                media_dir: &dir,
+                take_id: "take_legacy_priv",
+                cut_id: None,
+                target_visibility: "social_library",
+                attestations: &att,
+                expected_source_sha256: None,
+                retry_queue_id: None,
+            },
+        )
+        .await;
+        assert!(r3.unwrap_err().contains("private-library-only"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -898,5 +1823,492 @@ mod tests {
         assert!(validate_browser_url("javascript:alert(1)").is_err());
         assert!(validate_browser_url("https://localiosound.com/\"&calc.exe").is_err());
         assert!(validate_browser_url("https://localiosound.com/\ncalc").is_err());
+    }
+
+    #[tokio::test]
+    async fn publish_blocks_disk_tampering_even_without_expected_sha() {
+        let dir = std::env::temp_dir().join(format!("ls_sync_tamper_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Mutex::new(StudioDb::open_in_memory().unwrap());
+        let http = reqwest::Client::new();
+        let now = Utc::now().to_rfc3339();
+
+        let cut_file = dir.join("cut_tamper.wav");
+        fs::write(&cut_file, b"RIFF\x24\x00\x00\x00WAVEfmt original-cut-15s").unwrap();
+        let orig_sha = compute_file_sha256(&cut_file).unwrap();
+
+        {
+            let guard = db.lock().unwrap();
+            let sess = guard.create_session("S", "", Some("prov_local_acestep")).unwrap();
+            guard.insert_take(&crate::db::TakeRecord {
+                id: "take_t".to_string(),
+                session_id: sess.id.clone(),
+                parent_take_id: None,
+                title_en: "T".to_string(),
+                title_cs: "T".to_string(),
+                prompt: "p".to_string(),
+                lyrics: None,
+                genre: "cinematic".to_string(),
+                mood: "warm".to_string(),
+                tags: vec![],
+                bpm: 100,
+                duration_sec: 15,
+                requested_duration_sec: Some(15),
+                duration_bucket: "short_15".to_string(),
+                vocal_mode: "instrumental".to_string(),
+                vocal_language: "en".to_string(),
+                voiceover_safe: true,
+                seed: 1,
+                provider_id: "prov_local_acestep".to_string(),
+                provider_origin: "local:acestep-mps".to_string(),
+                model_revision: "ace-step".to_string(),
+                status: "ready".to_string(),
+                progress_pct: 100,
+                phase: "ready".to_string(),
+                error_message: None,
+                external_job_id: None,
+                file_path: Some(cut_file.to_string_lossy().to_string()),
+                audio_format: "wav".to_string(),
+                file_bytes: 32,
+                sha256: Some(orig_sha.clone()),
+                peaks_hex: None,
+                qa_json: None,
+                approved: false,
+                published_track_id: None,
+                review_status: None,
+                published_visibility: None,
+                review_note: None,
+                reviewed_at: None,
+                verified_at: None,
+                verified_account_id: None,
+                deleted_at: None,
+                style_match_json: None,
+                take_role: "main".to_string(),
+                branch_name: None,
+                user_notes: None,
+                rating: None,
+                color_label: None,
+                revision_of_track_id: None,
+                original_file_path: None,
+                source_origin_kind: "generated".to_string(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            }).unwrap();
+            guard.insert_cut(&crate::db::TakeCutRecord {
+                id: "cut_t".to_string(),
+                parent_take_id: "take_t".to_string(),
+                label: "Cut T".to_string(),
+                start_sec: 0.0,
+                duration_sec: 15,
+                duration_bucket: "short_15".to_string(),
+                fade_in_sec: 0.1,
+                fade_out_sec: 0.1,
+                file_path: cut_file.to_string_lossy().to_string(),
+                file_bytes: 32,
+                sha256: orig_sha.clone(),
+                peaks_hex: String::new(),
+                published_track_id: None,
+                review_status: None,
+                published_visibility: None,
+                review_note: None,
+                reviewed_at: None,
+                verified_at: None,
+                verified_account_id: None,
+                deleted_at: None,
+                created_at: now,
+            }).unwrap();
+        }
+
+        // Overwrite file on disk after recording DB checksum
+        fs::write(&cut_file, b"RIFF\x24\x00\x00\x00WAVEfmt replaced-cut-8s").unwrap();
+
+        let att = PublishAttestations {
+            attest_ai_generated: true,
+            attest_no_third_party_copyright: true,
+            attest_license_grant: true,
+        };
+        // Both first and second direct IPC calls with expected_source_sha256: None must be blocked
+        for _ in 0..2 {
+            let err = publish_to_library(
+                &http,
+                "http://127.0.0.1:9",
+                &db,
+                PublishParams {
+                    media_dir: &dir,
+                    take_id: "take_t",
+                    cut_id: Some("cut_t"),
+                    target_visibility: "social_library",
+                    attestations: &att,
+                    expected_source_sha256: None,
+                    retry_queue_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("changed since it was recorded"));
+        }
+        assert!(db.lock().unwrap().list_upload_queue().unwrap().is_empty());
+        assert!(!dir.join("upload_staging").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staging_cleanup_and_orphan_prune_preserve_active_uploads() {
+        let dir = std::env::temp_dir().join(format!("ls_sync_stage_{}", Uuid::new_v4()));
+        let staging = dir.join("upload_staging");
+        let cut_dir = staging.join("cut_1_social_library_0123456789abcdef");
+        let take_dir = staging.join("take_1_project_private_0123456789abcdef");
+        let keep_dir = staging.join("take_keep_social_library_abcdef0123456789");
+        let orphan_dir = staging.join("take_orphan_social_library_1111111111111111");
+        for d in [&cut_dir, &take_dir, &keep_dir, &orphan_dir] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("master.bin"), b"audio").unwrap();
+        }
+
+        cleanup_staging_for_targets(&dir, &["cut_1".to_string(), "take_1".to_string()]);
+        assert!(!cut_dir.exists());
+        assert!(!take_dir.exists());
+        assert!(keep_dir.exists());
+        assert!(orphan_dir.exists());
+
+        let db = StudioDb::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let sess = db.create_session("S", "", Some("prov_local_acestep")).unwrap();
+        db.insert_take(&crate::db::TakeRecord {
+            id: "take_keep".to_string(),
+            session_id: sess.id,
+            parent_take_id: None,
+            title_en: "K".to_string(),
+            title_cs: "K".to_string(),
+            prompt: "p".to_string(),
+            lyrics: None,
+            genre: "cinematic".to_string(),
+            mood: "warm".to_string(),
+            tags: vec![],
+            bpm: 100,
+            duration_sec: 15,
+            requested_duration_sec: Some(15),
+            duration_bucket: "short_15".to_string(),
+            vocal_mode: "instrumental".to_string(),
+            vocal_language: "en".to_string(),
+            voiceover_safe: true,
+            seed: 1,
+            provider_id: "prov_local_acestep".to_string(),
+            provider_origin: "local:acestep-mps".to_string(),
+            model_revision: "ace-step".to_string(),
+            status: "ready".to_string(),
+            progress_pct: 100,
+            phase: "ready".to_string(),
+            error_message: None,
+            external_job_id: None,
+            file_path: None,
+            audio_format: "wav".to_string(),
+            file_bytes: 5,
+            sha256: None,
+            peaks_hex: None,
+            qa_json: None,
+            approved: false,
+            published_track_id: None,
+            review_status: None,
+            published_visibility: None,
+            review_note: None,
+            reviewed_at: None,
+            verified_at: None,
+            verified_account_id: None,
+            deleted_at: None,
+            style_match_json: None,
+            take_role: "main".to_string(),
+            branch_name: None,
+            user_notes: None,
+            rating: None,
+            color_label: None,
+            revision_of_track_id: None,
+            original_file_path: None,
+            source_origin_kind: "generated".to_string(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        }).unwrap();
+        db.upsert_upload_queue(&UploadQueueRecord {
+            id: "uq_keep".to_string(),
+            take_id: "take_keep".to_string(),
+            cut_id: None,
+            target_visibility: "social_library".to_string(),
+            idempotency_key: "ik_keep".to_string(),
+            status: "failed".to_string(),
+            error_message: Some("network error".to_string()),
+            upload_id: None,
+            track_id: None,
+            attempts: 1,
+            attest_ai_generated: Some(true),
+            attest_no_third_party_copyright: Some(true),
+            attest_license_grant: Some(true),
+            source_sha256: None,
+            original_source_sha256: Some("abcdef0123456789000000000000000000000000000000000000000000000000".to_string()),
+            created_at: now.clone(),
+            updated_at: now,
+        }).unwrap();
+
+        prune_orphaned_upload_staging(&dir, &db);
+        assert!(keep_dir.exists());
+        assert!(!orphan_dir.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn completed_replay_returns_true_pending_review_status() {
+        let dir = std::env::temp_dir().join(format!("ls_sync_replay_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Mutex::new(StudioDb::open_in_memory().unwrap());
+        let http = reqwest::Client::new();
+        let now = Utc::now().to_rfc3339();
+
+        let raw_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt pending-review-track";
+        let wav_file = dir.join("pending.wav");
+        fs::write(&wav_file, raw_bytes).unwrap();
+        let sha = compute_file_sha256(&wav_file).unwrap();
+
+        // Pre-populate deterministic staging dir so FFmpeg transcoding is bypassed in unit test
+        let staging_dir = dir
+            .join("upload_staging")
+            .join(format!("take_p_social_library_{}", &sha[..16]));
+        fs::create_dir_all(&staging_dir).unwrap();
+        fs::write(staging_dir.join("master.bin"), raw_bytes).unwrap();
+        let meta = StagedUploadMeta {
+            original_source_sha256: sha.clone(),
+            audio_format: "wav".to_string(),
+            has_preview: false,
+        };
+        fs::write(staging_dir.join("meta.json"), serde_json::to_string(&meta).unwrap()).unwrap();
+
+        let idem = format!("desk_take_p_social_library_{}", &sha[..16]);
+        {
+            let guard = db.lock().unwrap();
+            let sess = guard.create_session("S", "", Some("prov_local_acestep")).unwrap();
+            guard.insert_take(&crate::db::TakeRecord {
+                id: "take_p".to_string(),
+                session_id: sess.id,
+                parent_take_id: None,
+                title_en: "P".to_string(),
+                title_cs: "P".to_string(),
+                prompt: "p".to_string(),
+                lyrics: None,
+                genre: "cinematic".to_string(),
+                mood: "warm".to_string(),
+                tags: vec![],
+                bpm: 100,
+                duration_sec: 15,
+                requested_duration_sec: Some(15),
+                duration_bucket: "short_15".to_string(),
+                vocal_mode: "instrumental".to_string(),
+                vocal_language: "en".to_string(),
+                voiceover_safe: true,
+                seed: 1,
+                provider_id: "prov_local_acestep".to_string(),
+                provider_origin: "local:acestep-mps".to_string(),
+                model_revision: "ace-step".to_string(),
+                status: "ready".to_string(),
+                progress_pct: 100,
+                phase: "ready".to_string(),
+                error_message: None,
+                external_job_id: None,
+                file_path: Some(wav_file.to_string_lossy().to_string()),
+                audio_format: "wav".to_string(),
+                file_bytes: raw_bytes.len() as i64,
+                sha256: Some(sha.clone()),
+                peaks_hex: None,
+                qa_json: None,
+                approved: false,
+                published_track_id: Some("trk_pending_1".to_string()),
+                review_status: Some("pending_review".to_string()),
+                published_visibility: Some("project_private".to_string()),
+                review_note: None,
+                reviewed_at: None,
+                verified_at: None,
+                verified_account_id: None,
+                deleted_at: None,
+                style_match_json: None,
+                take_role: "main".to_string(),
+                branch_name: None,
+                user_notes: None,
+                rating: None,
+                color_label: None,
+                revision_of_track_id: None,
+                original_file_path: None,
+                source_origin_kind: "generated".to_string(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            }).unwrap();
+            guard.upsert_upload_queue(&UploadQueueRecord {
+                id: "uq_p".to_string(),
+                take_id: "take_p".to_string(),
+                cut_id: None,
+                target_visibility: "social_library".to_string(),
+                idempotency_key: idem,
+                status: "completed".to_string(),
+                error_message: None,
+                upload_id: Some("upl_p".to_string()),
+                track_id: Some("trk_pending_1".to_string()),
+                attempts: 1,
+                attest_ai_generated: Some(true),
+                attest_no_third_party_copyright: Some(true),
+                attest_license_grant: Some(true),
+                source_sha256: Some(sha.clone()),
+                original_source_sha256: Some(sha),
+                created_at: now.clone(),
+                updated_at: now,
+            }).unwrap();
+        }
+
+        let res = publish_to_library(
+            &http,
+            "http://127.0.0.1:9",
+            &db,
+            PublishParams {
+                media_dir: &dir,
+                take_id: "take_p",
+                cut_id: None,
+                target_visibility: "social_library",
+                attestations: &PublishAttestations {
+                    attest_ai_generated: true,
+                    attest_no_third_party_copyright: true,
+                    attest_license_grant: true,
+                },
+                expected_source_sha256: None,
+                retry_queue_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.track_id, "trk_pending_1");
+        assert_eq!(res.review_status, "pending_review");
+        assert_eq!(res.visibility, "project_private");
+        assert!(!res.status_verified);
+        assert!(!staging_dir.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_published_statuses_reconciles_takes_and_cuts_across_restart() {
+        let dir = std::env::temp_dir().join(format!("ls_sync_restart_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("studio.sqlite");
+        let now = Utc::now().to_rfc3339();
+
+        {
+            let db = StudioDb::open(&db_path).unwrap();
+            let sess = db.create_session("Restart", "", Some("prov_local_acestep")).unwrap();
+            let mk_take = |id: &str, tid: &str, rev: &str, vis: &str| crate::db::TakeRecord {
+                id: id.to_string(),
+                session_id: sess.id.clone(),
+                parent_take_id: None,
+                title_en: id.to_string(),
+                title_cs: id.to_string(),
+                prompt: "p".to_string(),
+                lyrics: None,
+                genre: "cinematic".to_string(),
+                mood: "warm".to_string(),
+                tags: vec![],
+                bpm: 100,
+                duration_sec: 15,
+                requested_duration_sec: Some(15),
+                duration_bucket: "short_15".to_string(),
+                vocal_mode: "instrumental".to_string(),
+                vocal_language: "en".to_string(),
+                voiceover_safe: true,
+                seed: 1,
+                provider_id: "prov_local_acestep".to_string(),
+                provider_origin: "local:acestep-mps".to_string(),
+                model_revision: "ace-step".to_string(),
+                status: "ready".to_string(),
+                progress_pct: 100,
+                phase: "ready".to_string(),
+                error_message: None,
+                external_job_id: None,
+                file_path: None,
+                audio_format: "wav".to_string(),
+                file_bytes: 10,
+                sha256: Some("abc".to_string()),
+                peaks_hex: None,
+                qa_json: None,
+                approved: false,
+                published_track_id: Some(tid.to_string()),
+                review_status: Some(rev.to_string()),
+                published_visibility: Some(vis.to_string()),
+                review_note: None,
+                reviewed_at: None,
+                verified_at: None,
+                verified_account_id: None,
+                deleted_at: None,
+                style_match_json: None,
+                take_role: "main".to_string(),
+                branch_name: None,
+                user_notes: None,
+                rating: None,
+                color_label: None,
+                revision_of_track_id: None,
+                original_file_path: None,
+                source_origin_kind: "generated".to_string(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            db.insert_take(&mk_take("take_pub", "trk_take_1", "pending_review", "project_private")).unwrap();
+            db.insert_take(&mk_take("take_priv", "trk_priv_1", "approved", "project_private")).unwrap();
+            db.insert_cut(&crate::db::TakeCutRecord {
+                id: "cut_pub".to_string(),
+                parent_take_id: "take_pub".to_string(),
+                label: "Cut 15s".to_string(),
+                start_sec: 0.0,
+                duration_sec: 15,
+                duration_bucket: "short_15".to_string(),
+                fade_in_sec: 0.1,
+                fade_out_sec: 0.1,
+                file_path: "/tmp/cut_pub.wav".to_string(),
+                file_bytes: 10,
+                sha256: "def".to_string(),
+                peaks_hex: String::new(),
+                published_track_id: Some("trk_cut_1".to_string()),
+                review_status: Some("pending_review".to_string()),
+                published_visibility: Some("project_private".to_string()),
+                review_note: None,
+                reviewed_at: None,
+                verified_at: None,
+                verified_account_id: None,
+                deleted_at: None,
+                created_at: now.clone(),
+            }).unwrap();
+
+            let db_mutex = Mutex::new(db);
+            let server_val = json!({
+                "items": [
+                    { "id": "trk_take_1", "review_status": "approved", "visibility": "social_library", "rights_status": "active" },
+                    { "id": "trk_cut_1", "review_status": "rejected", "visibility": "project_private", "rights_status": "active" },
+                    { "id": "trk_priv_1", "review_status": "approved", "visibility": "project_private", "rights_status": "active" }
+                ]
+            });
+
+            let t_res = reconcile_completed_from_my_tracks_value(&db_mutex, "take_pub", None, "trk_take_1", &server_val).unwrap();
+            assert_eq!(t_res, ("approved".to_string(), "social_library".to_string()));
+            let c_res = reconcile_completed_from_my_tracks_value(&db_mutex, "take_pub", Some("cut_pub"), "trk_cut_1", &server_val).unwrap();
+            assert_eq!(c_res, ("rejected".to_string(), "project_private".to_string()));
+        }
+
+        // Reopen SQLite from disk to simulate full process restart
+        let reopened = StudioDb::open(&db_path).unwrap();
+        let take_after = reopened.get_take("take_pub").unwrap().unwrap();
+        assert_eq!(take_after.review_status.as_deref(), Some("approved"));
+        assert_eq!(take_after.published_visibility.as_deref(), Some("social_library"));
+
+        let cut_after = reopened.get_cut("cut_pub").unwrap().unwrap();
+        assert_eq!(cut_after.review_status.as_deref(), Some("rejected"));
+        assert_eq!(cut_after.published_visibility.as_deref(), Some("project_private"));
+
+        let priv_after = reopened.get_take("take_priv").unwrap().unwrap();
+        assert_eq!(priv_after.review_status.as_deref(), Some("approved"));
+        assert_eq!(priv_after.published_visibility.as_deref(), Some("project_private"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

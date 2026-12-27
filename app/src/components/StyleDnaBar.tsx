@@ -42,6 +42,10 @@ export const StyleDnaBar: React.FC<StyleDnaBarProps> = ({
 }) => {
   const [open, setOpen] = useState(false);
   const [packOpen, setPackOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [packOnlyKept, setPackOnlyKept] = useState(false);
+  const [packNormalize, setPackNormalize] = useState(true);
+  const [packVoPocket, setPackVoPocket] = useState(false);
   const [draft, setDraft] = useState<SessionStyleDna>(dna);
   const [instText, setInstText] = useState(dna.instruments.join(', '));
   const [negText, setNegText] = useState(dna.negative_elements.join(', '));
@@ -157,15 +161,50 @@ export const StyleDnaBar: React.FC<StyleDnaBarProps> = ({
             )}
           </div>
 
-          <button
-            type="button"
-            disabled={busy || sessionTakes.length === 0}
-            onClick={() => void onExportPack({ onlyKept: false, normalizeLufs: dna.target_lufs || -16, voiceoverPocket: false })}
-            className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11.5px] text-[#C4CBD6] disabled:opacity-40"
-            title={lang === 'cs' ? 'Exportovat celý Project Sound Pack s normalizací a manifest.json' : 'Export normalized Project Sound Pack'}
-          >
-            <Download className="w-3.5 h-3.5" /> Pack
-          </button>
+          <div className="relative" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              disabled={busy || sessionTakes.length === 0}
+              onClick={() => {
+                setExportOpen((v) => !v);
+                setPackOpen(false);
+              }}
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11.5px] text-[#C4CBD6] disabled:opacity-40"
+              title={lang === 'cs' ? 'Exportovat Project Sound Pack' : 'Export Project Sound Pack'}
+            >
+              <Download className="w-3.5 h-3.5" /> Pack
+            </button>
+            {exportOpen && (
+              <div className="absolute right-0 mt-1.5 w-60 rounded-xl bg-[#111318] border border-white/[0.14] shadow-xl p-3 z-30 space-y-2 text-[11.5px]">
+                <label className="flex items-center gap-2 text-[#C4CBD6] cursor-pointer">
+                  <input type="checkbox" checked={packOnlyKept} onChange={(e) => setPackOnlyKept(e.target.checked)} className="accent-[#FF5A36]" />
+                  {lang === 'cs' ? 'Jen vybrané (kept)' : 'Only kept takes'}
+                </label>
+                <label className="flex items-center gap-2 text-[#C4CBD6] cursor-pointer">
+                  <input type="checkbox" checked={packNormalize} onChange={(e) => setPackNormalize(e.target.checked)} className="accent-[#FF5A36]" />
+                  {lang === 'cs' ? `Normalizovat (${dna.target_lufs || -16} LUFS)` : `Normalize (${dna.target_lufs || -16} LUFS)`}
+                </label>
+                <label className="flex items-center gap-2 text-[#C4CBD6] cursor-pointer">
+                  <input type="checkbox" checked={packVoPocket} onChange={(e) => setPackVoPocket(e.target.checked)} disabled={!packNormalize} className="accent-[#FF5A36]" />
+                  {lang === 'cs' ? 'Voice-over EQ pocket' : 'Voice-over EQ pocket'}
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExportOpen(false);
+                    void onExportPack({
+                      onlyKept: packOnlyKept,
+                      normalizeLufs: packNormalize ? dna.target_lufs || -16 : null,
+                      voiceoverPocket: packNormalize && packVoPocket,
+                    });
+                  }}
+                  className="w-full py-1.5 rounded-md bg-gradient-to-r from-[#FF5A36] to-[#FF8A3D] text-white font-semibold"
+                >
+                  {lang === 'cs' ? 'Exportovat balíček' : 'Export pack'}
+                </button>
+              </div>
+            )}
+          </div>
 
           <button
             type="button"

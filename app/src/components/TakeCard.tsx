@@ -1,8 +1,12 @@
 import React from 'react';
-import { Anchor, FolderOpen, GitFork, Play, Scissors, Star, Upload } from 'lucide-react';
+import { Anchor, GitFork, Pause, Play, Sparkles, Square, Star } from 'lucide-react';
 import type { AudioQaReport, SlotId, StyleMatchReport, TakeRecord } from '../types';
-import { desktopApi } from '../lib/ipc';
-import { WaveformCanvas } from './WaveformCanvas';
+import { WaveformCanvas, type WaveformStyle } from './WaveformCanvas';
+import {
+  describePublishStatus,
+  isCuratorMetadataOwnedByAccount,
+  publishStatusBadgeClasses,
+} from '../lib/publishStatus';
 import { STRINGS, type Lang } from '../i18n/strings';
 
 interface TakeCardProps {
@@ -11,17 +15,26 @@ interface TakeCardProps {
   take: TakeRecord;
   parentTake: TakeRecord | null;
   selected: boolean;
-  isSignedIn: boolean;
+  currentAccountId?: string | null;
+  cloudStatusUnverified?: boolean;
   isAnchor: boolean;
   assignedSlot: SlotId | null;
   progress: number;
+  currentTime?: number;
+  totalDuration?: number;
+  waveformStyle?: WaveformStyle;
+  isPlaying?: boolean;
+  isLoadedActive?: boolean;
   onSelect: () => void;
   onPlay: (seekRatio?: number) => void;
+  onSeek?: (ratio: number) => void;
+  onPause?: () => void;
+  onStop?: () => void;
   onAssignSlot: (slot: SlotId) => void;
-  onToggleAnchor: () => void;
   onFork: () => void;
-  onOpenCut: () => void;
+  onGenerateSimilar?: () => void;
   onToggleApprove: () => void;
+  onOpenPublishHelp?: () => void;
 }
 
 function formatDuration(sec: number): string {
@@ -36,19 +49,30 @@ export const TakeCard: React.FC<TakeCardProps> = ({
   take,
   parentTake,
   selected,
-  isSignedIn,
+  currentAccountId = null,
+  cloudStatusUnverified = false,
   isAnchor,
   assignedSlot,
   progress,
+  currentTime = 0,
+  totalDuration,
+  waveformStyle = 'ribbon',
+  isPlaying = false,
+  isLoadedActive = false,
   onSelect,
   onPlay,
+  onSeek,
+  onPause,
+  onStop,
   onAssignSlot,
-  onToggleAnchor,
   onFork,
-  onOpenCut,
+  onGenerateSimilar,
   onToggleApprove,
+  onOpenPublishHelp,
 }) => {
   const t = STRINGS[lang];
+  const isImported =
+    take.source_origin_kind === 'imported' || take.provider_origin.startsWith('import:');
   let qa: AudioQaReport | null = null;
   try {
     if (take.qa_json) qa = JSON.parse(take.qa_json) as AudioQaReport;
@@ -72,6 +96,14 @@ export const TakeCard: React.FC<TakeCardProps> = ({
   }
 
   const title = lang === 'cs' ? take.title_cs : take.title_en;
+  const isDemo =
+    take.provider_origin.startsWith('demo:') || take.model_revision.toLowerCase().endsWith('-demo');
+  const isDspSynth =
+    take.provider_origin.startsWith('dsp:') || take.model_revision.toLowerCase().includes('+dsp-synth');
+  const durMismatch =
+    typeof take.requested_duration_sec === 'number' &&
+    take.requested_duration_sec > 0 &&
+    Math.abs(take.requested_duration_sec - take.duration_sec) > 1;
 
   return (
     <article
@@ -89,9 +121,53 @@ export const TakeCard: React.FC<TakeCardProps> = ({
             <span className="text-[11px] font-mono text-[#FF8A3D] bg-[#FF5A36]/15 px-1.5 py-0.5 rounded">
               #{index + 1}
             </span>
+            {take.color_label && (
+              <span
+                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                  take.color_label === 'red'
+                    ? 'bg-rose-400'
+                    : take.color_label === 'amber'
+                      ? 'bg-amber-400'
+                      : take.color_label === 'green'
+                        ? 'bg-emerald-400'
+                        : take.color_label === 'blue'
+                          ? 'bg-sky-400'
+                          : take.color_label === 'purple'
+                            ? 'bg-purple-400'
+                            : 'bg-pink-400'
+                }`}
+                title={take.color_label}
+              />
+            )}
             <h3 className="text-[14px] font-semibold text-white truncate">{title}</h3>
+            {take.branch_name && (
+              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-purple-500/15 border border-purple-500/30 text-purple-300">
+                {take.branch_name}
+              </span>
+            )}
+            {take.revision_of_track_id && (
+              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300">
+                {lang === 'cs' ? 'revize' : 'revision'}
+              </span>
+            )}
+            {isDemo && (
+              <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300">
+                DEMO
+              </span>
+            )}
+            {(take.source_origin_kind === 'imported' || take.provider_origin.startsWith('import:')) && (
+              <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-300">
+                IMPORT
+              </span>
+            )}
+            {!isDemo && isDspSynth && (
+              <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/35 text-sky-300">
+                DSP
+              </span>
+            )}
             <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-[#9AA3B2]">
-              {formatDuration(take.duration_sec)} · {take.duration_bucket}
+              {formatDuration(take.duration_sec)}
+              {durMismatch ? ` (req ${formatDuration(take.requested_duration_sec!)})` : ''} · {take.duration_bucket}
             </span>
             <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-[#9AA3B2]">
               {take.bpm} BPM
@@ -129,26 +205,93 @@ export const TakeCard: React.FC<TakeCardProps> = ({
                 ★ {t.approved}
               </span>
             )}
-            {take.published_track_id && (
-              <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300">
-                ↑ {take.review_status === 'pending_review' ? 'Pending Review' : 'Published'}
+            {typeof take.rating === 'number' && take.rating >= 1 && (
+              <span
+                className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-amber-500/12 border border-amber-500/30 text-amber-300"
+                title={lang === 'cs' ? 'Hodnocení kvality (oddělené od Vybráno a Kurátora)' : 'Quality rating (separate from Kept & Curator)'}
+              >
+                {take.rating}/5
               </span>
             )}
+            {take.published_track_id && (() => {
+              const owned = isCuratorMetadataOwnedByAccount(
+                take,
+                currentAccountId,
+                cloudStatusUnverified,
+              );
+              const st = describePublishStatus({
+                review_status: owned ? take.review_status : null,
+                published_visibility: owned ? take.published_visibility : null,
+                lang,
+                unverified: owned ? cloudStatusUnverified : true,
+              });
+              return (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenPublishHelp?.();
+                  }}
+                  className={`text-[10.5px] font-medium px-1.5 py-0.5 rounded hover:brightness-125 transition ${publishStatusBadgeClasses(st.tone)}`}
+                  title={
+                    lang === 'cs'
+                      ? `${st.label} — kliknutím otevřete nápovědu`
+                      : `${st.label} — click for help`
+                  }
+                >
+                  ↑ {st.label}
+                </button>
+              );
+            })()}
           </div>
           <p className="text-[12px] text-[#9AA3B2] mt-1 line-clamp-2">{take.prompt}</p>
         </div>
 
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onPlay();
-          }}
-          className="w-8 h-8 shrink-0 rounded-full bg-[#FF5A36] hover:bg-[#FF6E4E] text-white flex items-center justify-center transition"
-          title="Play (Space)"
-        >
-          <Play className="w-3.5 h-3.5 ml-0.5 fill-white" />
-        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            disabled={isPlaying}
+            onClick={(e) => {
+              e.stopPropagation();
+              onPlay();
+            }}
+            className="w-7 h-7 rounded-full bg-[#FF5A36] hover:bg-[#FF6E4E] disabled:opacity-45 text-white flex items-center justify-center transition"
+            title={lang === 'cs' ? 'Přehrát (Mezerník)' : 'Play (Space)'}
+            aria-label={lang === 'cs' ? 'Přehrát' : 'Play'}
+          >
+            <Play className="w-3.5 h-3.5 ml-0.5 fill-white" />
+          </button>
+          <button
+            type="button"
+            disabled={!isPlaying || !onPause}
+            onClick={(e) => {
+              e.stopPropagation();
+              onPause?.();
+            }}
+            className={`w-7 h-7 rounded-md border flex items-center justify-center transition disabled:opacity-40 ${
+              isPlaying
+                ? 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-500/40 text-amber-300'
+                : 'bg-white/[0.05] border-white/[0.08] text-[#687283]'
+            }`}
+            title={lang === 'cs' ? 'Pozastavit (Mezerník)' : 'Pause (Space)'}
+            aria-label={lang === 'cs' ? 'Pozastavit' : 'Pause'}
+          >
+            <Pause className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={!onStop || (!isPlaying && !isLoadedActive)}
+            onClick={(e) => {
+              e.stopPropagation();
+              onStop?.();
+            }}
+            className="w-7 h-7 rounded-md bg-white/[0.06] hover:bg-white/[0.14] border border-white/[0.08] text-[#C4CBD6] hover:text-white disabled:opacity-35 flex items-center justify-center transition"
+            title={lang === 'cs' ? 'Zastavit (Stop)' : 'Stop'}
+            aria-label={lang === 'cs' ? 'Zastavit' : 'Stop'}
+          >
+            <Square className="w-3 h-3 fill-current" />
+          </button>
+        </div>
       </div>
 
       {/* Diff pills vs parent */}
@@ -165,14 +308,32 @@ export const TakeCard: React.FC<TakeCardProps> = ({
         </div>
       )}
 
-      {/* Waveform */}
-      <div className="mt-3 bg-[#090A0D] border border-white/[0.05] rounded-lg px-2 py-1.5">
+      {/* Waveform + live time readout */}
+      <div className="mt-3 bg-[#090A0D] border border-white/[0.05] rounded-lg px-2 py-1.5 space-y-1">
         <WaveformCanvas
           peaksHex={take.peaks_hex}
           progress={progress}
           height={44}
-          onSeek={(ratio) => onPlay(ratio)}
+          variant={isImported ? 'imported' : 'default'}
+          styleMode={waveformStyle}
+          onSeek={(ratio) => (onSeek ? onSeek(ratio) : onPlay(ratio))}
         />
+        <div className="flex items-center justify-between text-[10px] font-mono tabular-nums px-0.5">
+          <span
+            className={
+              isPlaying || (isLoadedActive && currentTime > 0)
+                ? isImported
+                  ? 'text-sky-400'
+                  : 'text-[#FF8A3D]'
+                : 'text-[#687283]'
+            }
+          >
+            {formatDuration(isLoadedActive ? currentTime : 0)}
+          </span>
+          <span className="text-[#687283]">
+            {formatDuration(totalDuration && totalDuration > 0 ? totalDuration : take.duration_sec)}
+          </span>
+        </div>
       </div>
 
       {/* Footer: QA + Actions */}
@@ -205,45 +366,41 @@ export const TakeCard: React.FC<TakeCardProps> = ({
               </button>
             ))}
           </div>
-          <button
-            type="button"
-            onClick={onToggleAnchor}
-            title={lang === 'cs' ? 'Připnout jako kotvu stylu projektu (Style DNA)' : 'Pin as Project Style Anchor'}
-            className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] border transition ${
-              isAnchor
-                ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
-                : 'bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.07] text-[#C4CBD6]'
-            }`}
-          >
-            <Anchor className="w-3 h-3" />
-          </button>
-          <button
-            type="button"
-            onClick={onFork}
-            className="flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.07] text-[#C4CBD6] transition"
-          >
-            <GitFork className="w-3 h-3" /> {t.fork}
-          </button>
-          <button
-            type="button"
-            onClick={onOpenCut}
-            className="flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.07] text-[#C4CBD6] transition"
-          >
-            <Scissors className="w-3 h-3" /> {t.cut}
-          </button>
-          {take.file_path && (
+          {!isImported && (
             <button
               type="button"
-              onClick={() => void desktopApi.revealInFinder(take.file_path!)}
-              title={lang === 'cs' ? 'Zobrazit ve složce' : 'Show in folder'}
-              className="p-1 rounded bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.07] text-[#9AA3B2] hover:text-white transition"
+              onClick={onFork}
+              className="flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.07] text-[#C4CBD6] transition"
             >
-              <FolderOpen className="w-3 h-3" />
+              <GitFork className="w-3 h-3" /> {t.fork}
+            </button>
+          )}
+          {onGenerateSimilar && take.status === 'ready' && (
+            <button
+              type="button"
+              onClick={onGenerateSimilar}
+              title={
+                lang === 'cs'
+                  ? 'Vygenerovat novou skladbu v podobném stylu (zvolená délka a tempo)'
+                  : 'Generate a new track in a similar style (custom length & tempo)'
+              }
+              className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] border transition ${
+                isImported
+                  ? 'bg-[#FF5A36]/15 hover:bg-[#FF5A36]/25 border-[#FF5A36]/40 text-[#FF8A3D] font-medium'
+                  : 'bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.07] text-[#C4CBD6]'
+              }`}
+            >
+              <Sparkles className="w-3 h-3" /> {lang === 'cs' ? 'Podobná' : 'Similar'}
             </button>
           )}
           <button
             type="button"
             onClick={onToggleApprove}
+            title={
+              lang === 'cs'
+                ? 'Označit jako vybranou verzi (chráněno před úklidem)'
+                : 'Mark as kept version (protected from cleanup)'
+            }
             className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border transition ${
               take.approved
                 ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
@@ -252,15 +409,6 @@ export const TakeCard: React.FC<TakeCardProps> = ({
           >
             <Star className={`w-3 h-3 ${take.approved ? 'fill-emerald-300' : ''}`} /> {take.approved ? t.approved : t.approve}
           </button>
-          {isSignedIn && take.approved && !take.published_track_id && (
-            <button
-              type="button"
-              onClick={onSelect}
-              className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium bg-[#FF5A36]/20 hover:bg-[#FF5A36]/30 border border-[#FF5A36]/40 text-[#FF8A3D] transition"
-            >
-              <Upload className="w-3 h-3" /> {t.publish}
-            </button>
-          )}
         </div>
       </div>
     </article>

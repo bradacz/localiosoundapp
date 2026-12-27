@@ -59,6 +59,8 @@ pub struct AudioStyleFingerprint {
     pub mid_ratio: f64,
     pub high_ratio: f64,
     pub spectral_brightness_hz: f64,
+    #[serde(default)]
+    pub key_confidence: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,12 +191,15 @@ pub fn extract_audio_fingerprint(wav_bytes: &[u8]) -> Option<AudioStyleFingerpri
     let mut i = 0usize;
     while i < total {
         let x = mono_full[i];
-        let ax = x.abs();
+        let l = left[i];
+        let r = right[i];
+        let ax = l.abs().max(r.abs());
         if ax > peak_abs {
             peak_abs = ax;
         }
-        sum_sq += x * x;
-        w_sq += x * x;
+        let stereo_pow = l * l + r * r;
+        sum_sq += stereo_pow;
+        w_sq += stereo_pow;
         w_cnt += 1;
         if w_cnt >= win / step {
             win_rms.push((w_sq / w_cnt as f64).sqrt());
@@ -219,8 +224,8 @@ pub fn extract_audio_fingerprint(wav_bytes: &[u8]) -> Option<AudioStyleFingerpri
         i += step;
     }
 
-    let rms = if sampled > 0 { (sum_sq / sampled as f64).sqrt() } else { 0.0 };
-    let estimated_lufs = if rms > 1e-6 { (20.0 * rms.log10() - 0.691).max(-70.0) } else { -70.0 };
+    let mean_sq = if sampled > 0 { sum_sq / sampled as f64 } else { 0.0 };
+    let estimated_lufs = if mean_sq > 1e-12 { (10.0 * mean_sq.log10() - 0.691).max(-70.0) } else { -70.0 };
     let peak_dbfs = if peak_abs > 1e-6 { 20.0 * peak_abs.log10() } else { -96.0 };
 
     let dynamic_range_db = if win_rms.len() >= 2 {
@@ -264,17 +269,18 @@ pub fn extract_audio_fingerprint(wav_bytes: &[u8]) -> Option<AudioStyleFingerpri
     }
 
     let mut chroma = [0.0_f64; 12];
-    for pc in 0..12 {
+    for (pc, slot) in chroma.iter_mut().enumerate() {
         let mut power = 0.0;
         for octave in [3, 4, 5] {
             let midi = (octave + 1) * 12 + pc as i32;
             let hz = 440.0 * 2.0_f64.powf((midi as f64 - 69.0) / 12.0);
             power += goertzel_power(&chroma_pcm, eff_sr, hz).sqrt();
         }
-        chroma[pc] = power;
+        *slot = power;
     }
 
     let mut best_corr = f64::NEG_INFINITY;
+    let mut second_best_corr = f64::NEG_INFINITY;
     let mut best_pc = 9usize;
     let mut best_minor = true;
     for root in 0..12 {
@@ -282,19 +288,33 @@ pub fn extract_audio_fingerprint(wav_bytes: &[u8]) -> Option<AudioStyleFingerpri
         for i in 0..12 {
             rotated[i] = chroma[(i + root) % 12];
         }
-        let c_maj = pearson_corr(&rotated, &MAJOR_PROFILE);
-        if c_maj > best_corr {
-            best_corr = c_maj;
-            best_pc = root;
-            best_minor = false;
-        }
-        let c_min = pearson_corr(&rotated, &MINOR_PROFILE);
-        if c_min > best_corr {
-            best_corr = c_min;
-            best_pc = root;
-            best_minor = true;
+        for (c, is_min) in [
+            (pearson_corr(&rotated, &MAJOR_PROFILE), false),
+            (pearson_corr(&rotated, &MINOR_PROFILE), true),
+        ] {
+            if c > best_corr {
+                second_best_corr = best_corr;
+                best_corr = c;
+                best_pc = root;
+                best_minor = is_min;
+            } else if c > second_best_corr {
+                second_best_corr = c;
+            }
         }
     }
+
+    let chroma_energy: f64 = chroma.iter().sum();
+    let key_confidence = if chroma_energy <= 1e-6 || !best_corr.is_finite() || best_corr <= 0.0 {
+        0.0
+    } else {
+        let margin = if second_best_corr.is_finite() {
+            (best_corr - second_best_corr).max(0.0)
+        } else {
+            0.0
+        };
+        let score = (best_corr * 0.65 + (margin * 2.5).min(0.35)).clamp(0.0, 0.99);
+        (score * 100.0).round() / 100.0
+    };
 
     let estimated_key = format!("{} {}", KEY_NAMES[best_pc], if best_minor { "minor" } else { "major" });
 
@@ -307,6 +327,7 @@ pub fn extract_audio_fingerprint(wav_bytes: &[u8]) -> Option<AudioStyleFingerpri
         mid_ratio: (mid_ratio * 1000.0).round() / 1000.0,
         high_ratio: (high_ratio * 1000.0).round() / 1000.0,
         spectral_brightness_hz,
+        key_confidence,
     })
 }
 
@@ -508,7 +529,7 @@ pub fn format_dna_for_copilot(dna: &SessionStyleDna, anchor_titles: &[String]) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::synthesize_demo_wav_styled;
+    use crate::audio::{synthesize_demo_wav_styled, AudioProvenance, SynthStyleParams};
 
     #[test]
     fn parses_keys_and_composes_styled_prompt() {
@@ -517,12 +538,14 @@ mod tests {
         assert_eq!(parse_musical_key("F# minor"), (6, true));
         assert_eq!(parse_musical_key("Bb major"), (10, false));
 
-        let mut dna = SessionStyleDna::default();
-        dna.enabled = true;
-        dna.subgenre = "noir chamber".into();
-        dna.instruments = vec!["felt piano".into(), "muted cello".into()];
-        dna.negative_elements = vec!["dubstep".into(), "trap hi-hats".into()];
-        dna.production_notes = "warm tape saturation".into();
+        let dna = SessionStyleDna {
+            enabled: true,
+            subgenre: "noir chamber".into(),
+            instruments: vec!["felt piano".into(), "muted cello".into()],
+            negative_elements: vec!["dubstep".into(), "trap hi-hats".into()],
+            production_notes: "warm tape saturation".into(),
+            ..Default::default()
+        };
 
         let (prompt, neg) = compose_styled_prompt(
             "tense scene at the harbor",
@@ -541,48 +564,56 @@ mod tests {
     #[test]
     fn fingerprint_and_drift_score_reward_matching_tracks() {
         let anchor_wav = synthesize_demo_wav_styled(
-            "warm noir piano",
-            100,
+            &SynthStyleParams {
+                prompt: "warm noir piano",
+                bpm: 100,
+                seed: 42,
+                musical_key: Some("A minor"),
+                energy_level: 3,
+                role_hint: Some("main"),
+                outro_resolve: false,
+            },
             8,
-            42,
-            "A minor",
-            3,
-            "main",
-            "ace-step",
-            "job_anchor",
+            &AudioProvenance { model_revision: "ace-step", job_id: "job_anchor" },
         );
         let matching_wav = synthesize_demo_wav_styled(
-            "soft underscore",
-            102,
+            &SynthStyleParams {
+                prompt: "soft underscore",
+                bpm: 102,
+                seed: 99,
+                musical_key: Some("A minor"),
+                energy_level: 2,
+                role_hint: Some("underscore"),
+                outro_resolve: false,
+            },
             8,
-            99,
-            "A minor",
-            2,
-            "underscore",
-            "ace-step",
-            "job_match",
+            &AudioProvenance { model_revision: "ace-step", job_id: "job_match" },
         );
         let mismatch_wav = synthesize_demo_wav_styled(
-            "fast upbeat edm",
-            150,
+            &SynthStyleParams {
+                prompt: "fast upbeat edm",
+                bpm: 150,
+                seed: 7,
+                musical_key: Some("F# major"),
+                energy_level: 5,
+                role_hint: Some("main"),
+                outro_resolve: false,
+            },
             8,
-            7,
-            "F# major",
-            5,
-            "main",
-            "ace-step",
-            "job_miss",
+            &AudioProvenance { model_revision: "ace-step", job_id: "job_miss" },
         );
 
         let anchor_fp = extract_audio_fingerprint(&anchor_wav).expect("anchor fp");
         let match_fp = extract_audio_fingerprint(&matching_wav).expect("match fp");
         let miss_fp = extract_audio_fingerprint(&mismatch_wav).expect("miss fp");
 
-        let mut dna = SessionStyleDna::default();
-        dna.enabled = true;
-        dna.musical_key = "A minor".into();
-        dna.bpm_min = 95;
-        dna.bpm_max = 108;
+        let dna = SessionStyleDna {
+            enabled: true,
+            musical_key: "A minor".into(),
+            bpm_min: 95,
+            bpm_max: 108,
+            ..Default::default()
+        };
 
         let good = compute_style_drift(&match_fp, 102, Some(&anchor_fp), &dna);
         let bad = compute_style_drift(&miss_fp, 150, Some(&anchor_fp), &dna);

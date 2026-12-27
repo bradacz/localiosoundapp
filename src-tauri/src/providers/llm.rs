@@ -211,6 +211,7 @@ pub async fn run_llm_completion(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn enhance_prompt(
     http: &reqwest::Client,
     cfg: &LlmConfigRecord,

@@ -1,11 +1,13 @@
-use crate::audio::{compute_file_sha256, ensure_wav_ai_act_metadata};
+use crate::audio::{compute_file_sha256, ensure_wav_ai_act_metadata, sniff_audio_format};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
+use uuid::Uuid;
 
 fn quiet_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
@@ -219,6 +221,86 @@ pub fn probe_video(ffprobe_path: &Path, video_path: &Path) -> Result<VideoProbeR
     })
 }
 
+pub fn pick_local_audio_file() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("osascript")
+            .args([
+                "-e",
+                "try",
+                "-e",
+                "POSIX path of (choose file with prompt \"Vyberte audio soubor pro import\" of type {\"public.audio\"})",
+                "-e",
+                "on error number -128",
+                "-e",
+                "return \"\"",
+                "-e",
+                "end try",
+            ])
+            .output()
+            .map_err(|e| format!("Cannot open audio file picker: {e}"))?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(path))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Select audio file to import'; $d.Filter = 'Audio files (*.wav;*.mp3;*.flac;*.m4a;*.aac;*.ogg)|*.wav;*.mp3;*.flac;*.m4a;*.aac;*.ogg|All files (*.*)|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
+        let out = quiet_command("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+            .map_err(|e| format!("Cannot open audio file picker: {e}"))?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(path));
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let zenity_res = Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--title=Select audio file to import",
+                "--file-filter=Audio files | *.wav *.mp3 *.flac *.m4a *.aac *.ogg",
+            ])
+            .output();
+        if let Ok(out) = zenity_res {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Ok(Some(path));
+            }
+            return Ok(None);
+        }
+        return Err("No native file picker available (install zenity).".to_string());
+    }
+}
+
+#[allow(dead_code)]
+pub fn probe_audio_duration_ffprobe(ffprobe_path: &Path, audio_path: &Path) -> Result<f64, String> {
+    let out = quiet_command(ffprobe_path)
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(audio_path)
+        .output()
+        .map_err(|e| format!("Failed running ffprobe: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("ffprobe failed: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| "Could not parse audio duration from ffprobe output.".to_string())
+}
+
 pub fn build_video_mix_args(opts: &VideoMixCommandOptions) -> Vec<String> {
     let target_lufs = if opts.loudness_preset == "youtube" { -14.0 } else { -16.0 };
     let video_dur = opts.video_duration_sec.max(0.5);
@@ -258,7 +340,7 @@ pub fn build_video_mix_args(opts: &VideoMixCommandOptions) -> Vec<String> {
     if fade_out > 0.01 {
         music_chain.push_str(&format!(",afade=t=out:st={fade_out_start:.2}:d={fade_out:.2}"));
     }
-    if !opts.source_has_audio && !need_loop && effective_music_dur + 0.05 < video_dur {
+    if !need_loop && effective_music_dur + 0.05 < video_dur {
         music_chain.push_str(&format!(",apad=whole_dur={video_dur:.2}"));
     }
     let loudnorm = format!("aformat=channel_layouts=stereo,loudnorm=I={target_lufs:.1}:TP=-1.0:LRA=11");
@@ -266,15 +348,16 @@ pub fn build_video_mix_args(opts: &VideoMixCommandOptions) -> Vec<String> {
     let filter_complex = if !opts.source_has_audio {
         format!("[1:a]{music_chain},{loudnorm}[aout]")
     } else {
+        let pad_orig = format!("[0:a]apad=whole_dur={video_dur:.2},atrim=0:{video_dur:.2},asetpts=PTS-STARTPTS[v_pad]");
         match opts.ducking_mode.as_str() {
             "adaptive_sidechain" => format!(
-                "[1:a]{music_chain}[music_prep];[0:a]asplit=2[v_main][v_sc];[music_prep][v_sc]sidechaincompress=threshold=0.025:ratio=6:attack=40:release=350:makeup=1[music_duck];[v_main][music_duck]amix=inputs=2:duration=first:normalize=0,{loudnorm}[aout]"
+                "[1:a]{music_chain}[music_prep];{pad_orig};[v_pad]asplit=2[v_main][v_sc];[music_prep][v_sc]sidechaincompress=threshold=0.025:ratio=6:attack=40:release=350:makeup=1[music_duck];[v_main][music_duck]amix=inputs=2:duration=first:normalize=0,{loudnorm}[aout]"
             ),
             "constant" => format!(
-                "[1:a]{music_chain},volume={duck_db:.1}dB[music_duck];[0:a][music_duck]amix=inputs=2:duration=first:normalize=0,{loudnorm}[aout]"
+                "[1:a]{music_chain},volume={duck_db:.1}dB[music_duck];{pad_orig};[v_pad][music_duck]amix=inputs=2:duration=first:normalize=0,{loudnorm}[aout]"
             ),
             _ => format!(
-                "[1:a]{music_chain}[music_prep];[0:a][music_prep]amix=inputs=2:duration=first:normalize=0,{loudnorm}[aout]"
+                "[1:a]{music_chain}[music_prep];{pad_orig};[v_pad][music_prep]amix=inputs=2:duration=first:normalize=0,{loudnorm}[aout]"
             ),
         }
     };
@@ -384,31 +467,50 @@ pub fn execute_offline_video_mix(
     }
 
     let start = Instant::now();
-    let args = build_video_mix_args(&opts);
+    let final_dst = dst.clone();
+    let ext = final_dst.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+    let tmp_dst = final_dst
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".ls_mix_tmp_{}.{ext}", Uuid::new_v4()));
+    let mut render_opts = opts.clone();
+    render_opts.output_path = tmp_dst.to_string_lossy().to_string();
+
+    let args = build_video_mix_args(&render_opts);
     let out = quiet_command(ffmpeg_bin)
         .args(&args)
         .output()
         .map_err(|e| format!("Chyba spuštění FFmpeg: {e}"))?;
     if !out.status.success() {
+        let _ = fs::remove_file(&tmp_dst);
         return Err(format!(
             "FFmpeg export selhal: {}",
             String::from_utf8_lossy(&out.stderr)
         ));
     }
 
-    let meta = fs::metadata(&dst).map_err(|e| format!("Výstupní soubor nevznikl: {e}"))?;
-    let verified_dur = if opts.video_mode == "audio_only_wav" {
-        opts.video_duration_sec
-    } else {
-        let out_probe = probe_video(Path::new(ffprobe_bin), &dst)?;
-        if (out_probe.duration_sec - probed.duration_sec).abs() > 0.5 && probed.duration_sec > 1.0 {
-            return Err(format!(
-                "Ověření délky selhalo (originál {:.1}s vs export {:.1}s).",
-                probed.duration_sec, out_probe.duration_sec
-            ));
+    let out_probe = match probe_video(Path::new(ffprobe_bin), &tmp_dst) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_dst);
+            return Err(format!("Ověření exportu selhalo: {e}"));
         }
-        out_probe.duration_sec
     };
+    if (out_probe.duration_sec - probed.duration_sec).abs() > 0.5 && probed.duration_sec > 1.0 {
+        let _ = fs::remove_file(&tmp_dst);
+        return Err(format!(
+            "Ověření délky selhalo (originál {:.1}s vs export {:.1}s).",
+            probed.duration_sec, out_probe.duration_sec
+        ));
+    }
+
+    if let Err(e) = fs::rename(&tmp_dst, &final_dst) {
+        let _ = fs::remove_file(&tmp_dst);
+        return Err(format!("Nelze dokončit uložení exportu: {e}"));
+    }
+
+    let meta = fs::metadata(&final_dst).map_err(|e| format!("Výstupní soubor nevznikl: {e}"))?;
+    let verified_dur = out_probe.duration_sec;
 
     let encoder_used = if opts.video_mode == "hw_h264" {
         opts.hw_encoder.clone()
@@ -438,7 +540,7 @@ pub fn reveal_in_finder(path: &str) -> Result<(), String> {
             .arg(&target)
             .spawn()
             .map_err(|e| format!("Cannot open Finder: {e}"))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "windows")]
     {
@@ -481,7 +583,7 @@ pub fn pick_local_video_file() -> Result<Option<String>, String> {
         if path.is_empty() {
             return Ok(None);
         }
-        return Ok(Some(path));
+        Ok(Some(path))
     }
     #[cfg(target_os = "windows")]
     {
@@ -494,7 +596,7 @@ pub fn pick_local_video_file() -> Result<Option<String>, String> {
         if path.is_empty() {
             return Ok(None);
         }
-        return Ok(Some(path));
+        Ok(Some(path))
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
@@ -542,7 +644,29 @@ pub fn pick_local_video_file() -> Result<Option<String>, String> {
     }
 }
 
-pub fn export_take_copy(
+fn write_unique_file(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    for idx in 1..=1000u32 {
+        let name = if idx == 1 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem}-{idx}.{ext}")
+        };
+        let candidate = dir.join(name);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(mut file) => {
+                file.write_all(bytes)
+                    .map_err(|e| format!("Nelze uložit export: {e}"))?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Nelze vytvořit exportní soubor: {e}")),
+        }
+    }
+    Err("Too many files with the same export name in destination directory.".to_string())
+}
+
+pub fn export_take_copy_to_dir(
+    dir: &Path,
     source_path: &str,
     target_filename: &str,
     model_revision: &str,
@@ -552,10 +676,10 @@ pub fn export_take_copy(
     if !src.exists() {
         return Err("Lokální audio soubor nebyl nalezen.".to_string());
     }
-    let dir = dirs::download_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("LocalioSound");
-    fs::create_dir_all(&dir).map_err(|e| format!("Nelze vytvořit exportní složku: {e}"))?;
+    fs::create_dir_all(dir).map_err(|e| format!("Nelze vytvořit exportní složku: {e}"))?;
+
+    let raw = fs::read(src).map_err(|e| format!("Nelze přečíst zdrojový soubor: {e}"))?;
+    let detected_ext = sniff_audio_format(&raw);
 
     let safe_name = target_filename
         .replace("..", "-")
@@ -564,19 +688,58 @@ pub fn export_take_copy(
         .collect::<String>()
         .trim_matches(|c| c == '.' || c == '-')
         .to_string();
-    let dst = dir.join(if safe_name.is_empty() { format!("{take_id}.wav") } else { safe_name });
-
-    let raw = fs::read(src).map_err(|e| format!("Nelze přečíst zdrojový soubor: {e}"))?;
-    let out_bytes = if dst.extension().and_then(|s| s.to_str()) == Some("wav") {
+    let (stem, req_ext) = match safe_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s.to_string(), e.to_ascii_lowercase()),
+        _ => (
+            if safe_name.is_empty() { take_id.to_string() } else { safe_name },
+            "wav".to_string(),
+        ),
+    };
+    let final_ext = detected_ext.unwrap_or(&req_ext);
+    let out_bytes = if final_ext == "wav" {
         ensure_wav_ai_act_metadata(&raw, model_revision, take_id)
     } else {
         raw
     };
-    fs::write(&dst, out_bytes).map_err(|e| format!("Nelze uložit export: {e}"))?;
+    let dst = write_unique_file(dir, &stem, final_ext, &out_bytes)?;
     let sha = compute_file_sha256(&dst)?;
     Ok((dst.to_string_lossy().to_string(), sha))
 }
 
+pub fn export_take_copy(
+    source_path: &str,
+    target_filename: &str,
+    model_revision: &str,
+    take_id: &str,
+) -> Result<(String, String), String> {
+    let dir = dirs::download_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("LocalioSound");
+    export_take_copy_to_dir(&dir, source_path, target_filename, model_revision, take_id)
+}
+
+pub fn decode_audio_to_pcm_wav_with_ffmpeg(
+    ffmpeg_path: &Path,
+    source_path: &Path,
+    target_wav: &Path,
+) -> Result<(), String> {
+    if let Some(parent) = target_wav.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Cannot create decode dir: {e}"))?;
+    }
+    let out = quiet_command(ffmpeg_path)
+        .args(["-y", "-nostdin", "-loglevel", "error", "-i"])
+        .arg(source_path)
+        .args(["-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le"])
+        .arg(target_wav)
+        .output()
+        .map_err(|e| format!("Failed running ffmpeg decode: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("FFmpeg decode failed: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(())
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn trim_audio_with_ffmpeg(
     ffmpeg_path: &Path,
     source_path: &Path,
@@ -587,6 +750,33 @@ pub fn trim_audio_with_ffmpeg(
     fade_out_sec: f64,
     model_revision: &str,
     cut_id: &str,
+) -> Result<(), String> {
+    trim_audio_with_ffmpeg_with_provenance(
+        ffmpeg_path,
+        source_path,
+        target_path,
+        start_sec,
+        duration_sec,
+        fade_in_sec,
+        fade_out_sec,
+        model_revision,
+        cut_id,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn trim_audio_with_ffmpeg_with_provenance(
+    ffmpeg_path: &Path,
+    source_path: &Path,
+    target_path: &Path,
+    start_sec: f64,
+    duration_sec: i32,
+    fade_in_sec: f64,
+    fade_out_sec: f64,
+    model_revision: &str,
+    cut_id: &str,
+    embed_ai_act: bool,
 ) -> Result<(), String> {
     if let Some(parent) = target_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Cannot create cut dir: {e}"))?;
@@ -600,11 +790,15 @@ pub fn trim_audio_with_ffmpeg(
         fos = fade_out_start,
         fo = fade_out_sec.clamp(0.0, dur * 0.5)
     );
-    let comment = format!("ai_generated_audio=true;model={model_revision};standard=eu-ai-act-art50;cut={cut_id}");
-    let out = quiet_command(ffmpeg_path)
-        .args(["-y", "-nostdin", "-loglevel", "error", "-i"])
+    let mut cmd = quiet_command(ffmpeg_path);
+    cmd.args(["-y", "-nostdin", "-loglevel", "error", "-i"])
         .arg(source_path)
-        .args(["-af", &filter, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", "-metadata", &format!("comment={comment}")])
+        .args(["-af", &filter, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le"]);
+    if embed_ai_act {
+        let comment = format!("ai_generated_audio=true;model={model_revision};standard=eu-ai-act-art50;cut={cut_id}");
+        cmd.args(["-metadata", &format!("comment={comment}")]);
+    }
+    let out = cmd
         .arg(target_path)
         .output()
         .map_err(|e| format!("Failed running ffmpeg trim: {e}"))?;
@@ -714,7 +908,7 @@ mod tests {
     }
 
     #[test]
-    fn once_fade_with_video_audio_fades_at_music_end_without_apad() {
+    fn once_fade_with_video_audio_fades_at_music_end_and_pads_both_streams() {
         let mut opts = sample_opts();
         opts.short_music_mode = "once_fade".into();
         opts.music_offset_sec = 0.0;
@@ -724,6 +918,26 @@ mod tests {
         opts.source_has_audio = true;
         let joined = build_video_mix_args(&opts).join(" ");
         assert!(joined.contains("afade=t=out:st=13.00:d=2.00"));
-        assert!(!joined.contains("apad=whole_dur="));
+        assert!(joined.contains("[0:a]apad=whole_dur=60.00,atrim=0:60.00"));
+        assert!(joined.contains("apad=whole_dur=60.00"));
+    }
+
+    #[test]
+    fn export_take_copy_never_overwrites_and_preserves_detected_extension() {
+        let dir = std::env::temp_dir().join(format!("ls_exp_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let src_mp3 = dir.join("source.bin");
+        fs::write(&src_mp3, b"ID3\x04\x00test-mp3-payload-1").unwrap();
+        let src_mp3_2 = dir.join("source2.bin");
+        fs::write(&src_mp3_2, b"ID3\x04\x00test-mp3-payload-222").unwrap();
+
+        let (p1, sha1) = export_take_copy_to_dir(&dir, &src_mp3.to_string_lossy(), "same-title.wav", "m", "t1").unwrap();
+        let (p2, sha2) = export_take_copy_to_dir(&dir, &src_mp3_2.to_string_lossy(), "same-title.wav", "m", "t2").unwrap();
+        assert_ne!(p1, p2);
+        assert_ne!(sha1, sha2);
+        assert!(p1.ends_with(".mp3"));
+        assert!(p2.ends_with("-2.mp3"));
+        assert_eq!(compute_file_sha256(Path::new(&p1)).unwrap(), sha1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -7,8 +7,19 @@ export interface TransportSnapshot {
   activeSlot: SlotId;
   loop: boolean;
   loudnessMatch: boolean;
+  hasAudio: boolean;
+  activeUrl: string | null;
+  error: string | null;
   slotLabels: Record<SlotId, string | null>;
 }
+
+type AudioListener = (snap: TransportSnapshot) => void;
+
+const globalAudioState = globalThis as typeof globalThis & {
+  __lsAudioListeners?: Set<AudioListener>;
+  __lsAudioElements?: HTMLAudioElement[];
+  __lsAudioRafId?: number | null;
+};
 
 const SLOTS: SlotId[] = ['A', 'B', 'C', 'D'];
 const REF_LUFS = -16.0;
@@ -21,59 +32,231 @@ function gainForLufs(lufs: number | null | undefined, enabled: boolean): number 
 
 /**
  * Quad-slot synchronized A/B/C/D audio engine with optional LUFS loudness matching.
+ * Uses native <audio> lifecycle events + requestAnimationFrame for smooth playhead updates
+ * and a globalThis bridge so Vite HMR never splits listeners or leaks playing elements.
  */
 class MultiSlotAudioEngine {
   private elements: Record<SlotId, HTMLAudioElement>;
+  private slotUrls: Record<SlotId, string | null> = { A: null, B: null, C: null, D: null };
   private slotLabels: Record<SlotId, string | null> = { A: null, B: null, C: null, D: null };
   private slotLufs: Record<SlotId, number | null> = { A: null, B: null, C: null, D: null };
+  private slotDurations: Record<SlotId, number> = { A: 0, B: 0, C: 0, D: 0 };
   private pendingSeek: Record<SlotId, number | null> = { A: null, B: null, C: null, D: null };
   private activeSlot: SlotId = 'A';
   private loopEnabled = false;
   private loudnessMatch = true;
-  private listeners = new Set<(snap: TransportSnapshot) => void>();
-  private synthTimer: number | null = null;
-  private simTime = 0;
-  private simDuration = 30;
-  private simPlaying = false;
+  private playIntent = false;
+  private playToken = 0;
+  private rafId: number | null = null;
+  private lastRafEmitTs = 0;
+  private lastError: string | null = null;
+  private listeners: Set<AudioListener>;
 
   constructor() {
+    if (
+      globalAudioState.__lsAudioRafId !== null &&
+      globalAudioState.__lsAudioRafId !== undefined &&
+      typeof window !== 'undefined'
+    ) {
+      window.cancelAnimationFrame(globalAudioState.__lsAudioRafId);
+      globalAudioState.__lsAudioRafId = null;
+    }
+    if (globalAudioState.__lsAudioElements) {
+      for (const oldEl of globalAudioState.__lsAudioElements) {
+        try {
+          oldEl.pause();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    this.listeners = globalAudioState.__lsAudioListeners ?? new Set<AudioListener>();
+    globalAudioState.__lsAudioListeners = this.listeners;
+
     this.elements = {
       A: new Audio(),
       B: new Audio(),
       C: new Audio(),
       D: new Audio(),
     };
+    globalAudioState.__lsAudioElements = SLOTS.map((s) => this.elements[s]);
+
     for (const s of SLOTS) {
       const el = this.elements[s];
       el.preload = 'metadata';
-      el.addEventListener('loadedmetadata', () => {
-        const pending = this.pendingSeek[s];
-        if (pending !== null) {
+
+      const onReady = () => {
+        if (Number.isFinite(el.duration) && el.duration > 0) {
+          this.slotDurations[s] = el.duration;
+        }
+        if (this.activeSlot === s) this.lastError = null;
+        this.applyPendingSeek(s);
+        if (this.activeSlot === s) this.emit();
+      };
+
+      el.addEventListener('loadedmetadata', onReady);
+      el.addEventListener('durationchange', onReady);
+      el.addEventListener('canplay', onReady);
+
+      el.addEventListener('play', () => {
+        if (this.activeSlot !== s) return;
+        this.playIntent = true;
+        this.startProgressLoop();
+        this.emit();
+      });
+
+      el.addEventListener('playing', () => {
+        if (this.activeSlot !== s) return;
+        this.playIntent = true;
+        this.applyPendingSeek(s);
+        if (el.currentTime > 0) {
           this.pendingSeek[s] = null;
-          try {
-            el.currentTime = Math.min(pending, Number.isFinite(el.duration) ? el.duration : pending);
-          } catch {
-            /* ignore seek failure */
-          }
+        }
+        this.startProgressLoop();
+        this.emit();
+      });
+
+      el.addEventListener('pause', () => {
+        if (this.activeSlot !== s) return;
+        this.playIntent = false;
+        this.stopProgressLoop();
+        this.emit();
+      });
+
+      el.addEventListener('seeking', () => {
+        if (this.activeSlot === s) this.emit();
+      });
+
+      el.addEventListener('seeked', () => {
+        if (this.activeSlot === s) this.emit();
+      });
+
+      el.addEventListener('timeupdate', () => {
+        if (this.activeSlot !== s) return;
+        this.applyPendingSeek(s);
+        if (el.currentTime > 0) {
+          this.pendingSeek[s] = null;
         }
         this.emit();
       });
-      el.addEventListener('timeupdate', () => this.emit());
+
+      el.addEventListener('error', () => {
+        if (this.activeSlot === s && (el.currentSrc || el.src)) {
+          this.playIntent = false;
+          this.stopProgressLoop();
+          this.lastError = 'Audio could not be loaded or decoded.';
+          this.emit();
+        }
+      });
+
       el.addEventListener('ended', () => {
+        if (this.activeSlot !== s) return;
         if (this.loopEnabled) {
-          el.currentTime = 0;
-          void el.play().catch(() => {});
+          this.pendingSeek[s] = null;
+          try {
+            el.currentTime = 0;
+          } catch {
+            /* ignore */
+          }
+          const token = ++this.playToken;
+          this.playIntent = true;
+          this.startProgressLoop();
+          void el.play().catch((err) => {
+            if (token !== this.playToken) return;
+            this.playIntent = false;
+            this.stopProgressLoop();
+            this.lastError = err instanceof Error ? err.message : 'Playback failed.';
+            this.emit();
+          });
         } else {
+          this.playIntent = false;
+          this.stopProgressLoop();
           this.emit();
         }
       });
     }
+
+    this.emit();
   }
 
-  subscribe(fn: (snap: TransportSnapshot) => void): () => void {
+  private applyPendingSeek(s: SlotId) {
+    const pending = this.pendingSeek[s];
+    if (pending === null) return;
+    const el = this.elements[s];
+    if (el.readyState < 1) return;
+    const maxDur =
+      Number.isFinite(el.duration) && el.duration > 0 ? el.duration : this.slotDurations[s];
+    const target = maxDur > 0 ? Math.max(0, Math.min(pending, maxDur)) : Math.max(0, pending);
+    this.pendingSeek[s] = null;
+    try {
+      el.currentTime = target;
+    } catch {
+      /* ignore seek failure before media is seekable */
+    }
+  }
+
+  private pauseAllKnownElements() {
+    for (const s of SLOTS) {
+      try {
+        this.elements[s].pause();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (globalAudioState.__lsAudioElements) {
+      for (const el of globalAudioState.__lsAudioElements) {
+        try {
+          el.pause();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
+  private startProgressLoop() {
+    if (this.rafId !== null || typeof window === 'undefined') return;
+    this.lastRafEmitTs = 0;
+    const tick = (ts: number) => {
+      const el = this.activeEl();
+      if (!this.playIntent && el.paused) {
+        this.rafId = null;
+        globalAudioState.__lsAudioRafId = null;
+        return;
+      }
+      if (ts - this.lastRafEmitTs >= 32) {
+        this.lastRafEmitTs = ts;
+        this.emit();
+      }
+      this.rafId = window.requestAnimationFrame(tick);
+      globalAudioState.__lsAudioRafId = this.rafId;
+    };
+    this.rafId = window.requestAnimationFrame(tick);
+    globalAudioState.__lsAudioRafId = this.rafId;
+  }
+
+  private stopProgressLoop() {
+    if (this.rafId !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    if (
+      globalAudioState.__lsAudioRafId !== null &&
+      globalAudioState.__lsAudioRafId !== undefined &&
+      typeof window !== 'undefined'
+    ) {
+      window.cancelAnimationFrame(globalAudioState.__lsAudioRafId);
+      globalAudioState.__lsAudioRafId = null;
+    }
+  }
+
+  subscribe(fn: AudioListener): () => void {
     this.listeners.add(fn);
     fn(this.snapshot());
-    return () => this.listeners.delete(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
   }
 
   private activeEl() {
@@ -93,16 +276,48 @@ class MultiSlotAudioEngine {
 
   snapshot(): TransportSnapshot {
     const el = this.activeEl();
-    const hasSrc = Boolean(el.currentSrc || el.src);
+    const hasSrc = Boolean(el.currentSrc || el.src || this.slotUrls[this.activeSlot]);
+    const rawDur = hasSrc && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+    const duration = rawDur > 0 ? rawDur : hasSrc ? this.slotDurations[this.activeSlot] : 0;
+    const isPlaying = hasSrc && (!el.paused || this.playIntent);
+    const pending = this.pendingSeek[this.activeSlot];
+    const elTime = Number.isFinite(el.currentTime) ? el.currentTime : 0;
+    const rawTime = hasSrc ? (elTime > 0 ? elTime : pending !== null ? pending : 0) : 0;
+    const currentTime =
+      duration > 0 ? Math.max(0, Math.min(rawTime, duration)) : Math.max(0, rawTime);
+
     return {
-      isPlaying: hasSrc ? !el.paused : this.simPlaying,
-      currentTime: hasSrc ? el.currentTime || 0 : this.simTime,
-      duration: hasSrc && Number.isFinite(el.duration) ? el.duration : this.simDuration,
+      isPlaying,
+      currentTime,
+      duration,
       activeSlot: this.activeSlot,
       loop: this.loopEnabled,
       loudnessMatch: this.loudnessMatch,
+      hasAudio: hasSrc,
+      activeUrl: this.slotUrls[this.activeSlot],
+      error: this.lastError,
       slotLabels: { ...this.slotLabels },
     };
+  }
+
+  clearAllSlots() {
+    this.playToken += 1;
+    this.playIntent = false;
+    this.stopProgressLoop();
+    this.pauseAllKnownElements();
+    this.lastError = null;
+    for (const s of SLOTS) {
+      const el = this.elements[s];
+      el.removeAttribute('src');
+      el.load();
+      this.slotUrls[s] = null;
+      this.slotLabels[s] = null;
+      this.slotLufs[s] = null;
+      this.slotDurations[s] = 0;
+      this.pendingSeek[s] = null;
+    }
+    this.activeSlot = 'A';
+    this.emit();
   }
 
   loadSlot(
@@ -113,32 +328,43 @@ class MultiSlotAudioEngine {
     estimatedLufs?: number | null,
   ) {
     const el = this.elements[slot];
-    this.slotLabels[slot] = label;
+    const safeFallback =
+      Number.isFinite(durationFallback) && durationFallback > 0 ? durationFallback : 0;
+    const sameUrl = Boolean(url) && this.slotUrls[slot] === url && Boolean(el.currentSrc || el.src);
+
+    this.slotUrls[slot] = url;
+    this.slotLabels[slot] = url ? label : null;
     this.slotLufs[slot] = estimatedLufs ?? null;
+    this.lastError = null;
     el.volume = gainForLufs(this.slotLufs[slot], this.loudnessMatch);
 
-    const currentPos = this.snapshot().currentTime;
-    const wasPlaying = this.snapshot().isPlaying && this.activeSlot === slot;
+    if (sameUrl) {
+      if (this.slotDurations[slot] <= 0 && safeFallback > 0) {
+        this.slotDurations[slot] = safeFallback;
+      }
+      this.emit();
+      return;
+    }
+
+    const wasPlaying = this.activeSlot === slot && (!el.paused || this.playIntent);
+    this.slotDurations[slot] = safeFallback;
+    this.pendingSeek[slot] = null;
 
     if (url) {
       el.src = url;
       el.load();
-      this.pendingSeek[slot] = Math.min(currentPos, durationFallback);
-      if (el.readyState >= 1) {
-        try {
-          el.currentTime = this.pendingSeek[slot]!;
-          this.pendingSeek[slot] = null;
-        } catch {
-          /* wait for loadedmetadata */
-        }
-      }
     } else {
+      el.pause();
       el.removeAttribute('src');
-      this.pendingSeek[slot] = null;
-      this.simDuration = durationFallback;
-      this.simTime = Math.min(currentPos, durationFallback);
+      el.load();
+      if (this.activeSlot === slot) {
+        this.playIntent = false;
+        this.stopProgressLoop();
+      }
+      this.lastError = 'No playable local audio URL for this track.';
     }
-    if (wasPlaying) {
+
+    if (wasPlaying && url) {
       void this.play();
     } else {
       this.emit();
@@ -147,64 +373,108 @@ class MultiSlotAudioEngine {
 
   selectSlot(slot: SlotId) {
     if (this.activeSlot === slot) return;
-    const wasPlaying = this.snapshot().isPlaying;
+    const prevEl = this.activeEl();
+    const wasPlaying = !prevEl.paused || this.playIntent;
     const pos = this.snapshot().currentTime;
-    for (const s of SLOTS) this.elements[s].pause();
+
+    this.playToken += 1;
+    this.playIntent = false;
+    this.stopProgressLoop();
+    this.pauseAllKnownElements();
+
     this.activeSlot = slot;
+    this.lastError = null;
     const el = this.activeEl();
-    if (el.src) {
-      const targetPos = Math.min(pos, Number.isFinite(el.duration) ? el.duration : pos);
+    const url = this.slotUrls[slot];
+
+    if (url && !el.src) {
+      el.src = url;
+    }
+
+    if (url || el.src || el.currentSrc) {
+      const maxDur =
+        Number.isFinite(el.duration) && el.duration > 0 ? el.duration : this.slotDurations[slot];
+      const targetPos = maxDur > 0 ? Math.max(0, Math.min(pos, maxDur)) : Math.max(0, pos);
       if (el.readyState >= 1) {
+        this.pendingSeek[slot] = null;
         try {
           el.currentTime = targetPos;
-          this.pendingSeek[slot] = null;
         } catch {
-          this.pendingSeek[slot] = targetPos;
+          this.pendingSeek[slot] = targetPos > 0 ? targetPos : null;
         }
       } else {
-        this.pendingSeek[slot] = targetPos;
+        this.pendingSeek[slot] = targetPos > 0 ? targetPos : null;
       }
-      if (wasPlaying) void el.play().catch(() => {});
-    } else {
-      this.simTime = Math.min(pos, this.simDuration);
+      if (wasPlaying) {
+        void this.play();
+        return;
+      }
     }
     this.emit();
   }
 
   async play() {
-    const el = this.activeEl();
-    if (el.src) {
-      this.stopSimTimer();
-      try {
-        await el.play();
-      } catch {
-        // Autoplay or missing local file fallback
-      }
+    const slot = this.activeSlot;
+    const el = this.elements[slot];
+    const url = this.slotUrls[slot];
+    if (!el.src && url) {
+      el.src = url;
+    }
+    if (!el.src && !el.currentSrc) {
+      this.playIntent = false;
+      this.stopProgressLoop();
       this.emit();
       return;
     }
-    this.simPlaying = true;
-    this.stopSimTimer();
-    this.synthTimer = window.setInterval(() => {
-      if (!this.simPlaying) return;
-      this.simTime += 0.2;
-      if (this.simTime >= this.simDuration) {
-        if (this.loopEnabled) this.simTime = 0;
-        else {
-          this.simTime = 0;
-          this.simPlaying = false;
-          this.stopSimTimer();
-        }
-      }
-      this.emit();
-    }, 200);
+
+    const token = ++this.playToken;
+    this.lastError = null;
+    this.playIntent = true;
+    this.startProgressLoop();
     this.emit();
+
+    try {
+      await el.play();
+      if (token !== this.playToken || this.activeSlot !== slot) {
+        el.pause();
+        return;
+      }
+      this.playIntent = true;
+      this.startProgressLoop();
+      this.emit();
+    } catch (err) {
+      if (token !== this.playToken) return;
+      this.playIntent = false;
+      this.stopProgressLoop();
+      this.lastError = err instanceof Error ? err.message : 'Playback failed.';
+      this.emit();
+    }
   }
 
   pause() {
-    for (const s of SLOTS) this.elements[s].pause();
-    this.simPlaying = false;
-    this.stopSimTimer();
+    this.playToken += 1;
+    this.playIntent = false;
+    this.stopProgressLoop();
+    this.pauseAllKnownElements();
+    this.emit();
+  }
+
+  stop() {
+    this.playToken += 1;
+    this.playIntent = false;
+    this.stopProgressLoop();
+    this.pauseAllKnownElements();
+    for (const s of SLOTS) {
+      const el = this.elements[s];
+      this.pendingSeek[s] = null;
+      if (el.src || el.currentSrc) {
+        try {
+          el.currentTime = 0;
+        } catch {
+          /* ignore seek before metadata */
+        }
+      }
+    }
     this.emit();
   }
 
@@ -214,12 +484,25 @@ class MultiSlotAudioEngine {
   }
 
   seek(timeSec: number) {
-    const clamped = Math.max(0, timeSec);
-    const el = this.activeEl();
-    if (el.src) {
-      el.currentTime = Math.min(clamped, Number.isFinite(el.duration) ? el.duration : clamped);
+    const slot = this.activeSlot;
+    const el = this.elements[slot];
+    const url = this.slotUrls[slot];
+    if (!el.src && !el.currentSrc && !url) return;
+    if (!el.src && url) {
+      el.src = url;
+    }
+    const maxDur =
+      Number.isFinite(el.duration) && el.duration > 0 ? el.duration : this.slotDurations[slot];
+    const target = maxDur > 0 ? Math.max(0, Math.min(timeSec, maxDur)) : Math.max(0, timeSec);
+    if (el.readyState >= 1) {
+      this.pendingSeek[slot] = null;
+      try {
+        el.currentTime = target;
+      } catch {
+        this.pendingSeek[slot] = target > 0 ? target : null;
+      }
     } else {
-      this.simTime = Math.min(clamped, this.simDuration);
+      this.pendingSeek[slot] = target > 0 ? target : null;
     }
     this.emit();
   }
@@ -233,13 +516,6 @@ class MultiSlotAudioEngine {
     this.loudnessMatch = !this.loudnessMatch;
     this.applyVolumes();
     this.emit();
-  }
-
-  private stopSimTimer() {
-    if (this.synthTimer !== null) {
-      window.clearInterval(this.synthTimer);
-      this.synthTimer = null;
-    }
   }
 }
 

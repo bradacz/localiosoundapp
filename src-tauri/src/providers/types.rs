@@ -45,6 +45,13 @@ pub fn is_local_provider(kind: &ProviderKind) -> bool {
     )
 }
 
+pub fn provider_sends_reference_audio(kind: &ProviderKind) -> bool {
+    matches!(
+        kind,
+        ProviderKind::LocalAcestep | ProviderKind::RunpodServerless
+    )
+}
+
 pub fn default_distribution_rights(kind: &ProviderKind) -> &'static str {
     match kind {
         ProviderKind::LocaliosoundCloud
@@ -138,7 +145,7 @@ pub fn default_capabilities(kind: &ProviderKind) -> ProviderCapabilities {
             supports_bpm: true,
             supports_seed: true,
             supports_negative_prompt: true,
-            supports_reference_audio: true,
+            supports_reference_audio: false,
             supports_continuation: true,
             supports_cancel: false,
             max_batch_size: 4,
@@ -266,6 +273,8 @@ pub struct GenerateTrackRequest {
     pub inpaint_end_sec: Option<f64>,
     pub energy_level: Option<i32>,
     pub role_hint: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,6 +283,7 @@ pub struct GenerateTrackOutput {
     pub audio_format: String,
     pub model_revision: String,
     pub external_job_id: Option<String>,
+    pub is_demo: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

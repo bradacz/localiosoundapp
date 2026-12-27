@@ -28,6 +28,7 @@ interface ProvidersViewProps {
   onExportBlueprint: (id: string) => Promise<string>;
   onImportBlueprint: (json: string) => Promise<void>;
   onSaveLlm: (input: {
+    id?: string;
     kind: string;
     name: string;
     base_url?: string | null;
@@ -49,7 +50,7 @@ const PROVIDER_TEMPLATES: {
   { kind: 'runpod_serverless', label: { cs: 'Vlastní RunPod Serverless', en: 'Custom RunPod Serverless' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://api.runpod.ai', defaultModel: 'ace-step-1.5-xl-turbo' },
   { kind: 'fal_ai', label: { cs: 'fal.ai', en: 'fal.ai' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://queue.fal.run', defaultModel: 'fal-ai/ace-step' },
   { kind: 'replicate', label: { cs: 'Replicate', en: 'Replicate' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://api.replicate.com', defaultModel: 'lucataco/ace-step' },
-  { kind: 'google_lyria', label: { cs: 'Google Vertex / Lyria', en: 'Google Vertex / Lyria' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://us-central1-aiplatform.googleapis.com', defaultModel: 'lyria-002' },
+  { kind: 'google_lyria', label: { cs: 'Google Vertex / Lyria (Experimental)', en: 'Google Vertex / Lyria (Experimental)' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://us-central1-aiplatform.googleapis.com/v1/projects/PROJECT_ID/locations/us-central1/publishers/google/models/lyria-002:predict', defaultModel: 'lyria-002' },
   { kind: 'elevenlabs_music', label: { cs: 'ElevenLabs Music', en: 'ElevenLabs Music' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://api.elevenlabs.io/v1/music', defaultModel: 'eleven-music-v1' },
   { kind: 'suno_gateway', label: { cs: 'Suno / Udio Gateway', en: 'Suno / Udio Gateway' }, group: { cs: 'BYOK Cloud', en: 'BYOK Cloud' }, defaultUrl: 'https://api.example.com', defaultModel: 'suno-v4' },
   { kind: 'local_acestep', label: { cs: 'Lokální ACE-Step (MPS/MLX/CUDA)', en: 'Local ACE-Step (MPS/MLX/CUDA)' }, group: { cs: 'Lokální AI', en: 'Local AI' }, defaultUrl: 'http://127.0.0.1:8000', defaultModel: 'ace-step-1.5-xl-turbo' },
@@ -190,7 +191,14 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
               >
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <div className="text-[14px] font-semibold text-white">{p.name}</div>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[14px] font-semibold text-white">{p.name}</span>
+                      {['fal_ai', 'replicate', 'google_lyria', 'elevenlabs_music', 'suno_gateway'].includes(p.kind) && (
+                        <span className="text-[9.5px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                          Experimental
+                        </span>
+                      )}
+                    </div>
                     <div className="text-[11px] font-mono text-[#687283]">
                       {p.kind} · {p.model_id || '—'} · {p.capabilities.min_duration_sec}–{p.capabilities.max_duration_sec}s
                     </div>
@@ -564,7 +572,14 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
               className="flex items-center justify-between px-3 py-2 rounded-lg bg-[#090A0D] border border-white/[0.06]"
             >
               <div>
-                <div className="text-[13px] font-medium text-white">{l.name}</div>
+                <div className="text-[13px] font-medium text-white flex items-center gap-1.5">
+                  <span>{l.name}</span>
+                  {l.is_default && (
+                    <span className="text-[9.5px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
+                      Default
+                    </span>
+                  )}
+                </div>
                 <div className="text-[11px] font-mono text-[#687283]">
                   {l.kind} · {l.model_id} · {l.base_url}
                 </div>
@@ -574,6 +589,29 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                   <span className={`text-[11px] font-mono ${testResults[l.id].ok ? 'text-emerald-400' : 'text-rose-400'}`}>
                     {testResults[l.id].message}
                   </span>
+                )}
+                {!l.is_default && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await onSaveLlm({
+                          id: l.id,
+                          kind: l.kind,
+                          name: l.name,
+                          base_url: l.base_url,
+                          model_id: l.model_id,
+                          is_default: true,
+                        });
+                        notify(lang === 'cs' ? `Výchozí LLM: ${l.name}` : `Default LLM: ${l.name}`);
+                      } catch (e) {
+                        notify(e instanceof Error ? e.message : String(e), 'error');
+                      }
+                    }}
+                    className="px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[11px] text-[#C4CBD6]"
+                  >
+                    {lang === 'cs' ? 'Výchozí' : 'Set default'}
+                  </button>
                 )}
                 <button
                   type="button"

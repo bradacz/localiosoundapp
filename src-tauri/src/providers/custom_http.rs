@@ -139,11 +139,16 @@ pub async fn test_custom_http(
     match req.send().await {
         Ok(resp) => {
             let code = resp.status().as_u16();
+            let message = if code == 405 {
+                "Server reachable (HTTP 405 on GET — POST generation endpoint not verified).".to_string()
+            } else {
+                format!("HTTP {code}")
+            };
             ConnectionTestResult {
                 ok: resp.status().is_success() || code == 405,
                 latency_ms: start.elapsed().as_millis(),
                 status_code: Some(code),
-                message: format!("HTTP {code}"),
+                message,
             }
         }
         Err(e) => {
@@ -180,7 +185,11 @@ pub async fn execute_custom_http(
     let body_json: Value = serde_json::from_str(&body_str)
         .map_err(|e| format!("Rendered request JSON is invalid: {e}"))?;
 
-    let resp = apply_auth(http.post(submit_url).json(&body_json), cfg, secret)
+    let mut req_builder = apply_auth(http.post(submit_url).json(&body_json), cfg, secret);
+    if let Some(idem) = req.idempotency_key.as_deref().filter(|s| !s.trim().is_empty()) {
+        req_builder = req_builder.header("Idempotency-Key", idem);
+    }
+    let resp = req_builder
         .send()
         .await
         .map_err(|e| {
@@ -210,11 +219,13 @@ pub async fn execute_custom_http(
             "wav"
         };
         let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+        let detected = crate::audio::sniff_audio_format(&bytes).unwrap_or(format);
         return Ok(GenerateTrackOutput {
             bytes,
-            audio_format: format.to_string(),
+            audio_format: detected.to_string(),
             model_revision: model_rev,
             external_job_id: None,
+            is_demo: false,
         });
     }
 
@@ -281,15 +292,17 @@ async fn extract_audio_from_json(
 ) -> Result<GenerateTrackOutput, String> {
     if let Some(b64_path) = cfg.audio_base64_path.as_deref().filter(|s| !s.trim().is_empty()) {
         if let Some(b64) = extract_json_path(json, b64_path).and_then(|v| v.as_str()) {
-            let clean = b64.split(',').last().unwrap_or(b64);
+            let clean = b64.split(',').next_back().unwrap_or(b64);
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(clean)
                 .map_err(|e| format!("Invalid base64 audio: {e}"))?;
+            let detected = crate::audio::sniff_audio_format(&bytes).unwrap_or("wav");
             return Ok(GenerateTrackOutput {
                 bytes,
-                audio_format: "wav".to_string(),
+                audio_format: detected.to_string(),
                 model_revision,
                 external_job_id,
+                is_demo: false,
             });
         }
     }
@@ -316,11 +329,13 @@ async fn extract_audio_from_json(
         "wav"
     };
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+    let detected = crate::audio::sniff_audio_format(&bytes).unwrap_or(format);
     Ok(GenerateTrackOutput {
         bytes,
-        audio_format: format.to_string(),
+        audio_format: detected.to_string(),
         model_revision,
         external_job_id,
+        is_demo: false,
     })
 }
 
@@ -404,6 +419,7 @@ mod tests {
             inpaint_end_sec: None,
             energy_level: Some(3),
             role_hint: Some("main".into()),
+            idempotency_key: None,
         };
         let rendered = render_template(
             r#"{"prompt":"{{prompt}}","dur":{{duration_sec}},"bpm":{{bpm}},"job":"{{job_id}}"}"#,
