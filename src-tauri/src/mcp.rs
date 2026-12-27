@@ -96,6 +96,7 @@ pub struct McpStatusSnapshot {
 pub struct McpRuntime {
     shutdown_tx: Mutex<Option<watch::Sender<bool>>>,
     active_port: Mutex<Option<u16>>,
+    runtime_token: Mutex<Option<String>>,
     logs: Mutex<VecDeque<McpLogEntry>>,
 }
 
@@ -104,8 +105,24 @@ impl McpRuntime {
         Self {
             shutdown_tx: Mutex::new(None),
             active_port: Mutex::new(None),
+            runtime_token: Mutex::new(None),
             logs: Mutex::new(VecDeque::new()),
         }
+    }
+
+    pub fn set_runtime_token(&self, token: String) {
+        if let Ok(mut slot) = self.runtime_token.lock() {
+            *slot = Some(token);
+        }
+    }
+
+    pub fn resolve_token(&self) -> Option<String> {
+        if let Ok(slot) = self.runtime_token.lock() {
+            if let Some(tok) = slot.as_ref().filter(|s| !s.trim().is_empty()) {
+                return Some(tok.clone());
+            }
+        }
+        get_secret(MCP_AUTH_TOKEN_KEY).ok().flatten()
     }
 
     pub fn push_log(&self, tool: &str, ok: bool, duration_ms: u64, summary: String) {
@@ -311,6 +328,7 @@ pub fn get_client_config_with_secret(
     client_id: &str,
 ) -> Result<McpClientSnippet, String> {
     let token = ensure_mcp_token()?;
+    state.mcp.set_runtime_token(token.clone());
     let settings = load_mcp_settings(state);
     let port = state.mcp.active_port().unwrap_or(settings.port);
     let exe_path = current_exe_path_string();
@@ -326,7 +344,8 @@ pub async fn update_settings_and_apply(
 ) -> Result<McpStatusSnapshot, String> {
     let clean = settings.normalized();
     if clean.enabled {
-        let _ = ensure_mcp_token()?;
+        let token = ensure_mcp_token()?;
+        state.mcp.set_runtime_token(token);
         let active = state.mcp.active_port();
         if active != Some(clean.port) {
             start_http_server(state.clone(), clean.port).await?;
@@ -343,7 +362,9 @@ pub fn auto_start_if_enabled(state: AppState) {
     if !settings.enabled {
         return;
     }
-    let _ = ensure_mcp_token();
+    if let Ok(token) = ensure_mcp_token() {
+        state.mcp.set_runtime_token(token);
+    }
     tauri::async_runtime::spawn(async move {
         if let Err(err) = start_http_server(state.clone(), settings.port).await {
             eprintln!("LocalioSound Studio MCP auto-start failed: {err}");
@@ -519,10 +540,7 @@ async fn handle_http_connection(state: AppState, mut stream: TcpStream) -> Resul
         .await;
     }
 
-    let expected_token = get_secret(MCP_AUTH_TOKEN_KEY)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let expected_token = state.mcp.resolve_token().unwrap_or_default();
     let provided = auth_header
         .as_deref()
         .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
@@ -1932,7 +1950,8 @@ mod tests {
     #[tokio::test]
     async fn mcp_http_loopback_auth_and_rpc() {
         let state = test_app_state();
-        let token = ensure_mcp_token().expect("ensure keychain token");
+        let token = "lsmcp_test_loopback_token".to_string();
+        state.mcp.set_runtime_token(token.clone());
         let port = start_http_server(state.clone(), 0).await.expect("bind ephemeral port");
         let base = format!("http://127.0.0.1:{port}");
 

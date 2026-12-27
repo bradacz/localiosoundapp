@@ -4288,7 +4288,8 @@ async fn update_mcp_settings(
 
 #[tauri::command]
 async fn regenerate_mcp_token(state: State<'_, AppState>) -> Result<mcp::McpStatusSnapshot, String> {
-    let _ = mcp::regenerate_mcp_token()?;
+    let token = mcp::regenerate_mcp_token()?;
+    state.mcp.set_runtime_token(token);
     Ok(mcp::get_status_snapshot(state.inner()))
 }
 
