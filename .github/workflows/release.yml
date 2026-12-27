@@ -42,15 +42,15 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             platform_key: darwin-aarch64
-            args: --target aarch64-apple-darwin --bundles dmg --config tauri.updater.conf.json
+            args: --target aarch64-apple-darwin --bundles dmg --config tauri.updater.generated.conf.json
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform_key: windows-x86_64
-            args: --bundles msi,nsis --config tauri.updater.conf.json
+            args: --bundles msi,nsis --config tauri.updater.generated.conf.json
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             platform_key: linux-x86_64
-            args: --bundles appimage,deb --config tauri.updater.conf.json
+            args: --bundles appimage,deb --config tauri.updater.generated.conf.json
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -71,6 +71,64 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libsecret-1-dev
       - run: npm --prefix app ci
+      - name: Prepare updater config & optional signing env
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+          BUNNY_CDN_URL: ${{ vars.BUNNY_CDN_URL }}
+          RAW_TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          RAW_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          RAW_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          RAW_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          RAW_APPLE_ID: ${{ secrets.APPLE_ID }}
+          RAW_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          RAW_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, pathlib, sys, uuid
+
+          pubkey = os.environ.get("TAURI_UPDATER_PUBKEY", "").strip()
+          if not pubkey:
+              sys.exit("TAURI_UPDATER_PUBKEY GitHub variable is empty or missing.")
+
+          cdn = os.environ.get("BUNNY_CDN_URL", "").strip().rstrip("/")
+          endpoints = [f"{cdn}/releases/latest.json"] if cdn else []
+          cfg = {
+              "bundle": {"createUpdaterArtifacts": True},
+              "plugins": {
+                  "updater": {
+                      "pubkey": pubkey,
+                      "endpoints": endpoints,
+                  }
+              },
+          }
+          out_path = pathlib.Path("src-tauri/tauri.updater.generated.conf.json")
+          out_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+          gh_env_path = os.environ.get("GITHUB_ENV")
+          if gh_env_path:
+              def emit_env(name: str, value: str) -> None:
+                  delim = f"EOF_{uuid.uuid4().hex}"
+                  with open(gh_env_path, "a", encoding="utf-8") as fh:
+                      fh.write(f"{name}<<{delim}\n{value}\n{delim}\n")
+
+              priv_pw = os.environ.get("RAW_TAURI_SIGNING_PRIVATE_KEY_PASSWORD", "")
+              if priv_pw:
+                  emit_env("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", priv_pw)
+
+              apple_cert = os.environ.get("RAW_APPLE_CERTIFICATE", "").strip()
+              if apple_cert:
+                  for env_name, raw_name in [
+                      ("APPLE_CERTIFICATE", "RAW_APPLE_CERTIFICATE"),
+                      ("APPLE_CERTIFICATE_PASSWORD", "RAW_APPLE_CERTIFICATE_PASSWORD"),
+                      ("APPLE_SIGNING_IDENTITY", "RAW_APPLE_SIGNING_IDENTITY"),
+                      ("APPLE_ID", "RAW_APPLE_ID"),
+                      ("APPLE_PASSWORD", "RAW_APPLE_PASSWORD"),
+                      ("APPLE_TEAM_ID", "RAW_APPLE_TEAM_ID"),
+                  ]:
+                      val = os.environ.get(raw_name, "")
+                      if val.strip():
+                          emit_env(env_name, val)
+          EOF
       - name: Build & sign Tauri bundle
         uses: tauri-apps/tauri-action@v0
         env:
@@ -80,13 +138,6 @@ jobs:
           LOCALIOSOUND_UPDATER_ENDPOINT: ${{ vars.BUNNY_CDN_URL }}
           LOCALIOSOUND_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           projectPath: src-tauri
           args: ${{ matrix.args }}
