@@ -11,7 +11,8 @@ export type ProviderKind =
   | 'local_cli'
   | 'custom_http';
 
-export type NavSection = 'studio' | 'library' | 'providers' | 'queue' | 'account';
+export type NavSection = 'studio' | 'voice' | 'library' | 'providers' | 'queue' | 'account';
+export type VoiceSubTab = 'voices' | 'audiobooks' | 'dubbing';
 export type ThemeMode = 'dark' | 'light' | 'system';
 export type SlotId = 'A' | 'B' | 'C' | 'D';
 
@@ -1072,4 +1073,269 @@ export interface McpChangedEvent {
   action?: 'play' | 'pause' | 'stop' | string;
   take_id?: string | null;
   slot?: SlotId | string;
+}
+
+// ---------- Voice Lab, Audiobooks & Video Dubbing Types ----------
+
+export interface VoiceEngineView {
+  id: string;
+  kind: 'local_voice_http' | 'openai_compatible_tts' | 'elevenlabs_voice' | 'local_whisper' | 'openai_whisper_api' | string;
+  domain: 'voice_tts' | 'stt' | string;
+  name: string;
+  base_url: string | null;
+  model_id: string | null;
+  enabled: boolean;
+  is_default: boolean;
+  allowed_host: string | null;
+  config_json: string;
+  supported_languages: string[];
+  supports_cloning: boolean;
+  secret_status: SecretStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VoiceSampleQaReport {
+  duration_sec: number;
+  sample_rate_hz: number;
+  peak_dbfs: number;
+  estimated_snr_db: number;
+  noise_level: 'low' | 'medium' | 'high' | string;
+  clipping_detected: boolean;
+  recommended_ok: boolean;
+  issues: string[];
+}
+
+export interface PreparedVoiceSample {
+  wav_path: string;
+  peaks_hex: string;
+  qa: VoiceSampleQaReport;
+}
+
+export interface VoiceProfileRecord {
+  id: string;
+  name: string;
+  language: string;
+  kind: 'preset' | 'zero_shot_clone' | 'finetuned_lora' | 'cloud_cloned' | string;
+  color: string;
+  sample_paths_json: string;
+  prepared_ref_wav_path: string | null;
+  sample_duration_sec: number;
+  default_engine_id: string | null;
+  remote_voice_id: string | null;
+  checkpoint_path: string | null;
+  consent_confirmed: boolean;
+  consent_at: string | null;
+  consent_note: string | null;
+  qa_json: string | null;
+  peaks_hex: string | null;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+}
+
+export interface VoiceSynthesizeClipResult {
+  audio_path: string;
+  duration_sec: number;
+  peaks_hex: string;
+  normalized_text: string;
+  engine_name: string;
+}
+
+export interface PronunciationRuleRecord {
+  id: string;
+  project_id: string | null;
+  language: string;
+  pattern: string;
+  replacement: string;
+  is_regex: boolean;
+  enabled: boolean;
+  created_at: string;
+}
+
+export interface SpeechProjectRecord {
+  id: string;
+  session_id: string | null;
+  kind: 'voiceover' | 'audiobook' | 'video_dub' | string;
+  title: string;
+  source_language: string;
+  target_language: string;
+  source_video_path: string | null;
+  source_vocals_path: string | null;
+  source_me_path: string | null;
+  default_voice_profile_id: string | null;
+  target_lufs: number;
+  mastering_preset: 'acx' | 'podcast' | 'wav' | 'youtube' | string;
+  metadata_json: string;
+  segment_count: number;
+  ready_count: number;
+  issue_count: number;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+}
+
+export interface SpeechChapterRecord {
+  id: string;
+  project_id: string;
+  order_index: number;
+  title: string;
+  pause_before_ms: number;
+  pause_after_ms: number;
+  created_at: string;
+}
+
+export interface SpeechTakeHistoryEntry {
+  take_index: number;
+  audio_path: string;
+  duration_sec: number;
+  peaks_hex: string;
+  engine_name: string;
+  created_at: string;
+}
+
+export interface SpeechSegmentRecord {
+  id: string;
+  project_id: string;
+  chapter_id: string | null;
+  order_index: number;
+  speaker_label: string;
+  voice_profile_id: string | null;
+  source_text: string;
+  target_text: string;
+  normalized_text: string;
+  emotion_hint: string;
+  speed_ratio: number;
+  pause_after_ms: number;
+  source_start_sec: number | null;
+  source_end_sec: number | null;
+  target_start_sec: number | null;
+  target_end_sec: number | null;
+  audio_path: string | null;
+  audio_duration_sec: number | null;
+  peaks_hex: string | null;
+  take_count: number;
+  active_take_index: number;
+  take_history_json: string;
+  status: 'draft' | 'queued' | 'ready' | 'qa_warning' | 'approved' | 'failed' | string;
+  qa_wer: number | null;
+  qa_notes: string | null;
+  spoken_transcript: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SpeechProjectDetail {
+  project: SpeechProjectRecord;
+  chapters: SpeechChapterRecord[];
+  segments: SpeechSegmentRecord[];
+}
+
+export interface AudiobookExportResult {
+  output_path: string;
+  format: string;
+  duration_sec: number;
+  chapter_count: number;
+  segment_count: number;
+  target_lufs: number;
+  bytes: number;
+}
+
+export interface VideoDubStemsResult {
+  vocals_path: string;
+  me_background_path: string;
+  engine: string;
+  duration_sec: number;
+}
+
+export interface VideoDubRenderResult {
+  output_path: string;
+  duration_sec: number;
+  bytes: number;
+  cue_count: number;
+  overflow_cues: number;
+}
+
+export interface VoiceTrainingJobRecord {
+  id: string;
+  voice_profile_id: string;
+  dataset_dir: string;
+  clip_count: number;
+  total_audio_sec: number;
+  status: 'dataset_ready' | 'queued' | 'running' | 'completed' | 'failed' | string;
+  progress_pct: number;
+  steps_total: number;
+  output_checkpoint_path: string | null;
+  metrics_json: string;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+// ---------- CLI Subscription Agents, Google Colab & Producer Agent ----------
+
+export interface DetectedCliAgent {
+  kind: 'cli_antigravity' | 'cli_gemini' | 'cli_claude' | 'cli_codex' | string;
+  label: string;
+  binary_name: string;
+  found: boolean;
+  resolved_path: string | null;
+  version: string | null;
+  recommended_model: string;
+  subscription_hint_en: string;
+  subscription_hint_cs: string;
+  install_hint: string;
+}
+
+export interface ColabExportResult {
+  export_dir: string;
+  notebook_path: string;
+  bundle_zip_path: string;
+  item_count: number;
+  estimated_gpu_minutes: number;
+  colab_url: string;
+}
+
+export interface ColabCheckpointImportResult {
+  voice_profile_id: string;
+  checkpoint_path: string;
+  training_job_id: string;
+}
+
+export interface ColabAudiobookImportResult {
+  project_id: string;
+  imported_count: number;
+  skipped_count: number;
+  warnings: string[];
+}
+
+export interface ProducerChatTurn {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface ProducerActionProposal {
+  id: string;
+  action: string;
+  label: string;
+  description: string;
+  payload: Record<string, unknown>;
+  requires_confirmation: boolean;
+}
+
+export interface ProducerChatResponse {
+  reply: string;
+  llm_name: string;
+  llm_kind: string;
+  proposed_actions: ProducerActionProposal[];
+}
+
+export interface ProducerActionExecutionResult {
+  ok: boolean;
+  message: string;
+  created_id: string | null;
+  navigate_to: string | null;
+  fill_composer: Record<string, unknown> | null;
+  colab_export: ColabExportResult | null;
 }

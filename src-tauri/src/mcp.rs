@@ -1,7 +1,11 @@
 use crate::ai_assist::propose_smart_cuts;
 use crate::db::TakeMetadataUpdate;
 use crate::providers::drivers::fetch_provider_credits;
-use crate::secrets::{get_secret, mask_secret, provider_secret_key, set_secret, MCP_AUTH_TOKEN_KEY};
+use crate::secrets::{
+    get_secret, mask_secret, provider_secret_key, set_secret, voice_engine_secret_key,
+    MCP_AUTH_TOKEN_KEY,
+};
+use crate::voice::{is_local_voice_engine, normalize_speech_text, synthesize_voice_wav, SynthesizeVoiceParams};
 use crate::style::SessionStyleDna;
 use crate::sync::get_valid_access_token;
 use crate::video_studio::build_video_music_plan;
@@ -1438,6 +1442,106 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<Value, 
                 "variants_generated": takes.len()
             }))
         }
+        "list_voice_profiles" => {
+            let db = state.db.lock().map_err(|e| e.to_string())?;
+            let profiles = db.list_voice_profiles()?;
+            Ok(json!({ "voice_profiles": profiles, "count": profiles.len() }))
+        }
+        "list_speech_projects" => {
+            let db = state.db.lock().map_err(|e| e.to_string())?;
+            let projects = db.list_speech_projects()?;
+            Ok(json!({ "speech_projects": projects, "count": projects.len() }))
+        }
+        "create_speech_project" => {
+            require_writes(&settings)?;
+            let kind = arg_str(args, "kind").unwrap_or("audiobook");
+            if !matches!(kind, "voiceover" | "audiobook" | "video_dub") {
+                return Err("kind must be 'voiceover', 'audiobook', or 'video_dub'.".to_string());
+            }
+            let title = arg_str(args, "title")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "title is required.".to_string())?;
+            let source_lang = arg_str(args, "source_language").unwrap_or("en");
+            let target_lang = arg_str(args, "target_language").unwrap_or("en");
+            let voice_id = arg_str(args, "default_voice_profile_id");
+            let db = state.db.lock().map_err(|e| e.to_string())?;
+            let created = db.create_speech_project(kind, title, source_lang, target_lang, None, voice_id)?;
+            emit_refresh(state, None);
+            Ok(json!({ "project": created }))
+        }
+        "synthesize_voice_clip" => {
+            require_writes(&settings)?;
+            let voice_id = arg_str(args, "voice_profile_id")
+                .ok_or_else(|| "voice_profile_id is required.".to_string())?;
+            let text = arg_str(args, "text")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "text is required.".to_string())?;
+            let requested_engine_id = arg_str(args, "engine_id");
+
+            let (profile, engine, rules) = {
+                let db = state.db.lock().map_err(|e| e.to_string())?;
+                let profile = db
+                    .get_voice_profile(voice_id)?
+                    .ok_or_else(|| "Voice profile not found.".to_string())?;
+                let engine = if let Some(eid) = requested_engine_id {
+                    db.get_voice_engine(eid)?
+                } else if let Some(ref deid) = profile.default_engine_id {
+                    db.get_voice_engine(deid)?
+                } else {
+                    None
+                }
+                .or(db.get_default_voice_engine("voice_tts")?)
+                .ok_or_else(|| "No enabled Voice TTS engine configured.".to_string())?;
+                let rules = db.list_pronunciation_rules(None)?;
+                (profile, engine, rules)
+            };
+
+            if profile.kind != "preset" && !profile.consent_confirmed {
+                return Err("CONSENT_REQUIRED: Cloned voice profile has not been consented by the user.".to_string());
+            }
+            let local_engine = is_local_voice_engine(&engine.kind)
+                || engine
+                    .base_url
+                    .as_deref()
+                    .map(|u| u.contains("127.0.0.1") || u.contains("localhost"))
+                    .unwrap_or(false);
+            if !local_engine && !settings.allow_paid_generation {
+                return Err("Paid cloud voice synthesis via MCP is disabled (enable allow_paid_generation in Settings -> MCP).".to_string());
+            }
+
+            let lang = arg_str(args, "language").unwrap_or(&profile.language);
+            let normalized = normalize_speech_text(text, lang, &rules);
+            let secret = get_secret(&voice_engine_secret_key(&engine.id)).ok().flatten();
+            let job_id = format!("mcp_vc_{}", Uuid::new_v4().simple());
+            let wav = synthesize_voice_wav(SynthesizeVoiceParams {
+                engine: &engine,
+                secret: secret.as_deref(),
+                profile: &profile,
+                text: &normalized,
+                language: lang,
+                speed: args.get("speed").and_then(|v| v.as_f64()).unwrap_or(1.0),
+                expressiveness: args.get("expressiveness").and_then(|v| v.as_f64()).unwrap_or(0.55),
+                emotion_hint: arg_str(args, "emotion").unwrap_or("calm"),
+                job_id: &job_id,
+                custom_ffmpeg: None,
+            })
+            .await?;
+
+            let out_dir = state.media_dir.join("speech").join("clips");
+            std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+            let out_path = out_dir.join(format!("{job_id}.wav"));
+            std::fs::write(&out_path, &wav).map_err(|e| e.to_string())?;
+            emit_refresh(state, None);
+            Ok(json!({
+                "audio_path": out_path.to_string_lossy(),
+                "normalized_text": normalized,
+                "engine": engine.name,
+                "bytes": wav.len(),
+                "ai_act_art50_marked": true
+            }))
+        }
         other => Err(format!("Unknown MCP tool: {other}")),
     }
 }
@@ -1698,6 +1802,48 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "list_voice_profiles",
+            "description": "List local private voice profiles (presets and consented zero-shot clones) in Voice Lab.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "list_speech_projects",
+            "description": "List Audiobook, Video Dubbing, and Voiceover projects with segment readiness counts.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "create_speech_project",
+            "description": "Create a new Audiobook, Video Dubbing, or Voiceover project.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["title"],
+                "properties": {
+                    "title": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["audiobook", "video_dub", "voiceover"] },
+                    "source_language": { "type": "string" },
+                    "target_language": { "type": "string" },
+                    "default_voice_profile_id": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "synthesize_voice_clip",
+            "description": "Synthesize a private speech WAV clip using a consented voice profile (respects allow_paid_generation for cloud engines).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["voice_profile_id", "text"],
+                "properties": {
+                    "voice_profile_id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "engine_id": { "type": "string" },
+                    "language": { "type": "string" },
+                    "speed": { "type": "number", "minimum": 0.75, "maximum": 1.35 },
+                    "expressiveness": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "emotion": { "type": "string" }
+                }
+            }
+        }),
     ]
 }
 
@@ -1741,7 +1887,7 @@ mod tests {
         .await
         .unwrap();
         let tools = tools_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 20);
+        assert_eq!(tools.len(), 24);
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for forbidden in ["publish_to_library", "empty_trash", "delete_provider_secret", "save_provider"] {
             assert!(!names.contains(&forbidden), "forbidden tool exposed: {forbidden}");

@@ -333,7 +333,7 @@ pub struct ProductionAnalytics {
 }
 
 pub struct StudioDb {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl StudioDb {
@@ -345,7 +345,9 @@ impl StudioDb {
         let conn = Connection::open(path).map_err(|e| format!("Cannot open SQLite DB: {e}"))?;
         let db = Self { conn };
         db.init()?;
+        db.init_voice_schema()?;
         db.seed_defaults()?;
+        db.seed_voice_defaults()?;
         let _ = db.migrate_legacy_private_origins();
         let _ = db.recover_interrupted_uploads();
         let _ = db.recover_interrupted_generation_jobs();
@@ -357,7 +359,9 @@ impl StudioDb {
         let conn = Connection::open_in_memory().map_err(|e| format!("Cannot open memory DB: {e}"))?;
         let db = Self { conn };
         db.init()?;
+        db.init_voice_schema()?;
         db.seed_defaults()?;
+        db.seed_voice_defaults()?;
         let _ = db.migrate_legacy_private_origins();
         let _ = db.recover_interrupted_uploads();
         let _ = db.recover_interrupted_generation_jobs();

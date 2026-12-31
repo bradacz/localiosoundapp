@@ -4,10 +4,12 @@ mod ai_assist;
 mod app_info;
 mod audio;
 mod backup;
+mod colab;
 mod db;
 mod mcp;
 mod media;
 mod menu;
+mod producer_agent;
 mod prototypes;
 mod providers;
 mod secrets;
@@ -16,6 +18,9 @@ mod style;
 mod sync;
 mod updater;
 mod video_studio;
+mod voice;
+mod voice_commands;
+mod voice_db;
 
 use audio::{
     analyze_wav_qa, apply_mastering_chain_wav_with_provenance, classify_duration_bucket,
@@ -59,7 +64,10 @@ use video_studio::{
 };
 use providers::custom_http::CustomHttpConfig;
 use providers::drivers::{execute_generation, fetch_provider_credits, test_provider_connection};
-use providers::llm::{draft_lyrics, enhance_prompt, suggest_metadata, test_llm_connection, SuggestedMetadata};
+use providers::llm::{
+    detect_cli_agents, draft_lyrics, enhance_prompt, suggest_metadata, test_llm_connection,
+    DetectedCliAgent, SuggestedMetadata,
+};
 use providers::security::{build_safe_http_client, validate_provider_url};
 use providers::types::{
     default_distribution_rights, effective_capabilities_for_provider, is_vertex_lyria,
@@ -1435,6 +1443,239 @@ fn save_llm(state: State<'_, AppState>, input: SaveLlmInput) -> Result<LlmView, 
 fn delete_llm(state: State<'_, AppState>, id: String) -> Result<(), String> {
     let _ = delete_secret(&llm_secret_key(&id));
     state.db.lock().map_err(|_| "DB lock")?.delete_llm(&id)
+}
+
+#[tauri::command]
+async fn detect_cli_agents_cmd() -> Result<Vec<DetectedCliAgent>, String> {
+    Ok(detect_cli_agents().await)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn export_voice_lora_colab_cmd(
+    state: State<'_, AppState>,
+    voice_profile_id: String,
+) -> Result<colab::ColabExportResult, String> {
+    let (profile, latest_job) = {
+        let db = state.db.lock().map_err(|_| "DB lock")?;
+        let profile = db
+            .get_voice_profile(&voice_profile_id)?
+            .ok_or_else(|| "Voice profile not found.".to_string())?;
+        let latest_job = db
+            .list_voice_training_jobs(Some(&voice_profile_id))?
+            .into_iter()
+            .next();
+        (profile, latest_job)
+    };
+    let out_root = dirs::audio_dir()
+        .or_else(dirs::download_dir)
+        .unwrap_or_else(|| state.media_dir.clone())
+        .join("LocalioSound Colab");
+    colab::export_voice_lora_colab(&profile, latest_job.as_ref(), &out_root)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn pick_colab_file_cmd(mode: Option<String>) -> Result<Option<String>, String> {
+    let is_checkpoint = mode.as_deref() == Some("checkpoint");
+    #[cfg(target_os = "macos")]
+    {
+        let prompt = if is_checkpoint {
+            "Select Colab Voice Checkpoint (.zip, .pt, .safetensors)"
+        } else {
+            "Select Colab rendered_segments.zip"
+        };
+        let types = if is_checkpoint {
+            "{\"public.zip-archive\", \"zip\", \"pt\", \"pth\", \"safetensors\", \"ckpt\"}"
+        } else {
+            "{\"public.zip-archive\", \"zip\"}"
+        };
+        let script = format!("POSIX path of (choose file of type {types} with prompt \"{prompt}\")");
+        let out = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if s.is_empty() { None } else { Some(s) });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let filter = if is_checkpoint {
+            "Colab Checkpoints (*.zip;*.pt;*.safetensors;*.ckpt)|*.zip;*.pt;*.safetensors;*.ckpt|All files (*.*)|*.*"
+        } else {
+            "Colab ZIP (*.zip)|*.zip|All files (*.*)|*.*"
+        };
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Select Colab Output'; $d.Filter = '{filter}'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }}"
+        );
+        let out = std::process::Command::new("powershell")
+            .creation_flags(0x0800_0000)
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if s.is_empty() { None } else { Some(s) });
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let filter = if is_checkpoint {
+            "--file-filter=*.zip *.pt *.safetensors *.ckpt"
+        } else {
+            "--file-filter=*.zip"
+        };
+        let out = std::process::Command::new("zenity")
+            .args(["--file-selection", "--title=Select Colab Output", filter])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok(if s.is_empty() { None } else { Some(s) })
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn import_voice_colab_checkpoint_cmd(
+    state: State<'_, AppState>,
+    voice_profile_id: String,
+    file_path: String,
+) -> Result<colab::ColabCheckpointImportResult, String> {
+    let db = state.db.lock().map_err(|_| "DB lock")?;
+    colab::import_voice_colab_checkpoint(
+        &db,
+        &state.media_dir,
+        &voice_profile_id,
+        std::path::Path::new(&file_path),
+    )
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn export_audiobook_colab_cmd(
+    state: State<'_, AppState>,
+    project_id: String,
+    engine_preset: Option<String>,
+) -> Result<colab::ColabExportResult, String> {
+    let (project, chapters, segments, profiles) = {
+        let db = state.db.lock().map_err(|_| "DB lock")?;
+        let project = db
+            .get_speech_project(&project_id)?
+            .ok_or_else(|| "Audiobook project not found.".to_string())?;
+        let chapters = db.list_speech_chapters(&project_id)?;
+        let segments = db.list_speech_segments(&project_id)?;
+        let profiles = db.list_voice_profiles()?;
+        (project, chapters, segments, profiles)
+    };
+    let out_root = dirs::audio_dir()
+        .or_else(dirs::download_dir)
+        .unwrap_or_else(|| state.media_dir.clone())
+        .join("LocalioSound Colab");
+    colab::export_audiobook_colab(
+        &project,
+        &chapters,
+        &segments,
+        &profiles,
+        engine_preset.as_deref().unwrap_or("chatterbox"),
+        &out_root,
+    )
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn import_audiobook_colab_wavs_cmd(
+    state: State<'_, AppState>,
+    project_id: String,
+    archive_path: String,
+) -> Result<colab::ColabAudiobookImportResult, String> {
+    let db = state.db.lock().map_err(|_| "DB lock")?;
+    colab::import_audiobook_colab_wavs(
+        &db,
+        &state.media_dir,
+        &project_id,
+        std::path::Path::new(&archive_path),
+    )
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn producer_agent_chat_cmd(
+    state: State<'_, AppState>,
+    message: String,
+    history: Vec<producer_agent::ProducerChatTurn>,
+    llm_id: Option<String>,
+    active_section: String,
+    active_session_id: Option<String>,
+    active_speech_project_id: Option<String>,
+    lang: String,
+) -> Result<producer_agent::ProducerChatResponse, String> {
+    let (cfg, studio_context) = {
+        let db = state.db.lock().map_err(|_| "DB lock")?;
+        let list = db.list_llms()?;
+        let found = match llm_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(id) => list.into_iter().find(|l| l.id == id),
+            None => list
+                .iter()
+                .find(|l| l.is_default && l.enabled)
+                .or_else(|| list.iter().find(|l| l.enabled))
+                .cloned(),
+        }
+        .ok_or_else(|| {
+            "Configure a Co-pilot LLM or CLI Agent (Antigravity, Gemini CLI, Claude Code, Codex, Ollama) in AI Engine Hub first."
+                .to_string()
+        })?;
+        let ctx = producer_agent::build_studio_context_summary(
+            &db,
+            &active_section,
+            active_session_id.as_deref(),
+            active_speech_project_id.as_deref(),
+        );
+        (found, ctx)
+    };
+    let secret = get_secret(&llm_secret_key(&cfg.id)).ok().flatten();
+    producer_agent::run_producer_agent_chat(
+        &state.http,
+        &cfg,
+        secret.as_deref(),
+        &studio_context,
+        &history,
+        &message,
+        &lang,
+    )
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn execute_producer_action_cmd(
+    state: State<'_, AppState>,
+    action: String,
+    payload: serde_json::Value,
+    llm_id: Option<String>,
+) -> Result<producer_agent::ProducerActionExecutionResult, String> {
+    let llm_opt = {
+        let db = state.db.lock().map_err(|_| "DB lock")?;
+        let list = db.list_llms()?;
+        match llm_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(id) => list.into_iter().find(|l| l.id == id),
+            None => list
+                .iter()
+                .find(|l| l.is_default && l.enabled)
+                .or_else(|| list.iter().find(|l| l.enabled))
+                .cloned(),
+        }
+    };
+    let secret = llm_opt
+        .as_ref()
+        .and_then(|c| get_secret(&llm_secret_key(&c.id)).ok().flatten());
+    let llm_pair = llm_opt.as_ref().map(|c| (c, secret.as_deref()));
+    producer_agent::execute_producer_action(
+        &state.http,
+        &state.db,
+        &state.media_dir,
+        llm_pair,
+        &action,
+        &payload,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -4388,6 +4629,14 @@ fn main() {
             save_llm,
             delete_llm,
             test_llm,
+            detect_cli_agents_cmd,
+            export_voice_lora_colab_cmd,
+            pick_colab_file_cmd,
+            import_voice_colab_checkpoint_cmd,
+            export_audiobook_colab_cmd,
+            import_audiobook_colab_wavs_cmd,
+            producer_agent_chat_cmd,
+            execute_producer_action_cmd,
             copilot_enhance_prompt,
             copilot_draft_lyrics,
             copilot_suggest_metadata,
@@ -4501,6 +4750,43 @@ fn main() {
             update_mcp_settings,
             regenerate_mcp_token,
             get_mcp_client_config,
+            voice_commands::list_voice_engines_cmd,
+            voice_commands::save_voice_engine_cmd,
+            voice_commands::delete_voice_engine_cmd,
+            voice_commands::test_voice_engine_cmd,
+            voice_commands::list_voice_profiles_cmd,
+            voice_commands::prepare_voice_sample_cmd,
+            voice_commands::save_recorded_voice_sample_cmd,
+            voice_commands::save_voice_profile_cmd,
+            voice_commands::delete_voice_profile_cmd,
+            voice_commands::synthesize_voice_clip_cmd,
+            voice_commands::send_voice_clip_to_session_cmd,
+            voice_commands::list_pronunciation_rules_cmd,
+            voice_commands::save_pronunciation_rule_cmd,
+            voice_commands::delete_pronunciation_rule_cmd,
+            voice_commands::list_speech_projects_cmd,
+            voice_commands::create_speech_project_cmd,
+            voice_commands::delete_speech_project_cmd,
+            voice_commands::get_speech_project_detail_cmd,
+            voice_commands::pick_audiobook_file_cmd,
+            voice_commands::import_audiobook_source_cmd,
+            voice_commands::update_speech_segment_cmd,
+            voice_commands::generate_speech_segment_cmd,
+            voice_commands::verify_speech_segment_qa_cmd,
+            voice_commands::auto_cast_audiobook_llm_cmd,
+            voice_commands::export_audiobook_cmd,
+            voice_commands::prepare_video_dub_cmd,
+            voice_commands::transcribe_video_dub_cmd,
+            voice_commands::fit_dub_cue_isochrony_llm_cmd,
+            voice_commands::extract_speaker_clone_from_dub_cmd,
+            voice_commands::render_video_dub_mp4_cmd,
+            voice_commands::add_speech_segment_cmd,
+            voice_commands::delete_speech_segment_cmd,
+            voice_commands::render_dub_preview_audio_cmd,
+            voice_commands::clone_voice_to_elevenlabs_cmd,
+            voice_commands::list_voice_training_jobs_cmd,
+            voice_commands::build_voice_training_dataset_cmd,
+            voice_commands::preview_normalized_text_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while building LocalioSound Studio desktop app");

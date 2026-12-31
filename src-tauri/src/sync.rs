@@ -664,6 +664,7 @@ pub fn is_public_upload_blocked(provider_origin: &str, model_revision: &str) -> 
         || origin.starts_with("private:")
         || origin.starts_with("dsp:")
         || origin.starts_with("import:")
+        || origin.starts_with("voice:")
         || rev.ends_with("-demo")
         || rev.contains("+dsp-synth")
 }

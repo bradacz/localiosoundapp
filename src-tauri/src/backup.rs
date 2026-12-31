@@ -1,5 +1,9 @@
 use crate::audio::compute_bytes_sha256;
 use crate::db::{SessionRecord, StudioDb, TakeCutRecord, TakeRecord};
+use crate::voice_db::{
+    PronunciationRuleRecord, SpeechChapterRecord, SpeechProjectRecord, SpeechSegmentRecord,
+    VoiceProfileRecord,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -8,7 +12,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-pub const BACKUP_FORMAT_VERSION: u32 = 1;
+pub const BACKUP_FORMAT_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupFileEntry {
@@ -73,6 +77,19 @@ pub struct BackupRefEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupVoiceProfileEntry {
+    pub archive_ref_wav_path: Option<String>,
+    pub record: VoiceProfileRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupSpeechProjectBundle {
+    pub project: SpeechProjectRecord,
+    pub chapters: Vec<SpeechChapterRecord>,
+    pub segments: Vec<SpeechSegmentRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupManifest {
     pub format_version: u32,
     pub app_version: String,
@@ -93,6 +110,12 @@ pub struct BackupManifest {
     pub video_timeline_json: Option<String>,
     #[serde(default)]
     pub extra_refs: Vec<BackupRefEntry>,
+    #[serde(default)]
+    pub voice_profiles: Vec<BackupVoiceProfileEntry>,
+    #[serde(default)]
+    pub speech_projects: Vec<BackupSpeechProjectBundle>,
+    #[serde(default)]
+    pub pronunciation_rules: Vec<PronunciationRuleRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -780,6 +803,50 @@ pub fn export_backup(
     let video_timeline_json = vt_raw_opt
         .map(|raw| rewrite_video_timeline_paths(&raw, &host_to_archive, None, None));
 
+    // v2: Archive local voice profiles (with prepared WAV samples) & speech projects (never API keys!)
+    let mut voice_profiles = Vec::new();
+    if let Ok(all_vp) = db.list_voice_profiles() {
+        for (idx, vp) in all_vp.into_iter().filter(|v| v.kind != "preset").enumerate() {
+            let mut archive_ref_wav_path = None;
+            if let Some(ref p) = vp.prepared_ref_wav_path {
+                let pbuf = Path::new(p);
+                if pbuf.exists() {
+                    if let Ok(data) = fs::read(pbuf) {
+                        let ap = format!("voices/vp_{idx:03}.wav");
+                        if ap.len() <= 96 {
+                            let sha = compute_bytes_sha256(&data);
+                            files.push(BackupFileEntry {
+                                archive_path: ap.clone(),
+                                sha256: sha,
+                                bytes: data.len() as u64,
+                            });
+                            archive_blobs.push((ap.clone(), data));
+                            archive_ref_wav_path = Some(ap);
+                        }
+                    }
+                }
+            }
+            voice_profiles.push(BackupVoiceProfileEntry {
+                archive_ref_wav_path,
+                record: vp,
+            });
+        }
+    }
+
+    let mut speech_projects = Vec::new();
+    if let Ok(all_sp) = db.list_speech_projects() {
+        for sp in all_sp {
+            let chapters = db.list_speech_chapters(&sp.id).unwrap_or_default();
+            let segments = db.list_speech_segments(&sp.id).unwrap_or_default();
+            speech_projects.push(BackupSpeechProjectBundle {
+                project: sp,
+                chapters,
+                segments,
+            });
+        }
+    }
+    let pronunciation_rules = db.list_pronunciation_rules(None).unwrap_or_default();
+
     let manifest = BackupManifest {
         format_version: BACKUP_FORMAT_VERSION,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -796,6 +863,9 @@ pub fn export_backup(
         mixer_states,
         video_timeline_json,
         extra_refs,
+        voice_profiles,
+        speech_projects,
+        pronunciation_rules,
     };
 
     let manifest_bytes =
@@ -844,9 +914,9 @@ pub fn restore_backup(
         .ok_or_else(|| "Backup archive is missing manifest.json.".to_string())?;
     let manifest: BackupManifest = serde_json::from_slice(manifest_bytes)
         .map_err(|e| format!("Invalid backup manifest.json: {e}"))?;
-    if manifest.format_version != BACKUP_FORMAT_VERSION {
+    if manifest.format_version == 0 || manifest.format_version > BACKUP_FORMAT_VERSION {
         return Err(format!(
-            "Unsupported backup format version {} (expected {}).",
+            "Unsupported backup format version {} (supported 1..={}).",
             manifest.format_version, BACKUP_FORMAT_VERSION
         ));
     }
@@ -1154,6 +1224,79 @@ pub fn restore_backup(
         let _ = db.save_video_timeline(&new_sess.id, &remapped);
     }
 
+    // v2: Restore voice profiles, pronunciation rules, and speech projects safely with fresh IDs
+    let mut voice_id_map: HashMap<String, String> = HashMap::new();
+    if !manifest.voice_profiles.is_empty() {
+        let voices_dir = media_dir.join("voices");
+        let _ = fs::create_dir_all(&voices_dir);
+        for vpe in &manifest.voice_profiles {
+            let mut rec = vpe.record.clone();
+            let old_vid = rec.id.clone();
+            let new_vid = format!("vp_{}", Uuid::new_v4().simple());
+            rec.id = new_vid.clone();
+            rec.prepared_ref_wav_path = None;
+            if let Some(ref ap) = vpe.archive_ref_wav_path {
+                if let Some(blob) = entries.get(ap) {
+                    let out_wav = voices_dir.join(format!("{new_vid}_ref.wav"));
+                    if fs::write(&out_wav, blob).is_ok() {
+                        rec.prepared_ref_wav_path = Some(out_wav.to_string_lossy().to_string());
+                    }
+                }
+            }
+            if db.upsert_voice_profile(&rec).is_ok() {
+                voice_id_map.insert(old_vid, new_vid);
+            }
+        }
+    }
+    for rule in &manifest.pronunciation_rules {
+        let mut r = rule.clone();
+        r.id = format!("pr_{}", Uuid::new_v4().simple());
+        r.project_id = None;
+        let _ = db.upsert_pronunciation_rule(&r);
+    }
+    for spb in &manifest.speech_projects {
+        let mapped_vp = spb
+            .project
+            .default_voice_profile_id
+            .as_deref()
+            .and_then(|old| voice_id_map.get(old).map(String::as_str).or(Some(old)));
+        if let Ok(restored_sp) = db.create_speech_project(
+            &spb.project.kind,
+            &format!("{} (Restored)", spb.project.title),
+            &spb.project.source_language,
+            &spb.project.target_language,
+            None,
+            mapped_vp,
+        ) {
+            let mut ch_map: HashMap<String, String> = HashMap::new();
+            for ch in &spb.chapters {
+                let mut new_ch = ch.clone();
+                let old_ch_id = new_ch.id.clone();
+                new_ch.id = format!("ch_{}", Uuid::new_v4().simple());
+                new_ch.project_id = restored_sp.id.clone();
+                if db.insert_speech_chapter(&new_ch).is_ok() {
+                    ch_map.insert(old_ch_id, new_ch.id);
+                }
+            }
+            for seg in &spb.segments {
+                let mut new_seg = seg.clone();
+                new_seg.id = format!("seg_{}", Uuid::new_v4().simple());
+                new_seg.project_id = restored_sp.id.clone();
+                new_seg.chapter_id = new_seg
+                    .chapter_id
+                    .as_deref()
+                    .and_then(|old| ch_map.get(old).cloned());
+                new_seg.voice_profile_id = new_seg
+                    .voice_profile_id
+                    .as_deref()
+                    .and_then(|old| voice_id_map.get(old).cloned().or_else(|| Some(old.to_string())));
+                new_seg.audio_path = None;
+                new_seg.status = "draft".into();
+                let _ = db.upsert_speech_segment(&new_seg);
+            }
+        }
+    }
+
     db.get_session(&new_sess.id)?
         .ok_or_else(|| "Restored session could not be loaded.".to_string())
 }
@@ -1220,9 +1363,9 @@ pub(crate) fn read_backup_manifest_only(archive_path: &Path) -> Result<BackupMan
         .ok_or_else(|| "Backup archive is missing manifest.json.".to_string())?;
     let manifest: BackupManifest = serde_json::from_slice(raw)
         .map_err(|e| format!("Invalid backup manifest.json: {e}"))?;
-    if manifest.format_version != BACKUP_FORMAT_VERSION {
+    if manifest.format_version == 0 || manifest.format_version > BACKUP_FORMAT_VERSION {
         return Err(format!(
-            "Unsupported backup format version {} (expected {}).",
+            "Unsupported backup format version {} (supported 1..={}).",
             manifest.format_version, BACKUP_FORMAT_VERSION
         ));
     }
@@ -1402,6 +1545,9 @@ mod tests {
             mixer_states: vec![],
             video_timeline_json: None,
             extra_refs: vec![],
+            voice_profiles: vec![],
+            speech_projects: vec![],
+            pronunciation_rules: vec![],
         };
         {
             let mut out = File::create(&bad_tar).unwrap();

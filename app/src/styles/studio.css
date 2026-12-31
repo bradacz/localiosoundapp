@@ -205,12 +205,17 @@ html[data-theme="light"] .text-sky-300,
 html[data-theme="light"] .text-sky-400 {
   color: #0369A1;
 }
+html[data-theme="light"] .text-teal-300,
+html[data-theme="light"] .text-teal-400 {
+  color: #0F766E;
+}
 
 /* Preserve crisp white foreground on solid accent & gradient buttons */
 html[data-theme="light"] .bg-\[\#FF5A36\].text-white,
 html[data-theme="light"] .bg-\[\#FF5A36\] .text-white,
 html[data-theme="light"] .bg-\[\#FF6E4E\].text-white,
 html[data-theme="light"] .bg-sky-500.text-white,
+html[data-theme="light"] .bg-teal-500.text-white,
 html[data-theme="light"] .bg-emerald-500.text-white,
 html[data-theme="light"] .bg-amber-500.text-white,
 html[data-theme="light"] .bg-gradient-to-r.text-white,
@@ -223,6 +228,7 @@ html[data-theme="light"] .fill-white {
 
 /* Modal backdrop softening in light mode */
 html[data-theme="light"] .bg-black\/60,
+html[data-theme="light"] .bg-black\/65,
 html[data-theme="light"] .bg-black\/70 {
   background-color: rgba(15, 23, 42, 0.35);
 }

@@ -1,0 +1,13 @@
+# LocalioSound Local Voice Worker Dependencies (install what matches your hardware)
+#
+# 1) Fast English Audiobooks (CPU / Apple Silicon / CUDA):
+#    pip install kokoro soundfile numpy
+#
+# 2) Zero-Shot Expressive Voice Cloning (Apple Silicon MPS / NVIDIA CUDA):
+#    pip install chatterbox-tts torchaudio
+#
+# 3) Local Whisper STT & Audiobook QA:
+#    macOS Apple Silicon:  pip install mlx-whisper
+#    Linux / Windows GPU:  pip install faster-whisper
+#
+# Standard library only is needed when running with VOICE_DRY_RUN=1.

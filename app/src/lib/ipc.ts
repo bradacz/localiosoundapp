@@ -36,6 +36,9 @@ import type {
   BackupExportResult,
   BackupPreview,
   CloudLibraryTrack,
+  ColabAudiobookImportResult,
+  ColabCheckpointImportResult,
+  ColabExportResult,
   CollectionRecord,
   ConnectionTestResult,
   CostEstimate,
@@ -46,6 +49,7 @@ import type {
   DawExportResult,
   DeleteImpact,
   DesktopDeviceInfo,
+  DetectedCliAgent,
   DiagnosticsSnapshot,
   DuplicateGroupRecord,
   EditorState,
@@ -65,6 +69,9 @@ import type {
   MusicCueSuggestion,
   MyDesktopTrack,
   PkceStartInfo,
+  ProducerActionExecutionResult,
+  ProducerChatResponse,
+  ProducerChatTurn,
   ProductionAnalytics,
   ProjectPackResult,
   PromptTemplateRecord,
@@ -1748,7 +1755,7 @@ export const desktopApi = {
       },
       token_configured: false,
       masked_token: null,
-      tool_count: 20,
+      tool_count: 24,
       clients: [
         {
           id: 'codex',
@@ -1796,4 +1803,103 @@ export const desktopApi = {
     if (!isTauriRuntime()) return () => {};
     return listen<McpChangedEvent>('studio://mcp-changed', (ev) => cb(ev.payload));
   },
+
+  // ---------- CLI Subscription Agents, Google Colab & Producer Agent ----------
+  detectCliAgents: () =>
+    call<DetectedCliAgent[]>('detect_cli_agents_cmd', undefined, () => [
+      {
+        kind: 'cli_antigravity',
+        label: 'Google Antigravity CLI (agy)',
+        binary_name: 'agy',
+        found: false,
+        resolved_path: null,
+        version: null,
+        recommended_model: 'gemini-4-neon',
+        subscription_hint_en: 'Included with Google AI Pro / Ultra (Neon, Carbon, Hydrogen)',
+        subscription_hint_cs: 'Součást Google AI Pro / Ultra (Gemini 4 Neon, Carbon, Hydrogen)',
+        install_hint: 'Install Antigravity CLI (`agy`) and sign in with your Google AI Pro account.',
+      },
+      {
+        kind: 'cli_gemini',
+        label: 'Google Gemini CLI (gemini)',
+        binary_name: 'gemini',
+        found: false,
+        resolved_path: null,
+        version: null,
+        recommended_model: 'gemini-2.5-pro',
+        subscription_hint_en: 'Included with Google AI Pro / Google Account quota',
+        subscription_hint_cs: 'Součást Google AI Pro / Google účtu (vyšší limity)',
+        install_hint: 'npm install -g @google/gemini-cli && gemini',
+      },
+      {
+        kind: 'cli_claude',
+        label: 'Claude Code CLI (claude)',
+        binary_name: 'claude',
+        found: true,
+        resolved_path: '/opt/homebrew/bin/claude',
+        version: 'Preview Mode',
+        recommended_model: 'sonnet',
+        subscription_hint_en: 'Uses your personal Claude Pro / Max CLI login locally',
+        subscription_hint_cs: 'Využívá lokální přihlášení Claude Pro / Max bez extra API klíče',
+        install_hint: 'brew install --cask claude-code && claude',
+      },
+      {
+        kind: 'cli_codex',
+        label: 'OpenAI Codex CLI (codex)',
+        binary_name: 'codex',
+        found: false,
+        resolved_path: null,
+        version: null,
+        recommended_model: 'gpt-5.4',
+        subscription_hint_en: 'Uses your personal ChatGPT Plus / Pro Codex CLI login locally',
+        subscription_hint_cs: 'Využívá lokální přihlášení ChatGPT Plus / Pro bez extra API klíče',
+        install_hint: 'npm install -g @openai/codex && codex',
+      },
+    ]),
+
+  exportVoiceLoraColab: (voice_profile_id: string) =>
+    call<ColabExportResult>('export_voice_lora_colab_cmd', { voice_profile_id }),
+
+  pickColabFile: (mode: 'checkpoint' | 'audiobook_wavs') =>
+    call<string | null>('pick_colab_file_cmd', { mode }, () => null),
+
+  importVoiceColabCheckpoint: (voice_profile_id: string, file_path: string) =>
+    call<ColabCheckpointImportResult>('import_voice_colab_checkpoint_cmd', {
+      voice_profile_id,
+      file_path,
+    }),
+
+  exportAudiobookColab: (project_id: string, engine_preset: 'chatterbox' | 'kokoro' = 'chatterbox') =>
+    call<ColabExportResult>('export_audiobook_colab_cmd', { project_id, engine_preset }),
+
+  importAudiobookColabWavs: (project_id: string, archive_path: string) =>
+    call<ColabAudiobookImportResult>('import_audiobook_colab_wavs_cmd', {
+      project_id,
+      archive_path,
+    }),
+
+  producerAgentChat: (args: {
+    message: string;
+    history: ProducerChatTurn[];
+    llm_id?: string | null;
+    active_section: string;
+    active_session_id?: string | null;
+    active_speech_project_id?: string | null;
+    lang: string;
+  }) =>
+    call<ProducerChatResponse>('producer_agent_chat_cmd', args, () => ({
+      reply:
+        args.lang === 'cs'
+          ? 'Preview režim: v Desktop aplikaci zde běží váš připojený CLI Agent (Antigravity / Gemini / Claude Code / Codex) nebo LLM Co-pilot.'
+          : 'Preview mode: in the Desktop app, this chats directly with your connected CLI Agent (Antigravity / Gemini / Claude Code / Codex) or Co-pilot LLM.',
+      llm_name: 'Preview Agent',
+      llm_kind: 'cli_claude',
+      proposed_actions: [],
+    })),
+
+  executeProducerAction: (args: {
+    action: string;
+    payload: Record<string, unknown>;
+    llm_id?: string | null;
+  }) => call<ProducerActionExecutionResult>('execute_producer_action_cmd', args),
 };

@@ -56,7 +56,7 @@ interface WaveformCanvasProps {
   highlightRange?: { startRatio: number; lengthRatio: number } | null;
   onSeek?: (ratio: number) => void;
   accentColor?: string;
-  variant?: 'default' | 'imported';
+  variant?: 'default' | 'imported' | 'voice';
   styleMode?: WaveformStyle;
 }
 
@@ -174,15 +174,46 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
     const mid = height / 2;
     const baseY = height - 4;
     const isImported = variant === 'imported';
-    const primary = isImported ? (isLight ? '#0284C7' : '#38BDF8') : accentColor;
-    const primaryAlt = isImported ? (isLight ? '#4F46E5' : '#818CF8') : '#FF8A3D';
-    const secondaryLine = isImported ? (isLight ? '#059669' : '#34D399') : isLight ? '#0284C7' : '#38BDF8';
-    const coreFill = isImported
+    const isVoice = variant === 'voice';
+    const primary = isVoice
       ? isLight
-        ? 'rgba(2, 132, 199, 0.14)'
-        : 'rgba(56, 189, 248, 0.16)'
-      : isLight
-        ? 'rgba(255, 90, 54, 0.14)'
+        ? '#0F766E'
+        : '#14B8A6'
+      : isImported
+        ? isLight
+          ? '#0284C7'
+          : '#38BDF8'
+        : accentColor;
+    const primaryAlt = isVoice
+      ? isLight
+        ? '#0D9488'
+        : '#2DD4BF'
+      : isImported
+        ? isLight
+          ? '#4F46E5'
+          : '#818CF8'
+        : '#FF8A3D';
+    const secondaryLine = isVoice
+      ? isLight
+        ? '#0284C7'
+        : '#38BDF8'
+      : isImported
+        ? isLight
+          ? '#059669'
+          : '#34D399'
+        : isLight
+          ? '#0284C7'
+          : '#38BDF8';
+    const coreFill = isVoice
+      ? isLight
+        ? 'rgba(15, 118, 110, 0.14)'
+        : 'rgba(20, 184, 166, 0.18)'
+      : isImported
+        ? isLight
+          ? 'rgba(2, 132, 199, 0.14)'
+          : 'rgba(56, 189, 248, 0.16)'
+        : isLight
+          ? 'rgba(255, 90, 54, 0.14)'
         : 'rgba(255, 90, 54, 0.16)';
     const proqFillTop = isImported
       ? isLight

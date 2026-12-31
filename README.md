@@ -2,8 +2,8 @@
 
 # LocalioSound Studio
 
-**Local-first, open-source AI music studio for macOS, Windows & Linux — with a built-in native MCP server for Codex, Antigravity & Claude.**  
-Let your AI coding agent produce music with you: create projects, lock **Style DNA**, generate **full-length tracks (up to 10–30 min)** with **Google Lyria 4 / 3.5 (`Gemini API v1beta`)**, **Local ACE-Step**, **RunPod**, and 8 more engines, import reference audio for similar-style generation, edit non-destructively with sample accuracy, analyze & master locally with pure-Rust DSP, mix onto multi-clip video timelines, and optionally publish curated tracks to [LocalioSound](https://localiosound.com).
+**Local-first, open-source AI music, voice, audiobook & video-dubbing studio for macOS, Windows & Linux — with a built-in native MCP server (`24` tools) and local CLI Agent Co-pilot for Codex, Antigravity, Gemini CLI & Claude.**  
+Produce music and spoken audio in one native app: lock **Style DNA**, generate **full-length tracks (up to 10–30 min)** with **Google Lyria 4 / 3.5 (`Gemini API v1beta`)**, **Local ACE-Step**, **RunPod**, and 8 more engines; clone voices locally in **Voice Lab** (EN-first, CS-ready), produce **ACX M4B Audiobooks** with Whisper QA, dub videos with **M&E preservation**, run **Google Colab GPU** LoRA & batch audiobook renders, chat with the built-in **AI Producer Agent**, and optionally publish curated music tracks to [LocalioSound](https://localiosound.com).
 
 [![MCP Ready](https://img.shields.io/badge/MCP-Codex%20%C2%B7%20Antigravity%20%C2%B7%20Claude-FF5A36)](#-control-studio-from-codex-antigravity--claude-built-in-mcp-server)
 [![Google Lyria 4 / 3.5](https://img.shields.io/badge/Google_Lyria-4_%2F_3.5_(v1beta)-4285F4?logo=google&logoColor=white)](#-ai-engine-hub-11-providers--6-co-pilot-llms)
@@ -30,7 +30,7 @@ Most AI music tools live inside throwaway browser tabs with no project memory, n
 
 **LocalioSound Studio** is built like a focused developer workstation (inspired by **Codex, Antigravity & Claude**, tailored for audio):
 
-- **AI-Agent Native (Built-in MCP Server)** — control the entire studio directly from **Codex**, **Antigravity**, or **Claude** over local Streamable HTTP (`127.0.0.1:43118/mcp`) with live GUI updates, or `--mcp` stdio mode — zero Node.js/Python bridge required, 20 tools + 3 resources built straight into the Rust binary.
+- **AI-Agent Native (Built-in MCP Server + CLI Co-pilots)** — control the entire studio directly from **Codex**, **Antigravity**, or **Claude** over local Streamable HTTP (`127.0.0.1:43118/mcp`) with live GUI updates, or `--mcp` stdio mode (**24 tools + 3 resources** covering Music + Voice built straight into the Rust binary). Or go the other direction: connect your locally signed-in **`agy`**, **`gemini`**, **`claude`**, or **`codex`** CLI directly inside Studio as a zero-API-key Co-pilot and **AI Producer Agent**.
 - **Local-first & open source (MIT)** — sessions, takes, cuts, analyses, Style DNA, edit/mixer/timeline states, and waveform caches live in a local SQLite database (`studio.db`).
 - **Your keys never leave your OS** — API keys are stored natively in **macOS Keychain**, **Windows Credential Manager**, or **Linux Secret Service** and never enter the JavaScript/WebView context.
 - **No Node.js bridge or Docker required** — the backend is a single compiled Rust binary powered by Tauri 2.
@@ -80,7 +80,7 @@ claude mcp add --transport http localiosound-studio http://127.0.0.1:43118/mcp \
 ```
 *(Claude Desktop stdio JSON snippet is one click away in Settings.)*
 
-### 20 MCP Tools & 3 Resources
+### 24 MCP Tools & 3 Resources
 
 | Area | Tools / Resources |
 | --- | --- |
@@ -89,6 +89,7 @@ claude mcp add --transport http localiosound-studio http://127.0.0.1:43118/mcp \
 | **Music Generation** | `generate_track`, `generate_similar_track` (audio ref on `Local ACE-Step`, `RunPod`, `Google Lyria 4`) |
 | **Import, DSP & Editing** | `import_audio`, `analyze_track`, `propose_smart_cuts`, `create_cut`, `split_stems`, `master_track` |
 | **Video & Auditioning** | `analyze_video`, `list_takes`, `get_take_details`, `annotate_take`, `control_playback` |
+| **Voice, Audiobooks & Dubbing** | `list_voice_profiles`, `list_speech_projects`, `create_speech_project`, `synthesize_voice_clip` (consent-enforced) |
 | **Read-Only Resources** | `localiosound://sessions`, `localiosound://providers`, `localiosound://status` |
 
 > **Security by Default:** Disabled out of the box (`enabled = false`), bound strictly to `127.0.0.1` with constant-time Bearer token auth (stored in OS Keychain), `Origin` validation (blocks browser DNS rebinding/CSRF), 2 MB payload cap, `allow_paid_generation = false` by default, configurable `max_variants_per_call` (`1–4`), and **live activity log** (last 50 calls) in Settings. **Public catalog publishing, emptying Trash, and reading/injecting raw API keys are permanently excluded from MCP.**
@@ -158,6 +159,17 @@ claude mcp add --transport http localiosound-studio http://127.0.0.1:43118/mcp \
 | **Pure-Rust DSP & Stem Separation** | Seamless Loop builder, offline DSP Inpaint / Extend / Outro (clearly tagged as DSP), and 4-stem separation (`demucs` neural CLI if available on `PATH`, falling back to built-in pure-Rust 4-band + Mid/Side splitter). |
 | **Social Cut & Sound Pack Export** | Manual `15 / 30 / 60s` Social Cuts and bulk session Sound Pack export with optional LUFS normalization and voiceover-pocket EQ. |
 
+### Voice Studio (Voice Lab, Audiobooks, Video Dubbing & Google Colab GPU)
+| Feature | What it does |
+| --- | --- |
+| **Voice Lab (EN-first, CS-ready)** | 3-step voice cloning wizard (file upload or live microphone recording with VU meter, FFmpeg 24 kHz mono prep & SNR QA), Quick Test Playground, 1-click **Send to Music Session / Mixer**, optional 1-click **ElevenLabs Instant Voice Clone (BYOK)**, and **LoRA Dataset Builder** (8s 24 kHz slices + `metadata.csv`). All voices enforce explicit consent (`CONSENT_REQUIRED`) and are permanently blocked from public catalog publishing (`voice:*`). |
+| **Audiobook Studio** | Import `.txt`, `.md`, or `.epub` (or paste scripts), sentence-level chapter chunking, **LLM Auto-Cast** for speakers & emotions, EN/CS text normalization + Pronunciation Dictionary, **Whisper STT QA** with Levenshtein WER checks, chapter playback, and **ACX M4B** (with chapters & `-20 LUFS`), Podcast MP3, or Master WAV export. |
+| **Video Dubbing Studio** | 4-step pipeline: Demucs/DSP **M&E (Music & Effects) stem separation**, Whisper STT + speaker diarization, **LLM Isochrony Shorten** to fit original time slots, synced `Original / Dub Only / Dub + M&E` monitor, clamped `atempo` (`0.88–1.15`) audio timing fit, and MP4 mux export. |
+| **Local Python Voice Worker** | Optional companion worker at [`voice-worker/server.py`](voice-worker/README.md) (`127.0.0.1:8880` with Origin CSRF guard) supporting **Chatterbox** (EN + Multilingual), **Kokoro-82M**, and **mlx-whisper / faster-whisper** + `VOICE_DRY_RUN=1` testing. |
+| **Google Colab GPU Export & Import** | 1-click **Export Google Colab Notebook (`.ipynb` + ZIP)** in both **Voice Lab** (LoRA / multi-clip speaker adapter training + checkpoint import) and **Audiobook Studio** (batch GPU render with Chatterbox or Kokoro + 1-click `rendered_segments.zip` import with DSP QA & waveform peaks) — designed to leverage **Google AI Pro** monthly Colab GPU Compute Units. |
+| **Built-in AI Producer Agent** | Context-aware chat drawer (`AI Agent` in TopBar or `⌘K`) powered by your selected local CLI Agent (`agy`, `gemini`, `claude`, `codex`) or LLM Co-pilot. Proposes clickable Studio actions (fill Music Composer, update Style DNA, create speech projects, add segments/pronunciation rules, run Auto-Cast, export Colab bundles) — never executes without your explicit click. |
+| **Backup Manifest v2** | Portable project backups (`.lsstudio.tar`) archive Music sessions **plus** Voice Profiles (WAV + SHA-256), Speech Projects, Chapters, Segments, and Pronunciation Rules without ever exporting API secrets (backward compatible with v1). |
+
 ### Video Studio, Organization & Desktop Polish
 - **Multi-Clip Video Timeline & Analysis:** Offline FFmpeg video mixing (stream copy or hardware H.264), local speech & scene-change detection, local-first music cue planning, accurate 10–20s preview with content-hashed caching, and automatic silent-video padding.
 - **Streamlined Single-Title Inspector:** Clean 5-section layout — **Basic Info** (unified **Title**, genre, mood, tags, file export, delete), **Studio Tools** (Audio Editor, AI Analysis/Smart Cut/Mastering, Style DNA, Split Stems), **Cuts & Offline DSP**, **Notes, Rating & QA** (personal 1–5 rating kept separate from `★ Kept`), and **Cloud Library (optional)**.
@@ -188,15 +200,18 @@ claude mcp add --transport http localiosound-studio http://127.0.0.1:43118/mcp \
 
 <sub>*Range providers support an optional per-provider `max_duration_sec` override up to **`1800s` (30 min)** in AI Engine Hub. `LocalioSound Cloud` remains strictly fixed to `[15, 30]s`.</sub>
 
-### Style-Aware LLM Co-pilot
-Used for prompt refinement, lyrics drafting, metadata suggestions, and style guidance aligned with the active session's **Style DNA**:
+### Style-Aware LLM Co-pilot & Local CLI Subscription Agents (10 Options)
+Used for prompt refinement, lyrics drafting, metadata suggestions, **Audiobook Auto-Cast**, **Video Dubbing Isochrony**, and the built-in **AI Producer Agent**:
 
-- **Ollama** (local, default `http://127.0.0.1:11434`)
-- **LM Studio** (local, default `http://127.0.0.1:1234`)
-- **OpenAI**
-- **Anthropic**
-- **Google Gemini**
-- **OpenAI-compatible** endpoints
+- **Local CLI Subscription Agents (Zero extra API keys, auto-detected in AI Engine Hub):**
+  - **Google Antigravity CLI (`agy`)** — Google AI Pro / Ultra (Gemini 4 Neon, Carbon, Hydrogen)
+  - **Google Gemini CLI (`gemini`)** — Google AI Pro / Google Account
+  - **Claude Code CLI (`claude`)** — personal Claude Pro / Max login (`--disallowedTools` read-only)
+  - **OpenAI Codex CLI (`codex`)** — personal ChatGPT Plus / Pro login (`--sandbox read-only`)
+- **Local & Cloud HTTP LLMs:**
+  - **Ollama** (local, default `http://127.0.0.1:11434`)
+  - **LM Studio** (local, default `http://127.0.0.1:1234`)
+  - **OpenAI API**, **Anthropic API**, **Google Gemini API**, **OpenAI-compatible** endpoints
 
 ---
 
@@ -211,8 +226,8 @@ flowchart LR
   end
 
   subgraph CORE["Native Backend — src-tauri/ (Tauri 2 + Rust)"]
-    CMD["139 Tauri IPC Commands<br/>(rename_all = snake_case)"]
-    MCP["Built-in MCP Server (mcp.rs)<br/>HTTP 127.0.0.1 + --mcp stdio<br/>(Codex · Antigravity · Claude)"]
+    CMD["184 Tauri IPC Commands<br/>(rename_all = snake_case)"]
+    MCP["Built-in MCP Server (mcp.rs)<br/>HTTP 127.0.0.1 + --mcp stdio · 24 Tools<br/>(Codex · Antigravity · Claude)"]
     DB[("SQLite<br/>studio.db")]
     SEC["OS Keychain Vault<br/>(keyring v3)"]
     DSP["Pure-Rust DSP & Studio Audio<br/>Analysis · Editor · Mixer · Stems<br/>Chroma · Drift · RIFF Art. 50"]

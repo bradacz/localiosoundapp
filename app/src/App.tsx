@@ -1,12 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { TakeCard } from './components/TakeCard';
 import { StyleDnaBar } from './components/StyleDnaBar';
 import { ComposerBar, type ComposerPayload } from './components/ComposerBar';
 import { InspectorPanel } from './components/InspectorPanel';
-import { ProvidersView } from './components/ProvidersView';
-import { LibraryView } from './components/LibraryView';
 import { QueueView } from './components/QueueView';
 import { AccountView } from './components/AccountView';
 import { TransportBar } from './components/TransportBar';
@@ -24,18 +22,28 @@ import { PromptTemplatesModal } from './components/PromptTemplatesModal';
 import { ModelCompareModal } from './components/ModelCompareModal';
 import { VideoTimelineModal } from './components/VideoTimelineModal';
 import { PrototypesModal } from './components/PrototypesModal';
+
+const ProvidersView = lazy(() =>
+  import('./components/ProvidersView').then((m) => ({ default: m.ProvidersView })),
+);
+const LibraryView = lazy(() =>
+  import('./components/LibraryView').then((m) => ({ default: m.LibraryView })),
+);
+const VoiceLabView = lazy(() =>
+  import('./components/VoiceLabView').then((m) => ({ default: m.VoiceLabView })),
+);
+const AudiobookView = lazy(() =>
+  import('./components/AudiobookView').then((m) => ({ default: m.AudiobookView })),
+);
+const VideoDubbingView = lazy(() =>
+  import('./components/VideoDubbingView').then((m) => ({ default: m.VideoDubbingView })),
+);
+const ProducerAgentDrawer = lazy(() =>
+  import('./components/ProducerAgentDrawer').then((m) => ({ default: m.ProducerAgentDrawer })),
+);
 import { desktopApi, isTauriRuntime, mediaUrlFromPath } from './lib/ipc';
-import { WAVEFORM_STYLE_OPTIONS, type WaveformStyle } from './components/WaveformCanvas';
-import {
-  AudioWaveform,
-  Check,
-  ChevronDown,
-  FlaskConical,
-  GitBranch,
-  GitCompare,
-  SlidersHorizontal,
-  Upload,
-} from 'lucide-react';
+import { voiceApi } from './lib/voiceApi';
+import { type WaveformStyle } from './components/WaveformCanvas';
 import { audioEngine, type TransportSnapshot } from './lib/audio-engine';
 import type { DesktopEnvKind } from './lib/actions';
 import type { HelpActionId, HelpTopicId } from './help/types';
@@ -58,6 +66,8 @@ import type {
   SessionRecord,
   SessionStyleDna,
   SlotId,
+  SpeechProjectDetail,
+  SpeechProjectRecord,
   StemFileOutput,
   StorageStats,
   TakeCutRecord,
@@ -65,6 +75,9 @@ import type {
   ThemeMode,
   UpdateCheckStatus,
   UploadQueueRecord,
+  VoiceEngineView,
+  VoiceProfileRecord,
+  VoiceSubTab,
 } from './types';
 
 const DEFAULT_STYLE_DNA: SessionStyleDna = {
@@ -116,6 +129,13 @@ export const App: React.FC = () => {
     typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light' ? 'light' : 'dark',
   );
   const [section, setSection] = useState<NavSection>('studio');
+  const [voiceTab, setVoiceTab] = useState<VoiceSubTab>('voices');
+  const [voiceEngines, setVoiceEngines] = useState<VoiceEngineView[]>([]);
+  const [activeVoiceEngineId, setActiveVoiceEngineId] = useState<string | null>(null);
+  const [voiceProfiles, setVoiceProfiles] = useState<VoiceProfileRecord[]>([]);
+  const [speechProjects, setSpeechProjects] = useState<SpeechProjectRecord[]>([]);
+  const [activeSpeechProjectId, setActiveSpeechProjectId] = useState<string | null>(null);
+  const [activeSpeechDetail, setActiveSpeechDetail] = useState<SpeechProjectDetail | null>(null);
   const [openCuratorInSettings, setOpenCuratorInSettings] = useState(false);
   const [signInTrigger, setSignInTrigger] = useState(0);
   const [inspectorOpen, setInspectorOpen] = useState(true);
@@ -188,6 +208,8 @@ export const App: React.FC = () => {
 
   const [prompt, setPrompt] = useState('');
   const [forkTake, setForkTake] = useState<TakeRecord | null>(null);
+  const [producerAgentOpen, setProducerAgentOpen] = useState(false);
+  const [providersInitialTab, setProvidersInitialTab] = useState<'music' | 'llm' | 'voice_preview'>('music');
   const [isGenerating, setIsGenerating] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [slotMap, setSlotMap] = useState<Record<SlotId, string | null>>({
@@ -207,8 +229,6 @@ export const App: React.FC = () => {
     }
     return 'ribbon';
   });
-  const [eqMenuOpen, setEqMenuOpen] = useState(false);
-  const eqMenuRef = useRef<HTMLDivElement | null>(null);
   const [transport, setTransport] = useState<TransportSnapshot>(audioEngine.snapshot());
 
   useEffect(() => {
@@ -219,23 +239,58 @@ export const App: React.FC = () => {
     }
   }, [waveformStyle]);
 
-  useEffect(() => {
-    if (!eqMenuOpen) return;
-    const onOutside = (e: MouseEvent) => {
-      if (!eqMenuRef.current?.contains(e.target as Node)) setEqMenuOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setEqMenuOpen(false);
-    };
-    window.addEventListener('mousedown', onOutside);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('mousedown', onOutside);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [eqMenuOpen]);
-
   useEffect(() => audioEngine.subscribe(setTransport), []);
+
+  const refreshVoiceCore = useCallback(async () => {
+    try {
+      const [engines, profiles, projects] = await Promise.all([
+        voiceApi.listEngines(),
+        voiceApi.listProfiles(),
+        voiceApi.listProjects(),
+      ]);
+      setVoiceEngines(engines);
+      setVoiceProfiles(profiles);
+      setSpeechProjects(projects);
+      setActiveVoiceEngineId((cur) => {
+        if (cur && engines.some((e) => e.id === cur)) return cur;
+        return (
+          engines.find((e) => e.domain === 'voice_tts' && e.is_default)?.id ??
+          engines.find((e) => e.domain === 'voice_tts')?.id ??
+          null
+        );
+      });
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const refreshActiveSpeechDetail = useCallback(async (projectId?: string | null) => {
+    const id = projectId ?? activeSpeechProjectId;
+    if (!id) {
+      setActiveSpeechDetail(null);
+      return;
+    }
+    try {
+      const detail = await voiceApi.getProjectDetail(id);
+      setActiveSpeechDetail(detail);
+    } catch {
+      setActiveSpeechDetail(null);
+    }
+  }, [activeSpeechProjectId]);
+
+  useEffect(() => {
+    void refreshVoiceCore();
+  }, [refreshVoiceCore]);
+
+  useEffect(() => {
+    void refreshActiveSpeechDetail(activeSpeechProjectId);
+  }, [activeSpeechProjectId, refreshActiveSpeechDetail]);
+
+  const playVoiceUrl = useCallback((url: string, label: string) => {
+    audioEngine.loadSlot('A', url, label, 0, -16);
+    audioEngine.selectSlot('A');
+    void audioEngine.play();
+  }, []);
 
   const streamEndRef = useRef<HTMLDivElement | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
@@ -1550,6 +1605,36 @@ export const App: React.FC = () => {
       },
     },
     { id: 'go-studio', label: STRINGS[lang].studio, action: () => setSection('studio') },
+    {
+      id: 'go-voice-lab',
+      label: lang === 'cs' ? 'Voice Lab · Klonování hlasů' : 'Voice Lab · Voice Cloning',
+      hint: 'Voice',
+      keywords: ['voice', 'hlas', 'clone', 'klon', 'tts', 'mic'],
+      action: () => {
+        setVoiceTab('voices');
+        setSection('voice');
+      },
+    },
+    {
+      id: 'go-audiobooks',
+      label: lang === 'cs' ? 'Audiobook Studio · Čtení knih' : 'Audiobook Studio · M4B',
+      hint: 'Voice',
+      keywords: ['audiobook', 'audiokniha', 'epub', 'm4b', 'book', 'kniha'],
+      action: () => {
+        setVoiceTab('audiobooks');
+        setSection('voice');
+      },
+    },
+    {
+      id: 'go-dubbing',
+      label: lang === 'cs' ? 'Video Dubbing Studio' : 'Video Dubbing Studio',
+      hint: 'Voice',
+      keywords: ['dub', 'dubbing', 'dabing', 'video', 'whisper'],
+      action: () => {
+        setVoiceTab('dubbing');
+        setSection('voice');
+      },
+    },
     { id: 'go-library', label: STRINGS[lang].library, action: () => setSection('library') },
     { id: 'go-providers', label: STRINGS[lang].providers, action: () => setSection('providers') },
     ...(account?.user.role === 'curator' || account?.user.role === 'superadmin'
@@ -1648,6 +1733,12 @@ export const App: React.FC = () => {
       keywords: ['bug', 'chyba', 'report', 'podpora', 'support', 'issue'],
       action: () => openAbout('report-bug'),
     },
+    {
+      id: 'open-producer-agent',
+      label: lang === 'cs' ? 'Otevřít AI Producenta (Antigravity / Claude / Codex)' : 'Open AI Producer Agent (Antigravity / Claude / Codex)',
+      keywords: ['agent', 'producent', 'producer', 'chat', 'antigravity', 'agy', 'claude', 'codex', 'gemini', 'copilot'],
+      action: () => setProducerAgentOpen(true),
+    },
     { id: 'toggle-lang', label: lang === 'cs' ? 'Přepnout jazyk (EN)' : 'Switch language (CS)', action: () => setLang((l) => (l === 'cs' ? 'en' : 'cs')) },
     { id: 'toggle-play', label: 'Play / Pause', hint: 'Space', action: () => audioEngine.toggle() },
   ];
@@ -1733,6 +1824,28 @@ export const App: React.FC = () => {
           setSelectedTakeId(null);
           showToast(lang === 'cs' ? 'Projekt přesunut do koše.' : 'Project moved to Trash.');
         }}
+        speechProjects={speechProjects}
+        activeSpeechProjectId={activeSpeechProjectId}
+        onSelectSpeechProject={(sp) => {
+          setActiveSpeechProjectId(sp.id);
+          setVoiceTab(sp.kind === 'video_dub' ? 'dubbing' : 'audiobooks');
+          setSection('voice');
+        }}
+        onNewSpeechProject={(kind) => {
+          setSection('voice');
+          setVoiceTab(kind === 'video_dub' ? 'dubbing' : 'audiobooks');
+          setActiveSpeechProjectId(null);
+          setActiveSpeechDetail(null);
+        }}
+        onDeleteSpeechProject={async (id) => {
+          await voiceApi.deleteProject(id);
+          if (activeSpeechProjectId === id) {
+            setActiveSpeechProjectId(null);
+            setActiveSpeechDetail(null);
+          }
+          await refreshVoiceCore();
+          showToast(lang === 'cs' ? 'Hlasový projekt odstraněn.' : 'Voice project deleted.');
+        }}
         account={account}
         hasUpdate={Boolean(updateInfo?.available)}
         onQuickSignIn={() => {
@@ -1754,17 +1867,38 @@ export const App: React.FC = () => {
           resolvedTheme={resolvedTheme}
           onToggleTheme={() => setThemeMode(resolvedTheme === 'light' ? 'dark' : 'light')}
           session={section === 'studio' ? activeSession : null}
-          sectionTitle={STRINGS[lang][section]}
+          sectionTitle={section === 'voice' ? (lang === 'cs' ? 'Hlas & Dabing' : 'Voice Studio') : STRINGS[lang][section]}
           providers={providers}
           activeProviderId={activeProviderId}
           onSelectProvider={(id) => {
             setActiveProviderId(id);
             if (activeSessionId) void desktopApi.updateSession({ id: activeSessionId, active_provider_id: id });
           }}
+          isVoiceSection={section === 'voice'}
+          voiceTab={voiceTab}
+          onVoiceTab={(tab) => {
+            setVoiceTab(tab);
+            if (tab === 'audiobooks') {
+              const firstBook = speechProjects.find((p) => p.kind === 'audiobook');
+              if (firstBook && activeSpeechDetail?.project.kind !== 'audiobook') {
+                setActiveSpeechProjectId(firstBook.id);
+              }
+            } else if (tab === 'dubbing') {
+              const firstDub = speechProjects.find((p) => p.kind === 'video_dub');
+              if (firstDub && activeSpeechDetail?.project.kind !== 'video_dub') {
+                setActiveSpeechProjectId(firstDub.id);
+              }
+            }
+          }}
+          voiceEngines={voiceEngines}
+          activeVoiceEngineId={activeVoiceEngineId}
+          onSelectVoiceEngine={setActiveVoiceEngineId}
           activeProviderCredits={creditsByProvider[activeProviderId] ?? null}
           loadingCredits={loadingCreditsId === activeProviderId}
           onRefreshCredits={() => void refreshProviderCredits(activeProviderId)}
           onOpenCommand={openCommandPalette}
+          onToggleProducerAgent={() => setProducerAgentOpen((o) => !o)}
+          producerAgentOpen={producerAgentOpen}
           onOpenHelp={() => {
             if (helpOpen) setHelpOpen(false);
             else openHelp(contextualHelpTopicForSection());
@@ -1791,6 +1925,13 @@ export const App: React.FC = () => {
         )}
 
         <div className="flex-1 flex min-h-0">
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center bg-[#090A0D] text-[12.5px] text-[#9AA3B2]">
+                {lang === 'cs' ? 'Načítám pohled…' : 'Loading workspace…'}
+              </div>
+            }
+          >
           {section === 'studio' && (
             <>
               <main className="flex-1 flex flex-col min-w-0 bg-[#090A0D]">
@@ -1801,6 +1942,36 @@ export const App: React.FC = () => {
                     dna={activeStyleDna}
                     sessionTakes={sessionTakes}
                     busy={isGenerating}
+                    waveformStyle={waveformStyle}
+                    onChangeWaveformStyle={setWaveformStyle}
+                    onImportAudio={async () => {
+                      if (!activeSessionId) return;
+                      try {
+                        const picked = await desktopApi.pickLocalAudio();
+                        if (!picked) return;
+                        const imported = await desktopApi.importLocalAudio({
+                          session_id: activeSessionId,
+                          file_path: picked,
+                        });
+                        await refreshCore();
+                        setSelectedTakeId(imported.id);
+                        showToast(
+                          lang === 'cs'
+                            ? 'Audio importováno (originál uložen beze změny).'
+                            : 'Audio imported (original preserved untouched).',
+                        );
+                      } catch (e) {
+                        const msg = e instanceof Error ? e.message : String(e);
+                        showToast(msg);
+                        if (msg.includes('FFMPEG_REQUIRED_FOR_CODEC')) openHelp('video-export');
+                      }
+                    }}
+                    onOpenMixer={() =>
+                      setMixerCtx({ open: true, parentTake: selectedTake, stems: [] })
+                    }
+                    onOpenCompare={() => setCompareOpen(true)}
+                    onOpenVersionTree={() => setVersionTreeOpen(true)}
+                    onOpenLabs={() => setLabsOpen(true)}
                     onSaveDna={async (next) => {
                       await desktopApi.saveSessionStyleDna(activeSessionId, next);
                       await refreshCore();
@@ -1832,129 +2003,6 @@ export const App: React.FC = () => {
                   />
                 )}
                 <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3">
-                  <div className="flex items-center justify-between gap-2 pb-1 flex-wrap">
-                    <div className="flex items-center gap-2.5 flex-wrap">
-                      <span className="text-[11px] font-mono text-[#687283]">
-                        {sessionTakes.length} {lang === 'cs' ? 'verzí v projektu' : 'take(s) in project'}
-                      </span>
-                      <div className="relative" ref={eqMenuRef}>
-                        <button
-                          type="button"
-                          aria-haspopup="menu"
-                          aria-expanded={eqMenuOpen}
-                          onClick={() => setEqMenuOpen((o) => !o)}
-                          className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#111318] border border-white/[0.08] hover:border-white/[0.2] text-[11.5px] text-[#C4CBD6] hover:text-white transition"
-                        >
-                          <AudioWaveform className="w-3.5 h-3.5 text-[#FF8A3D]" />
-                          <span>
-                            EQ:{' '}
-                            {WAVEFORM_STYLE_OPTIONS.find((o) => o.id === waveformStyle)?.shortLabel[lang] ?? 'Ribbon'}
-                          </span>
-                          <ChevronDown
-                            className={`w-3 h-3 text-[#687283] transition-transform ${eqMenuOpen ? 'rotate-180' : ''}`}
-                          />
-                        </button>
-                        {eqMenuOpen && (
-                          <div
-                            role="menu"
-                            aria-label={lang === 'cs' ? 'Styl EQ křivky' : 'EQ waveform style'}
-                            className="absolute left-0 mt-1.5 w-72 rounded-xl bg-[#111318] border border-white/[0.14] shadow-2xl p-1.5 z-40 space-y-0.5"
-                          >
-                            {WAVEFORM_STYLE_OPTIONS.map((opt) => {
-                              const active = waveformStyle === opt.id;
-                              return (
-                                <button
-                                  key={opt.id}
-                                  type="button"
-                                  role="menuitemradio"
-                                  aria-checked={active}
-                                  onClick={() => {
-                                    setWaveformStyle(opt.id);
-                                    setEqMenuOpen(false);
-                                  }}
-                                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-[12px] transition ${
-                                    active
-                                      ? 'bg-[#FF5A36]/15 text-white'
-                                      : 'text-[#C4CBD6] hover:bg-white/[0.06] hover:text-white'
-                                  }`}
-                                >
-                                  <span className="truncate">{opt.title[lang]}</span>
-                                  {active && <Check className="w-3.5 h-3.5 text-[#FF8A3D] shrink-0" />}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          if (!activeSessionId) return;
-                          try {
-                            const picked = await desktopApi.pickLocalAudio();
-                            if (!picked) return;
-                            const imported = await desktopApi.importLocalAudio({
-                              session_id: activeSessionId,
-                              file_path: picked,
-                            });
-                            await refreshCore();
-                            setSelectedTakeId(imported.id);
-                            showToast(
-                              lang === 'cs'
-                                ? 'Audio importováno (originál uložen beze změny).'
-                                : 'Audio imported (original preserved untouched).',
-                            );
-                          } catch (e) {
-                            const msg = e instanceof Error ? e.message : String(e);
-                            showToast(msg);
-                            if (msg.includes('FFMPEG_REQUIRED_FOR_CODEC')) openHelp('video-export');
-                          }
-                        }}
-                        className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#111318] border border-white/[0.08] hover:border-white/[0.2] text-[11.5px] text-[#C4CBD6] hover:text-white transition"
-                      >
-                        <Upload className="w-3.5 h-3.5 text-indigo-400" />
-                        {lang === 'cs' ? 'Importovat audio' : 'Import Audio'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setMixerCtx({ open: true, parentTake: selectedTake, stems: [] })
-                        }
-                        className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#111318] border border-white/[0.08] hover:border-white/[0.2] text-[11.5px] text-[#C4CBD6] hover:text-white transition"
-                      >
-                        <SlidersHorizontal className="w-3.5 h-3.5 text-[#FF8A3D]" />
-                        {lang === 'cs' ? 'Mixer / DAW' : 'Mixer / DAW'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setCompareOpen(true)}
-                        className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#111318] border border-white/[0.08] hover:border-white/[0.2] text-[11.5px] text-[#C4CBD6] hover:text-white transition"
-                      >
-                        <GitCompare className="w-3.5 h-3.5 text-sky-400" />
-                        {lang === 'cs' ? 'Porovnat modely' : 'Compare Models'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setLabsOpen(true)}
-                        className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#111318] border border-white/[0.08] hover:border-white/[0.2] text-[11.5px] text-[#C4CBD6] hover:text-white transition"
-                      >
-                        <FlaskConical className="w-3.5 h-3.5 text-purple-400" />
-                        {lang === 'cs' ? 'Labs 2.0' : 'Labs 2.0'}
-                      </button>
-                      {sessionTakes.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => setVersionTreeOpen(true)}
-                          className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#111318] border border-white/[0.08] hover:border-white/[0.2] text-[11.5px] text-[#C4CBD6] hover:text-white transition"
-                        >
-                          <GitBranch className="w-3.5 h-3.5 text-[#FF8A3D]" />
-                          {lang === 'cs' ? 'Strom verzí' : 'Version Tree'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
                   {sessionTakes.map((take, idx) => {
                     const parentTake = take.parent_take_id
                       ? (allTakes.find((t) => t.id === take.parent_take_id) ?? null)
@@ -2233,9 +2281,89 @@ export const App: React.FC = () => {
             </>
           )}
 
+          {section === 'voice' && voiceTab === 'voices' && (
+            <VoiceLabView
+              lang={lang}
+              profiles={voiceProfiles}
+              engines={voiceEngines}
+              activeEngineId={activeVoiceEngineId}
+              activeSessionId={activeSessionId}
+              waveformStyle={waveformStyle}
+              inspectorOpen={inspectorOpen}
+              onRefreshProfiles={refreshVoiceCore}
+              onRefreshMusicTakes={refreshCore}
+              onPlayAudioUrl={playVoiceUrl}
+              onToast={showToast}
+            />
+          )}
+
+          {section === 'voice' && voiceTab === 'audiobooks' && (
+            <AudiobookView
+              lang={lang}
+              projectDetail={activeSpeechDetail?.project.kind === 'audiobook' ? activeSpeechDetail : null}
+              profiles={voiceProfiles}
+              activeEngineId={activeVoiceEngineId}
+              waveformStyle={waveformStyle}
+              inspectorOpen={inspectorOpen}
+              onCreateAudiobookProject={async (title) => {
+                const created = await voiceApi.createProject({
+                  kind: 'audiobook',
+                  title,
+                  source_language: 'en',
+                  target_language: 'en',
+                  default_voice_profile_id: voiceProfiles[0]?.id ?? null,
+                });
+                await refreshVoiceCore();
+                setActiveSpeechProjectId(created.id);
+                const detail = await voiceApi.getProjectDetail(created.id);
+                setActiveSpeechDetail(detail);
+                return detail;
+              }}
+              onRefreshProject={async () => {
+                await refreshVoiceCore();
+                await refreshActiveSpeechDetail();
+              }}
+              onPlayAudioUrl={playVoiceUrl}
+              onToast={showToast}
+            />
+          )}
+
+          {section === 'voice' && voiceTab === 'dubbing' && (
+            <VideoDubbingView
+              lang={lang}
+              projectDetail={activeSpeechDetail?.project.kind === 'video_dub' ? activeSpeechDetail : null}
+              profiles={voiceProfiles}
+              activeEngineId={activeVoiceEngineId}
+              inspectorOpen={inspectorOpen}
+              onCreateDubProject={async (title, videoPath) => {
+                const created = await voiceApi.createProject({
+                  kind: 'video_dub',
+                  title,
+                  source_language: 'en',
+                  target_language: 'en',
+                  source_video_path: videoPath,
+                  default_voice_profile_id: voiceProfiles[0]?.id ?? null,
+                });
+                await refreshVoiceCore();
+                setActiveSpeechProjectId(created.id);
+                const detail = await voiceApi.getProjectDetail(created.id);
+                setActiveSpeechDetail(detail);
+                return detail;
+              }}
+              onRefreshProject={async () => {
+                await refreshVoiceCore();
+                await refreshActiveSpeechDetail();
+              }}
+              onRefreshProfiles={refreshVoiceCore}
+              onPlayAudioUrl={playVoiceUrl}
+              onToast={showToast}
+            />
+          )}
+
           {section === 'providers' && (
             <ProvidersView
               lang={lang}
+              initialDomainTab={providersInitialTab}
               providers={providers}
               llms={llms}
               onSaveProvider={async (input) => {
@@ -2285,6 +2413,16 @@ export const App: React.FC = () => {
                 await refreshCore();
               }}
               onTestLlm={(id) => desktopApi.testLlm(id)}
+              voiceEngines={voiceEngines}
+              onSaveVoiceEngine={async (input) => {
+                await voiceApi.saveEngine(input);
+                await refreshVoiceCore();
+              }}
+              onDeleteVoiceEngine={async (id) => {
+                await voiceApi.deleteEngine(id);
+                await refreshVoiceCore();
+              }}
+              onTestVoiceEngine={(id) => voiceApi.testEngine(id)}
             />
           )}
 
@@ -2400,6 +2538,7 @@ export const App: React.FC = () => {
               trashCount={trashCount}
             />
           )}
+          </Suspense>
 
           <HelpPanel
             lang={lang}
@@ -2428,6 +2567,75 @@ export const App: React.FC = () => {
       </div>
 
       <CommandPalette lang={lang} open={commandOpen} onClose={closeCommandPalette} items={commands} />
+
+      <Suspense fallback={null}>
+        <ProducerAgentDrawer
+          lang={lang}
+          open={producerAgentOpen}
+          onClose={() => setProducerAgentOpen(false)}
+          llms={llms}
+          activeSection={section}
+          activeSessionId={activeSessionId}
+          activeSessionTitle={activeSession?.title ?? null}
+          activeSpeechProjectId={activeSpeechProjectId}
+          activeSpeechProjectTitle={activeSpeechDetail?.project.title ?? null}
+          voiceCount={voiceProfiles.length}
+          onOpenProvidersLlm={() => {
+            setProvidersInitialTab('llm');
+            setSection('providers');
+          }}
+          onActionExecuted={async (res) => {
+            if (res.fill_composer) {
+              const p = typeof res.fill_composer.prompt === 'string' ? res.fill_composer.prompt : '';
+              if (p) setPrompt(p);
+              setTemplateSeed({
+                id: `agent_seed_${Date.now()}`,
+                name: 'AI Producer Draft',
+                category: 'agent',
+                prompt: p || prompt,
+                negative_prompt: null,
+                genre: typeof res.fill_composer.genre === 'string' ? res.fill_composer.genre : 'cinematic',
+                mood: typeof res.fill_composer.mood === 'string' ? res.fill_composer.mood : 'warm',
+                bpm: typeof res.fill_composer.bpm === 'number' ? res.fill_composer.bpm : 110,
+                duration_sec: 30,
+                sections_json: null,
+                voice: typeof res.fill_composer.lyrics === 'string' && res.fill_composer.lyrics.trim() ? 'vocal' : 'instrumental',
+                vocal_language: 'en',
+                voiceover_safe: false,
+                notes: typeof res.fill_composer.lyrics === 'string' ? res.fill_composer.lyrics : null,
+                created_at: new Date().toISOString(),
+              });
+            }
+            if (res.colab_export) {
+              void desktopApi.revealInFinder(res.colab_export.export_dir);
+            }
+            if (res.navigate_to) {
+              if (res.navigate_to === 'voices' || res.navigate_to === 'audiobooks' || res.navigate_to === 'dubbing') {
+                setSection('voice');
+                setVoiceTab(res.navigate_to);
+                if (res.created_id && (res.navigate_to === 'audiobooks' || res.navigate_to === 'dubbing')) {
+                  setActiveSpeechProjectId(res.created_id);
+                }
+              } else if (res.navigate_to === 'providers') {
+                setProvidersInitialTab('llm');
+                setSection('providers');
+              } else if (res.navigate_to === 'studio' || res.navigate_to === 'library') {
+                setSection(res.navigate_to);
+              }
+            }
+            await refreshCore();
+            await refreshVoiceCore();
+            const targetSpId =
+              (res.navigate_to === 'audiobooks' || res.navigate_to === 'dubbing') && res.created_id
+                ? res.created_id
+                : activeSpeechProjectId;
+            if (targetSpId) {
+              await refreshActiveSpeechDetail(targetSpId);
+            }
+          }}
+          onToast={showToast}
+        />
+      </Suspense>
 
       <AboutDialog
         lang={lang}

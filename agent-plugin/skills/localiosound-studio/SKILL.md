@@ -1,6 +1,6 @@
 ---
 name: localiosound-studio
-description: Control LocalioSound Studio (for Codex, Antigravity, and Claude) via its built-in MCP server to manage sessions, Style DNA, audio analysis, cuts, stems, mastering, video cue plans, playback, and music generation.
+description: Control LocalioSound Studio (for Codex, Antigravity, and Claude) via its built-in MCP server (24 tools) to manage sessions, Style DNA, audio analysis, cuts, stems, mastering, video cue plans, playback, music generation, and Voice Lab / Audiobook / Dubbing projects.
 ---
 
 # LocalioSound Studio MCP Workflow
@@ -33,5 +33,10 @@ Use this skill whenever driving **LocalioSound Studio** through the `localiosoun
    - Call `analyze_video` with optional `session_id` to detect scenes/speech and obtain local-first music cue suggestions.
    - Use `control_playback` (`play`, `pause`, `stop`, optional `take_id` and `slot` `A`–`D`) to audition results directly in the open desktop GUI.
 
-6. **Boundaries (never attempt)**
-   - Public catalog publishing, emptying Trash, and reading/injecting raw API keys are intentionally excluded from MCP. Direct the user to perform those actions in the Studio UI.
+6. **Voice Lab, Audiobooks & Dubbing (4 Voice MCP Tools)**
+   - Call `list_voice_profiles` and `list_speech_projects` to inspect available voices and speech projects.
+   - Use `create_speech_project` (`kind`: `audiobook` | `video_dub` | `voiceover`) to initialize a new spoken-audio project.
+   - Use `synthesize_voice_clip` to synthesize speech with a consented voice profile (`consent_confirmed: true` is enforced; paid BYOK voice engines like ElevenLabs require `allow_paid_generation: true`). Voice clips remain strictly local/private.
+
+7. **Boundaries (never attempt)**
+   - Public catalog publishing (especially `voice:*` clips), emptying Trash, and reading/injecting raw API keys are intentionally excluded from MCP. Direct the user to perform those actions in the Studio UI.

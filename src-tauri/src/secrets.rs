@@ -47,6 +47,10 @@ pub fn llm_secret_key(llm_id: &str) -> String {
     format!("llm:{llm_id}:secret")
 }
 
+pub fn voice_engine_secret_key(engine_id: &str) -> String {
+    format!("voice_engine:{engine_id}:secret")
+}
+
 pub const ACCOUNT_ACCESS_TOKEN_KEY: &str = "account:access_token";
 pub const ACCOUNT_REFRESH_TOKEN_KEY: &str = "account:refresh_token";
 pub const ACCOUNT_DEVICE_ID_KEY: &str = "account:device_id";

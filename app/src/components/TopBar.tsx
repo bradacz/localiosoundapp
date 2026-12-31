@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
+  Bot,
   Command,
   HelpCircle,
   Menu,
@@ -12,7 +13,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { isTauriRuntime } from '../lib/ipc';
-import type { ProviderCreditsInfo, ProviderView, SessionRecord } from '../types';
+import type { ProviderCreditsInfo, ProviderView, SessionRecord, VoiceEngineView, VoiceSubTab } from '../types';
 import type { DesktopEnvKind } from '../lib/actions';
 import { STRINGS, type Lang } from '../i18n/strings';
 
@@ -27,10 +28,18 @@ interface TopBarProps {
   providers: ProviderView[];
   activeProviderId: string;
   onSelectProvider: (id: string) => void;
+  isVoiceSection?: boolean;
+  voiceTab?: VoiceSubTab;
+  onVoiceTab?: (tab: VoiceSubTab) => void;
+  voiceEngines?: VoiceEngineView[];
+  activeVoiceEngineId?: string | null;
+  onSelectVoiceEngine?: (id: string) => void;
   activeProviderCredits?: ProviderCreditsInfo | null;
   loadingCredits?: boolean;
   onRefreshCredits?: () => void;
   onOpenCommand: () => void;
+  onToggleProducerAgent?: () => void;
+  producerAgentOpen?: boolean;
   onOpenHelp?: () => void;
   onOpenShortcuts?: () => void;
   onOpenWhatsNew?: () => void;
@@ -60,10 +69,18 @@ export const TopBar: React.FC<TopBarProps> = ({
   providers,
   activeProviderId,
   onSelectProvider,
+  isVoiceSection = false,
+  voiceTab = 'voices',
+  onVoiceTab,
+  voiceEngines = [],
+  activeVoiceEngineId = null,
+  onSelectVoiceEngine,
   activeProviderCredits = null,
   loadingCredits = false,
   onRefreshCredits,
   onOpenCommand,
+  onToggleProducerAgent,
+  producerAgentOpen = false,
   onOpenHelp,
   onOpenShortcuts,
   onOpenWhatsNew,
@@ -113,19 +130,63 @@ export const TopBar: React.FC<TopBarProps> = ({
       data-tauri-drag-region
       onMouseDown={handleDragMouseDown}
     >
-      <div className="flex items-center gap-2.5 min-w-0 pointer-events-none">
-        <Sparkles className="w-4 h-4 text-[#FF5A36] shrink-0" />
-        <h1 className="text-[13.5px] font-semibold text-white truncate">
-          {session ? session.title : sectionTitle}
-        </h1>
-        {session?.pinned_video_duration_sec && (
-          <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-white/[0.06] text-[#9AA3B2] shrink-0">
-            Video {session.pinned_video_duration_sec.toFixed(1)}s
-          </span>
-        )}
-      </div>
+      {isVoiceSection && onVoiceTab ? (
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="inline-flex p-0.5 rounded-lg bg-[#111318] border border-white/[0.08]">
+            {(
+              [
+                ['voices', cs ? 'Hlasy (Voice Lab)' : 'Voices'],
+                ['audiobooks', cs ? 'Audioknihy' : 'Audiobooks'],
+                ['dubbing', cs ? 'Video Dabing' : 'Dubbing'],
+              ] as const
+            ).map(([tabId, label]) => (
+              <button
+                key={tabId}
+                type="button"
+                onClick={() => onVoiceTab(tabId)}
+                className={`px-3 py-1 rounded-md text-[12px] font-medium transition ${
+                  voiceTab === tabId
+                    ? 'bg-teal-500 text-white'
+                    : 'text-[#9AA3B2] hover:text-white'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : (
+        <div className="flex items-center gap-2.5 min-w-0 pointer-events-none">
+          <Sparkles className="w-4 h-4 text-[#FF5A36] shrink-0" />
+          <h1 className="text-[13.5px] font-semibold text-white truncate">
+            {session ? session.title : sectionTitle}
+          </h1>
+          {session?.pinned_video_duration_sec && (
+            <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-white/[0.06] text-[#9AA3B2] shrink-0">
+              Video {session.pinned_video_duration_sec.toFixed(1)}s
+            </span>
+          )}
+        </div>
+      )}
 
       <div className="flex items-center gap-2 shrink-0">
+        {/* Producer Agent Drawer Trigger */}
+        {onToggleProducerAgent && (
+          <button
+            type="button"
+            onClick={onToggleProducerAgent}
+            title={cs ? 'AI Producent (Antigravity / Claude / Codex / LLM)' : 'AI Producer Agent (Antigravity / Claude / Codex / LLM)'}
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[12px] font-medium transition ${
+              producerAgentOpen
+                ? 'bg-teal-500/20 border-teal-400/60 text-teal-300'
+                : 'bg-[#111318] border-white/[0.08] text-[#D1D6E0] hover:text-white hover:border-teal-400/50'
+            }`}
+          >
+            <Bot className="w-3.5 h-3.5 text-teal-400" />
+            <span className="hidden md:inline">{cs ? 'AI Agent' : 'AI Agent'}</span>
+          </button>
+        )}
+
         {/* Command Palette Trigger */}
         <button
           type="button"
@@ -139,7 +200,25 @@ export const TopBar: React.FC<TopBarProps> = ({
           </kbd>
         </button>
 
-        {/* Active AI Engine Selector */}
+        {/* Active AI Engine Selector (Context-aware: Music vs Voice TTS) */}
+        {isVoiceSection && onSelectVoiceEngine ? (
+          <div className="flex items-center gap-1.5 bg-[#111318] border border-teal-500/35 rounded-md px-2 py-1">
+            <span className="w-2 h-2 rounded-full bg-teal-400 shrink-0" />
+            <select
+              value={activeVoiceEngineId ?? ''}
+              onChange={(e) => onSelectVoiceEngine(e.target.value)}
+              className="bg-transparent text-[12px] text-white font-medium focus:outline-none max-w-[200px]"
+            >
+              {voiceEngines
+                .filter((e) => e.domain === 'voice_tts')
+                .map((e) => (
+                  <option key={e.id} value={e.id} className="bg-[#111318] text-white">
+                    {e.name}
+                  </option>
+                ))}
+            </select>
+          </div>
+        ) : (
         <div className="flex items-center gap-1.5 bg-[#111318] border border-white/[0.08] rounded-md px-2 py-1">
           <select
             value={activeProviderId}
@@ -181,6 +260,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             )}
           </button>
         </div>
+        )}
 
         {/* Theme Toggle */}
         <button
