@@ -1,7 +1,13 @@
 name: Qualify Windows signatures for Studio 1.2.1
 
-# Uses real Public Trust signatures. No release, installer upload or updater key.
-on: workflow_dispatch
+# No uploads by default. Exporting verified installers is an explicit release step.
+on:
+  workflow_dispatch:
+    inputs:
+      export_installers:
+        description: Stage both signed installers and the EXE updater signature for distribution
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -13,7 +19,7 @@ concurrency:
 jobs:
   qualify:
     if: github.repository == 'bradacz/localiosoundapp' && github.ref == 'refs/heads/main'
-    name: Sign and verify ${{ matrix.package }} without publishing
+    name: Sign and verify ${{ matrix.package }}
     environment: windows-signing
     runs-on: windows-2022
     timeout-minutes: 20
@@ -60,3 +66,33 @@ jobs:
           EXPECTED_TENANT: ${{ vars.AZURE_TENANT_ID }}
           AZURE_CORE_OUTPUT: none
         run: ./scripts/qualify_windows.ps1 -Phase Sign
+      - name: Stage only the verified Windows installer
+        if: inputs.export_installers
+        shell: pwsh
+        run: |
+          $nsis = $env:PACKAGE_TYPE -eq 'nsis'
+          $pattern = if ($nsis) { '*-setup.exe' } else { '*.msi' }
+          $file = if ($nsis) { 'LocalioSound-Studio_1.2.1_x64-signed-setup.exe' } else { 'LocalioSound-Studio_1.2.1_x64_en-US-signed.msi' }
+          $bundle = 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle'
+          $files = @(Get-ChildItem -LiteralPath $bundle -File -Recurse -Filter $pattern)
+          if ($files.Count -ne 1) { throw 'Expected one Windows installer.' }
+          New-Item -ItemType Directory -Path verified | Out-Null
+          Copy-Item -LiteralPath $files[0].FullName -Destination "verified/$file"
+          ./scripts/sign_windows.ps1 -FilePath "verified/$file" -VerifyOnly
+      - name: Sign the final Authenticode EXE for Tauri
+        if: inputs.export_installers && matrix.package == 'nsis'
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $exe = 'verified/LocalioSound-Studio_1.2.1_x64-signed-setup.exe'
+          & "$env:RUNNER_TEMP/studio-qualification/cli/node_modules/.bin/tauri.cmd" signer sign $exe
+          if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$exe.sig" -PathType Leaf)) { throw 'Missing updater signature.' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.export_installers
+        with:
+          name: verified-windows-${{ matrix.package }}
+          path: verified/
+          retention-days: 7
+          if-no-files-found: error

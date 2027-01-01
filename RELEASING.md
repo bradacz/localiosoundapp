@@ -154,8 +154,10 @@ A release needs an approved organization validation and a valid certificate prof
 - For an Authenticode test without uploads, run **Qualify Windows signatures for Studio 1.2.1**
   manually on main. It checks pinned SHA-256 hashes of both published installers and their embedded
   apps before Azure login, then uses real signatures to repackage the apps on disposable Windows
-  runners. It verifies the new installers, embedded apps and NSIS uninstaller. It does not install
-  the app or create updater signatures. **Studio signed distribution** uploads GitHub artifacts
+  runners. It verifies the new installers, embedded apps and NSIS uninstaller. Only select
+  `export_installers` when preparing a public release. This also signs the final EXE for Tauri
+  and exports the verified files as GitHub artifacts for seven days, without changing Bunny.
+  **Studio signed distribution** uploads GitHub artifacts
   even when Bunny publication is disabled.
 - Before distribution, test the actual release packages separately.
   Check the publisher and timestamp on both installers, the installed executable and the NSIS uninstaller
