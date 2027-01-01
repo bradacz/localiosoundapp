@@ -83,6 +83,7 @@ pub struct AudiobookExportResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoDubStemsResult {
+    pub vocals_isolated: bool,
     pub vocals_path: String,
     pub me_background_path: String,
     pub engine: String,
@@ -100,6 +101,8 @@ pub struct VideoDubRenderResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpeechTakeHistoryEntry {
+    #[serde(default)]
+    pub stale: bool,
     pub take_index: i32,
     pub audio_path: String,
     pub duration_sec: f64,
@@ -885,6 +888,11 @@ pub struct SynthesizeVoiceParams<'a> {
 }
 
 pub async fn synthesize_voice_wav(params: SynthesizeVoiceParams<'_>) -> Result<Vec<u8>, String> {
+    synthesize_with_status(params).await.map(|(wav, _)| wav)
+}
+
+pub(crate) async fn synthesize_with_status(params: SynthesizeVoiceParams<'_>) -> Result<(Vec<u8>, bool), String> {
+    let mut adapter_applied = false;
     if params.profile.kind != "preset" && !params.profile.consent_confirmed {
         return Err("CONSENT_REQUIRED: Confirm voice owner consent before synthesizing with a cloned voice.".to_string());
     }
@@ -914,7 +922,16 @@ pub async fn synthesize_voice_wav(params: SynthesizeVoiceParams<'_>) -> Result<V
                 .and_then(|p| fs::read(p).ok())
                 .map(|b| base64::engine::general_purpose::STANDARD.encode(b));
 
+            let adapter = params.profile.checkpoint_path.as_deref()
+                .map(Path::new)
+                .filter(|p| p.file_name().is_some_and(|s| s == "speaker_adapter.json"))
+                .map(|p| crate::colab::read_speaker_adapter(p, &params.profile.id))
+                .transpose()?;
+            if adapter.is_some() && ref_b64.is_none() {
+                return Err("A reference WAV is required for speaker conditioning.".into());
+            }
             let resp = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(180))
                 .build()
                 .map_err(|e| e.to_string())?
@@ -928,6 +945,7 @@ pub async fn synthesize_voice_wav(params: SynthesizeVoiceParams<'_>) -> Result<V
                     "expressiveness": params.expressiveness.clamp(0.0, 1.0),
                     "emotion": params.emotion_hint,
                     "reference_audio_base64": ref_b64,
+                    "speaker_adapter": adapter,
                 }))
                 .send()
                 .await
@@ -936,6 +954,13 @@ pub async fn synthesize_voice_wav(params: SynthesizeVoiceParams<'_>) -> Result<V
                 let code = resp.status().as_u16();
                 let txt = resp.text().await.unwrap_or_default();
                 return Err(format!("Local Voice Server HTTP {code}: {}", txt.chars().take(240).collect::<String>()));
+            }
+            if adapter.is_some() {
+                adapter_applied = resp.headers().get("X-LocalioSound-Adapter")
+                    .is_some_and(|value| value == "speaker-v1");
+                if !adapter_applied {
+                    return Err("Voice worker did not confirm the speaker adapter. Update the local worker and check the Chatterbox model.".into());
+                }
             }
             resp.bytes().await.map_err(|e| e.to_string())?.to_vec()
         }
@@ -1045,7 +1070,7 @@ pub async fn synthesize_voice_wav(params: SynthesizeVoiceParams<'_>) -> Result<V
 
     // Always stamp EU AI Act Art. 50 RIFF metadata on AI-synthesized speech!
     let tagged = ensure_wav_ai_act_metadata(&wav, &format!("{}:{}", engine.kind, model), params.job_id);
-    Ok(tagged)
+    Ok((tagged, adapter_applied))
 }
 
 pub fn wrap_pcm16_mono_to_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
@@ -1074,8 +1099,77 @@ pub async fn transcribe_audio_stt(
     secret: Option<&str>,
     audio_path: &Path,
     language: &str,
+    custom_ffmpeg: Option<&str>,
 ) -> Result<SttTranscriptionResult, String> {
-    let bytes = fs::read(audio_path).map_err(|e| format!("Cannot read audio for STT: {e}"))?;
+    let ffmpeg = check_media_tools(custom_ffmpeg, None).ffmpeg_path
+        .ok_or_else(|| "FFmpeg is required for speech transcription.".to_string())?;
+    transcribe_stt_chunks(&ffmpeg, audio_path, |wav| {
+        post_stt_chunk(http, engine, secret, wav, language)
+    }).await
+}
+
+const STT_RATE: u32 = 16_000;
+const STT_CHUNK_BYTES: usize = STT_RATE as usize * 2 * 120;
+
+async fn transcribe_stt_chunks<F, Fut>(
+    ffmpeg: &str,
+    audio_path: &Path,
+    mut transcribe: F,
+) -> Result<SttTranscriptionResult, String>
+where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Result<SttTranscriptionResult, String>>,
+{
+    use tokio::io::AsyncReadExt;
+    // Stream raw mono PCM. Backpressure bounds memory even when STT is slower than decoding.
+    let mut child = tokio::process::Command::from(quiet_cmd(ffmpeg))
+        .args(["-nostdin", "-v", "error", "-xerror", "-i"])
+        .arg(audio_path)
+        .args(["-vn", "-ac", "1", "-ar", &STT_RATE.to_string(), "-f", "s16le", "pipe:1"])
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn().map_err(|e| format!("Cannot decode audio for STT: {e}"))?;
+    let mut pcm = child.stdout.take().ok_or("Missing FFmpeg audio stream")?;
+    let mut result = SttTranscriptionResult { text: String::new(), language: String::new(), cues: Vec::new() };
+    let mut buffer = vec![0; STT_CHUNK_BYTES];
+    let mut samples = 0u64;
+    loop {
+        let mut size = 0;
+        while size < buffer.len() {
+            let count = pcm.read(&mut buffer[size..]).await.map_err(|e| e.to_string())?;
+            if count == 0 { break; }
+            size += count;
+        }
+        if size == 0 { break; }
+        if size % 2 != 0 { return Err("Incomplete PCM sample in STT input.".into()); }
+        let offset = samples as f64 / STT_RATE as f64;
+        let duration = (size / 2) as f64 / STT_RATE as f64;
+        let part = transcribe(wrap_pcm16_mono_to_wav(&buffer[..size], STT_RATE)).await?;
+        if samples == 0 { result.language = part.language; }
+        if !result.text.is_empty() && !part.text.is_empty() { result.text.push(' '); }
+        result.text.push_str(&part.text);
+        for mut cue in part.cues {
+            cue.start_sec = offset + cue.start_sec.clamp(0.0, duration);
+            cue.end_sec = offset + cue.end_sec.clamp(0.0, duration);
+            if cue.end_sec > cue.start_sec { result.cues.push(cue); }
+        }
+        // Include silence even when the worker emitted no cues for this chunk.
+        samples += (size / 2) as u64;
+    }
+    if !child.wait().await.map_err(|e| e.to_string())?.success() {
+        return Err("Incomplete audio decode. No transcript saved.".into());
+    }
+    if samples == 0 { return Err("No audio to transcribe.".into()); }
+    Ok(result)
+}
+
+async fn post_stt_chunk(
+    http: &reqwest::Client,
+    engine: &VoiceEngineRecord,
+    secret: Option<&str>,
+    bytes: Vec<u8>,
+    language: &str,
+) -> Result<SttTranscriptionResult, String> {
     let audio_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     let base = engine
         .base_url
@@ -1136,6 +1230,42 @@ pub async fn transcribe_audio_stt(
 // 6. Audiobook Mastering & M4B / MP3 / WAV Export
 // =============================================================================
 
+fn missing_recording(seg: &SpeechSegmentRecord) -> Option<String> {
+    let issue = if seg.audio_path.is_none() && seg.take_count > 0 {
+        "outdated"
+    } else if !seg.audio_path.as_deref().is_some_and(|p| Path::new(p).is_file()) {
+        "missing"
+    } else if seg.active_take_index == 0 || matches!(seg.status.as_str(), "draft" | "failed")
+        || serde_json::from_str::<Vec<SpeechTakeHistoryEntry>>(&seg.take_history_json)
+            .map(|history| history.iter().any(|h| h.take_index == seg.active_take_index && h.stale))
+            .unwrap_or(true)
+    {
+        "outdated"
+    } else {
+        return None;
+    };
+    Some(format!("#{} ({issue})", seg.order_index + 1))
+}
+
+fn validate_audiobook(chapters: &[(String, Vec<&SpeechSegmentRecord>)]) -> Result<(), String> {
+    let mut incomplete = Vec::new();
+    if chapters.is_empty() {
+        return Err("No chapters to export.".into());
+    }
+    for (title, segments) in chapters {
+        if segments.is_empty() {
+            incomplete.push(format!("{title} (empty chapter)"));
+        }
+        for issue in segments.iter().filter_map(|s| missing_recording(s)) {
+            incomplete.push(format!("{title} {issue}"));
+        }
+    }
+    if !incomplete.is_empty() {
+        return Err(format!("Complete these recordings before export: {}", incomplete.join(", ")));
+    }
+    Ok(())
+}
+
 pub fn render_audiobook_export(
     title: &str,
     author: &str,
@@ -1144,6 +1274,7 @@ pub fn render_audiobook_export(
     output_dir: &Path,
     custom_ffmpeg: Option<&str>,
 ) -> Result<AudiobookExportResult, String> {
+    validate_audiobook(chapters)?;
     let tools = check_media_tools(custom_ffmpeg, None);
     let ffmpeg = tools
         .ffmpeg_path
@@ -1167,39 +1298,28 @@ pub fn render_audiobook_export(
 
     for (ch_title, segs) in chapters {
         let ch_start_ms = ((master_l.len() as f64 / sr as f64) * 1000.0).round() as u64;
-        let mut ch_has_audio = false;
-
         for seg in segs {
-            let Some(path) = seg.audio_path.as_deref() else {
-                continue;
-            };
+            let path = seg.audio_path.as_deref().ok_or("Missing recording.")?;
             let decoded_tmp = work.join(format!("seg_{}.wav", seg_count));
             decode_audio_to_pcm_wav_with_ffmpeg(Path::new(&ffmpeg), Path::new(path), &decoded_tmp)?;
             let bytes = fs::read(&decoded_tmp).map_err(|e| e.to_string())?;
-            if let Some((_seg_sr, l, r)) = parse_wav_pcm_stereo_f64(&bytes) {
-                master_l.extend_from_slice(&l);
-                master_r.extend_from_slice(&r);
-                let pause_samples = ((seg.pause_after_ms.clamp(100, 4000) as f64 / 1000.0) * sr as f64) as usize;
-                master_l.resize(master_l.len() + pause_samples, 0.0);
-                master_r.resize(master_r.len() + pause_samples, 0.0);
-                seg_count += 1;
-                ch_has_audio = true;
-            }
+            let (_, l, r) = parse_wav_pcm_stereo_f64(&bytes)
+                .filter(|(_, l, _)| !l.is_empty())
+                .ok_or_else(|| format!("Unreadable recording: {ch_title} #{}", seg.order_index + 1))?;
+            master_l.extend_from_slice(&l);
+            master_r.extend_from_slice(&r);
+            let pause_samples = ((seg.pause_after_ms.clamp(100, 4000) as f64 / 1000.0) * sr as f64) as usize;
+            master_l.resize(master_l.len() + pause_samples, 0.0);
+            master_r.resize(master_r.len() + pause_samples, 0.0);
+            seg_count += 1;
         }
 
-        if ch_has_audio {
-            // Inter-chapter silence (1.5s)
-            let gap = (sr as f64 * 1.5) as usize;
-            master_l.resize(master_l.len() + gap, 0.0);
-            master_r.resize(master_r.len() + gap, 0.0);
-            let ch_end_ms = ((master_l.len() as f64 / sr as f64) * 1000.0).round() as u64;
-            chapter_marks.push((ch_title.clone(), ch_start_ms, ch_end_ms));
-        }
-    }
-
-    if seg_count == 0 {
-        let _ = fs::remove_dir_all(&work);
-        return Err("No generated audio segments found — generate at least one segment before exporting.".to_string());
+        // Inter-chapter silence (1.5s)
+        let gap = (sr as f64 * 1.5) as usize;
+        master_l.resize(master_l.len() + gap, 0.0);
+        master_r.resize(master_r.len() + gap, 0.0);
+        let ch_end_ms = ((master_l.len() as f64 / sr as f64) * 1000.0).round() as u64;
+        chapter_marks.push((ch_title.clone(), ch_start_ms, ch_end_ms));
     }
 
     // Write raw PCM WAV
@@ -1331,21 +1451,22 @@ pub fn prepare_video_dub_stems(
 
     // Separate stems (uses neural Demucs if available on PATH, else pure-Rust Mid/Side + 4-band fallback!)
     let stems = separate_stems_wav_with_provenance(&extracted_wav, out_dir, "dub-stems", "dub", false)?;
-    let vocals = stems
-        .iter()
-        .find(|s| s.stem_kind.contains("vocal"))
-        .map(|s| s.file_path.clone())
-        .unwrap_or_else(|| extracted_wav.to_string_lossy().to_string());
+    mix_dub_stems(&ffmpeg, &stems, &extracted_wav, out_dir, qa.duration_sec)
+}
 
-    let engine = stems
-        .first()
-        .map(|s| s.engine.clone())
-        .unwrap_or_else(|| "rust_dsp".to_string());
-
-    // Build M&E background track by mixing all non-vocal stems (drums + bass + other)
-    let non_vocals: Vec<&str> = stems
-        .iter()
-        .filter(|s| !s.stem_kind.contains("vocal"))
+fn mix_dub_stems(
+    ffmpeg: &str,
+    stems: &[crate::audio::StemFileOutput],
+    extracted_wav: &Path,
+    out_dir: &Path,
+    duration_sec: f64,
+) -> Result<VideoDubStemsResult, String> {
+    let vocals = stems.iter().find(|s| s.stem_role == "vocals");
+    let engine = stems.first().map(|s| s.engine.clone()).unwrap_or_default();
+    // Demucs labels its vocals "underscore" for historical reasons. Only the role
+    // identifies dialogue. DSP's voice-over bed is already mixed and is not isolated.
+    let non_vocals: Vec<&str> = stems.iter()
+        .filter(|s| matches!(s.stem_role.as_str(), "drums" | "bass" | "other" | "band_bed"))
         .map(|s| s.file_path.as_str())
         .collect();
     let me_path = out_dir.join("me_background.wav");
@@ -1363,19 +1484,21 @@ pub fn prepare_video_dub_stems(
             "pcm_s16le".into(),
             me_path.to_string_lossy().to_string(),
         ]);
-        let st = quiet_cmd(&ffmpeg).args(&args).status().map_err(|e| e.to_string())?;
+        let st = quiet_cmd(ffmpeg).args(&args).status().map_err(|e| e.to_string())?;
         if !st.success() {
-            fs::copy(&extracted_wav, &me_path).map_err(|e| e.to_string())?;
+            return Err("Failed to mix the M&E background.".into());
         }
     } else {
-        fs::copy(&extracted_wav, &me_path).map_err(|e| e.to_string())?;
+        return Err("No background stems available for dubbing.".into());
     }
 
     Ok(VideoDubStemsResult {
-        vocals_path: vocals,
+        vocals_isolated: vocals.is_some(),
+        vocals_path: vocals.map(|s| s.file_path.clone())
+            .unwrap_or_else(|| extracted_wav.to_string_lossy().to_string()),
         me_background_path: me_path.to_string_lossy().to_string(),
         engine,
-        duration_sec: (qa.duration_sec * 10.0).round() / 10.0,
+        duration_sec: (duration_sec * 10.0).round() / 10.0,
     })
 }
 
@@ -1420,6 +1543,22 @@ pub fn extract_speaker_sample_slice(
     Ok(out_wav.to_string_lossy().to_string())
 }
 
+fn video_stream_duration(ffprobe: &str, path: &Path) -> Result<f64, String> {
+    let out = quiet_cmd(ffprobe)
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries",
+            "stream=duration:format=duration", "-of", "json"])
+        .arg(path).output().map_err(|e| e.to_string())?;
+    let probe: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    if !out.status.success() || !probe["streams"][0].is_object() {
+        return Err("Cannot read video stream.".into());
+    }
+    let duration = [&probe["streams"][0]["duration"], &probe["format"]["duration"]]
+        .into_iter()
+        .filter_map(|v| v.as_str()?.parse::<f64>().ok())
+        .find(|d| d.is_finite() && *d > 0.0);
+    duration.ok_or_else(|| "Video duration is unknown.".to_string())
+}
+
 pub fn render_dubbed_video_mp4(
     video_path: &Path,
     me_background_path: Option<&Path>,
@@ -1434,28 +1573,30 @@ pub fn render_dubbed_video_mp4(
         .ffmpeg_path
         .ok_or_else(|| "FFmpeg is required to render dubbed video.".to_string())?;
 
+    let ffprobe = tools.ffprobe_path.ok_or("FFprobe is required to measure video duration.")?;
+    let duration_sec = video_stream_duration(&ffprobe, video_path)?;
+    let missing: Vec<_> = cues.iter().filter_map(missing_recording).collect();
+    if !missing.is_empty() {
+        return Err(format!("Complete these dub cues before export: {}", missing.join(", ")));
+    }
     let work = std::env::temp_dir().join(format!("ls_dub_mix_{}", Uuid::new_v4().simple()));
     fs::create_dir_all(&work).map_err(|e| e.to_string())?;
 
     let sr = 48000u32;
-    let total_end_sec = cues
-        .iter()
-        .filter_map(|c| c.source_end_sec)
-        .fold(10.0_f64, f64::max)
-        + 2.0;
-    let total_samples = ((total_end_sec * sr as f64) as usize).max(sr as usize * 5);
-    let mut dub_l = vec![0.0_f64; total_samples];
-    let mut dub_r = vec![0.0_f64; total_samples];
+    // Keep only placed dialogue in memory. FFmpeg pads the silent tail to the video length.
+    let mut dub_l = Vec::new();
+    let mut dub_r = Vec::new();
     let mut overflow_cues = 0usize;
     let mut placed_cues = 0usize;
 
     let dub_gain = 10.0_f64.powf(dub_gain_db.clamp(-12.0, 12.0) / 20.0);
 
     for (idx, cue) in cues.iter().enumerate() {
-        let Some(audio_p) = cue.audio_path.as_deref() else {
-            continue;
-        };
+        let audio_p = cue.audio_path.as_deref().ok_or("Missing cue recording.")?;
         let start_s = cue.source_start_sec.unwrap_or(0.0).max(0.0);
+        if start_s >= duration_sec {
+            return Err(format!("Cue #{} starts beyond the video.", idx + 1));
+        }
         let end_s = cue.source_end_sec.unwrap_or(start_s + 3.0).max(start_s + 0.5);
         let slot_dur = end_s - start_s;
         let raw_dur = cue.audio_duration_sec.unwrap_or(slot_dur);
@@ -1488,7 +1629,7 @@ pub fn render_dubbed_video_mp4(
             .status()
             .map_err(|e| e.to_string())?;
         if !st.success() {
-            continue;
+            return Err(format!("Cannot decode cue #{}.", idx + 1));
         }
         if let Ok(bytes) = fs::read(&fitted_wav) {
             if let Some((_s, l, r)) = parse_wav_pcm_stereo_f64(&bytes) {
@@ -1507,9 +1648,9 @@ pub fn render_dubbed_video_mp4(
         }
     }
 
-    if placed_cues == 0 {
+    if placed_cues == 0 || placed_cues != cues.len() {
         let _ = fs::remove_dir_all(&work);
-        return Err("No generated dub cues found — generate at least one cue before rendering MP4.".to_string());
+        return Err("Missing or unreadable dubbed audio. Generate all cues before rendering MP4.".into());
     }
 
     let dub_track_wav = work.join("dub_track_48k.wav");
@@ -1532,14 +1673,15 @@ pub fn render_dubbed_video_mp4(
         dub_track_wav.to_string_lossy().to_string(),
     ];
 
-    if let Some(me) = me_background_path.filter(|p| p.exists()) {
+    let fit = format!("apad=whole_dur={duration_sec:.6},atrim=duration={duration_sec:.6}");
+    if let Some(me) = me_background_path {
         let me_vol = 10.0_f64.powf(me_duck_db.clamp(-24.0, 0.0) / 20.0);
         args.extend([
             "-i".into(),
             me.to_string_lossy().to_string(),
             "-filter_complex".into(),
             format!(
-                "[2:a]volume={me_vol:.3}[me];[1:a]asplit=2[dub_sc][dub_mix];[me][dub_sc]sidechaincompress=threshold=0.03:ratio=4:attack=20:release=220[me_duck];[dub_mix][me_duck]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11[aout]"
+                "[2:a]{fit},volume={me_vol:.3}[me];[1:a]{fit},asplit=2[dub_sc][dub_mix];[me][dub_sc]sidechaincompress=threshold=0.03:ratio=4:attack=20:release=220[me_duck];[dub_mix][me_duck]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11[aout]"
             ),
             "-map".into(),
             "0:v:0".into(),
@@ -1553,7 +1695,7 @@ pub fn render_dubbed_video_mp4(
             "-map".into(),
             "1:a:0".into(),
             "-af".into(),
-            "loudnorm=I=-16:TP=-1.5:LRA=11".into(),
+            format!("{fit},loudnorm=I=-16:TP=-1.5:LRA=11"),
         ]);
     }
 
@@ -1565,7 +1707,6 @@ pub fn render_dubbed_video_mp4(
         "aac".into(),
         "-b:a".into(),
         "192k".into(),
-        "-shortest".into(),
         "-movflags".into(),
         "+faststart".into(),
         output_path.to_string_lossy().to_string(),
@@ -1581,10 +1722,10 @@ pub fn render_dubbed_video_mp4(
     }
 
     let bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
-    let duration_sec = (dub_l.len() as f64) / (sr as f64);
+    let duration_sec = video_stream_duration(&ffprobe, output_path)?;
     Ok(VideoDubRenderResult {
         output_path: output_path.to_string_lossy().to_string(),
-        duration_sec: (duration_sec * 10.0).round() / 10.0,
+        duration_sec,
         bytes,
         cue_count: placed_cues,
         overflow_cues,
@@ -2100,6 +2241,76 @@ mod tests {
         assert_eq!(proj.mastering_preset, "acx");
     }
 
+    #[tokio::test]
+    async fn stt_bounds_payloads_and_preserves_time_through_silent_chunks() {
+        let Some(ffmpeg) = check_media_tools(None, None).ffmpeg_path else { return; };
+        let path = std::env::temp_dir().join(format!("ls_stt_{}.wav", Uuid::new_v4().simple()));
+        let status = quiet_cmd(&ffmpeg)
+            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                   "-t", "241", "-c:a", "pcm_s16le"])
+            .arg(&path).status().unwrap();
+        assert!(status.success());
+        assert!(fs::metadata(&path).unwrap().len() * 4 / 3 > 50 * 1024 * 1024);
+        let mut count = 0;
+        let result = transcribe_stt_chunks(&ffmpeg, &path, |wav| {
+            assert_eq!(&wav[..4], b"RIFF");
+            assert_eq!(&wav[22..24], &1u16.to_le_bytes());
+            assert_eq!(&wav[24..28], &16_000u32.to_le_bytes());
+            assert!(wav.len().div_ceil(3) * 4 + 1024 < 50 * 1024 * 1024);
+            count += 1;
+            let part = count;
+            async move {
+                let mut chunk = SttTranscriptionResult {
+                    language: "cs".into(), text: String::new(), cues: Vec::new(),
+                };
+                if part != 2 {
+                    chunk.text = part.to_string();
+                    chunk.cues.push(SttCue {
+                        start_sec: 0.25, end_sec: 1.5, speaker: "Voice".into(), text: chunk.text.clone(),
+                    });
+                }
+                Ok(chunk)
+            }
+        }).await;
+        let _ = fs::remove_file(&path);
+        let result = result.unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(result.text, "1 3");
+        assert_eq!(result.cues[1].start_sec, 240.25);
+        assert_eq!(result.cues[1].end_sec, 241.0);
+    }
+
+    #[test]
+    fn demucs_vocal_role_stays_out_of_me_and_fallback_is_flagged() {
+        let Some(ffmpeg) = check_media_tools(None, None).ffmpeg_path else { return; };
+        let dir = std::env::temp_dir().join(format!("ls_stems_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut stems = Vec::new();
+        for role in ["bass", "drums", "other", "vocals"] {
+            let samples = vec![if role == "vocals" { 0.5 } else { 0.0 }; 4800];
+            let path = dir.join(format!("{role}.wav"));
+            let wav = crate::audio::encode_stereo_f64_to_wav_plain(48000, &samples, &samples);
+            fs::write(&path, &wav).unwrap();
+            stems.push(crate::audio::StemFileOutput {
+                stem_kind: "underscore".into(), stem_role: role.into(), label: role.into(),
+                file_path: path.to_string_lossy().to_string(), file_bytes: wav.len() as i64,
+                duration_sec: 0.1, engine: "demucs".into(),
+            });
+        }
+        let source = dir.join("source_audio_48k.wav");
+        let result = mix_dub_stems(&ffmpeg, &stems, &source, &dir, 0.1).unwrap();
+        assert!(result.vocals_isolated);
+        assert!(result.vocals_path.ends_with("vocals.wav"));
+        let mix = fs::read(result.me_background_path).unwrap();
+        let (_, l, r) = parse_wav_pcm_stereo_f64(&mix).unwrap();
+        assert!(!l.is_empty() && l.iter().chain(&r).all(|s| *s == 0.0));
+        stems.pop();
+        let fallback = mix_dub_stems(&ffmpeg, &stems, &source, &dir, 0.1).unwrap();
+        assert!(!fallback.vocals_isolated);
+        assert_eq!(Path::new(&fallback.vocals_path), source);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn ffmpeg_e2e_voice_sample_prep_audiobook_m4b_and_dub_mp4() {
         let tools = check_media_tools(None, None);
@@ -2170,6 +2381,20 @@ mod tests {
             created_at: "2026-12-31T00:00:00Z".into(),
             updated_at: "2026-12-31T00:00:00Z".into(),
         };
+        let mut missing = seg.clone();
+        missing.audio_path = None;
+        missing.order_index = 1;
+        missing.take_count = 0;
+        let mut stale = missing.clone();
+        stale.order_index = 2;
+        stale.take_count = 1;
+        let error = validate_audiobook(&[
+            ("One".into(), vec![&seg]),
+            ("Two".into(), vec![&missing, &stale]),
+            ("Three".into(), vec![]),
+        ]).unwrap_err();
+        assert!(error.contains("Two #2 (missing)") && error.contains("Two #3 (outdated)"));
+        assert!(error.contains("Three (empty chapter)"));
         let ab = render_audiobook_export(
             "E2E Harbor",
             "LocalioSound",
@@ -2195,7 +2420,7 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "color=c=black:s=320x180:d=3",
+                "color=c=black:s=320x180:d=30",
                 "-i",
                 &src_wav.to_string_lossy(),
                 "-c:v",
@@ -2204,12 +2429,16 @@ mod tests {
                 "yuv420p",
                 "-c:a",
                 "aac",
-                "-shortest",
+                "-af",
+                "apad=whole_dur=30",
+                "-t",
+                "30",
                 &synth_mp4.to_string_lossy(),
             ])
             .status()
             .unwrap();
-        if st.success() && synth_mp4.exists() {
+        assert!(st.success() && synth_mp4.exists());
+        {
             let stems = prepare_video_dub_stems(&synth_mp4, &root.join("dub_stems"), Some(&ffmpeg)).unwrap();
             assert!(Path::new(&stems.vocals_path).exists());
             assert!(Path::new(&stems.me_background_path).exists());
@@ -2231,7 +2460,7 @@ mod tests {
             let dub_res = render_dubbed_video_mp4(
                 &synth_mp4,
                 Some(Path::new(&stems.me_background_path)),
-                &[seg],
+                std::slice::from_ref(&seg),
                 0.0,
                 -6.0,
                 &dub_mp4,
@@ -2241,6 +2470,14 @@ mod tests {
             assert!(dub_res.bytes > 1000);
             assert_eq!(dub_res.cue_count, 1);
             assert_eq!(dub_res.overflow_cues, 0);
+            assert!((dub_res.duration_sec - 30.0).abs() < 0.05);
+            let probe = Path::new(tools.ffprobe_path.as_deref().unwrap());
+            let output = crate::media::probe_video(probe, &dub_mp4).unwrap();
+            assert!(output.has_audio && (output.duration_sec - 30.0).abs() < 0.1);
+            let no_me = render_dubbed_video_mp4(
+                &synth_mp4, None, &[seg], 0.0, -6.0, &dub_mp4, Some(&ffmpeg),
+            ).unwrap();
+            assert!((no_me.duration_sec - 30.0).abs() < 0.05);
         }
 
         let _ = fs::remove_dir_all(&root);

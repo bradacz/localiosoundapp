@@ -20,6 +20,7 @@ import math
 import os
 import struct
 import tempfile
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
 
@@ -28,6 +29,7 @@ PORT = int(os.environ.get("VOICE_WORKER_PORT", "8880"))
 DRY_RUN = os.environ.get("VOICE_DRY_RUN", "0").strip() in ("1", "true", "yes")
 
 _CHATTERBOX_MODEL: Any = None
+_CHATTERBOX_LOCK = threading.Lock()
 _KOKORO_PIPELINE: Any = None
 _WHISPER_MODEL: Any = None
 
@@ -102,18 +104,50 @@ def synthesize_dry_run_wav(text: str, voice_id: str = "en", speed: float = 1.0) 
     return _pcm_f32_to_wav_bytes(samples, sr)
 
 
+def _speaker_tensor(raw: Any, template: Any) -> Any:
+    if (not isinstance(raw, list) or not 1 <= len(raw) <= 4096
+            or len(raw) != template.numel()
+            or any(type(v) not in (int, float) or not math.isfinite(v) for v in raw)):
+        raise ValueError("Invalid speaker embedding for the loaded model")
+    tensor = template.new_tensor(raw).reshape_as(template)
+    if not tensor.isfinite().all().item():
+        raise ValueError("Speaker embedding overflows the model precision")
+    return tensor
+
+
+def _generate_conditioned(model: Any, text: str, kwargs: Dict[str, Any],
+                          adapter: Any, multilingual: bool) -> Any:
+    # Chatterbox stores conditioning on the model. Never reuse another
+    # request's reference voice or adapter, including after a failure.
+    original = model.conds
+    try:
+        if adapter is not None:
+            if (not isinstance(adapter, dict) or adapter.get("schema_version") != 1
+                    or adapter.get("multilingual") is not multilingual
+                    or not kwargs.get("audio_prompt_path")):
+                raise ValueError("Speaker adapter requires a matching Chatterbox model and reference WAV")
+            model.prepare_conditionals(kwargs.pop("audio_prompt_path"), exaggeration=kwargs["exaggeration"])
+            conds = model.conds
+            conds.t3.speaker_emb = _speaker_tensor(adapter.get("speaker_embedding"), conds.t3.speaker_emb)
+            conds.gen["embedding"] = _speaker_tensor(adapter.get("generator_embedding"), conds.gen["embedding"])
+        return model.generate(text, **kwargs)
+    finally:
+        model.conds = original
+
+
 def _run_chatterbox(
     text: str,
     ref_wav_bytes: Optional[bytes],
     expressiveness: float,
     language: str = "en",
+    adapter: Any = None,
 ) -> bytes:
     global _CHATTERBOX_MODEL
     import torch  # type: ignore
     import torchaudio  # type: ignore
 
     device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
-    use_mtl = language.lower() != "en" and _has_module("chatterbox.mtl_tts")
+    use_mtl = language.lower().split("-")[0] != "en" and _has_module("chatterbox.mtl_tts")
 
     if use_mtl:
         from chatterbox.mtl_tts import ChatterboxMultilingualTTS  # type: ignore
@@ -137,8 +171,8 @@ def _run_chatterbox(
             "exaggeration": max(0.1, min(1.0, expressiveness)),
         }
         if use_mtl:
-            kwargs["language_id"] = language.lower()
-        wav_tensor = model.generate(text, **kwargs)
+            kwargs["language_id"] = language.lower().split("-")[0]
+        wav_tensor = _generate_conditioned(model, text, kwargs, adapter, use_mtl)
         out_path = os.path.join(tmp, "out.wav")
         torchaudio.save(out_path, wav_tensor, model.sr)
         with open(out_path, "rb") as fh:
@@ -175,16 +209,21 @@ def synthesize_tts(payload: Dict[str, Any]) -> bytes:
     ref_b64 = payload.get("reference_audio_base64")
     ref_bytes = base64.b64decode(ref_b64) if isinstance(ref_b64, str) and ref_b64.strip() else None
 
+    adapter = payload.get("speaker_adapter")
     if DRY_RUN:
+        if adapter is not None:
+            raise ValueError("Dry run cannot apply a speaker adapter")
         return synthesize_dry_run_wav(text, voice_id=voice_id, speed=speed)
 
     backends = detect_backends()
-    if ("chatterbox" in model or ref_bytes is not None or language.lower() != "en") and backends["chatterbox"]:
-        return _run_chatterbox(text, ref_bytes, expressiveness, language=language)
+    if adapter is not None and not backends["chatterbox"]:
+        raise ValueError("Chatterbox is required for this speaker adapter")
+    if backends["chatterbox"] and (adapter is not None or "chatterbox" in model
+            or ref_bytes is not None or language.lower() != "en" or not backends["kokoro"]):
+        with _CHATTERBOX_LOCK:
+            return _run_chatterbox(text, ref_bytes, expressiveness, language=language, adapter=adapter)
     if backends["kokoro"]:
         return _run_kokoro(text, voice_id, speed)
-    if backends["chatterbox"]:
-        return _run_chatterbox(text, ref_bytes, expressiveness, language=language)
 
     raise RuntimeError(
         "No local TTS model installed. Install chatterbox-tts or kokoro (see services/voice-worker/README.md), "
@@ -390,6 +429,8 @@ class VoiceWorkerHandler(BaseHTTPRequestHandler):
                 wav = synthesize_tts(payload)
                 self.send_response(200)
                 self.send_header("Content-Type", "audio/wav")
+                if payload.get("speaker_adapter") is not None:
+                    self.send_header("X-LocalioSound-Adapter", "speaker-v1")
                 if DRY_RUN:
                     self.send_header("X-LocalioSound-Dry-Run", "1")
                 self.send_header("Content-Length", str(len(wav)))

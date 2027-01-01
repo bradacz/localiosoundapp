@@ -1,5 +1,6 @@
 use crate::audio::compute_bytes_sha256;
 use crate::db::{SessionRecord, StudioDb, TakeCutRecord, TakeRecord};
+use crate::voice::SpeechTakeHistoryEntry;
 use crate::voice_db::{
     PronunciationRuleRecord, SpeechChapterRecord, SpeechProjectRecord, SpeechSegmentRecord,
     VoiceProfileRecord,
@@ -8,11 +9,28 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-pub const BACKUP_FORMAT_VERSION: u32 = 2;
+pub const BACKUP_FORMAT_VERSION: u32 = 3;
+const MEDIA_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+const MANIFEST_LIMIT: u64 = 64 * 1024 * 1024;
+
+fn check_size(name: &str, size: u64) -> Result<(), String> {
+    if name == "manifest.json" && size > MANIFEST_LIMIT {
+        return Err("Backup manifest exceeds 64 MiB.".into());
+    }
+    if size > MEDIA_LIMIT {
+        return Err(format!("BACKUP_FILE_TOO_LARGE: {name} exceeds 2 GiB."));
+    }
+    Ok(())
+}
+
+fn tar_entry_size(size: u64) -> u64 {
+    512 + size.div_ceil(512) * 512
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupFileEntry {
@@ -119,7 +137,22 @@ pub struct BackupManifest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupPreviewFile {
+    pub archive_path: String,
+    pub source_name: Option<String>,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupPreview {
+    pub include_voice_studio: bool,
+    pub voice_profiles: Vec<String>,
+    pub speech_projects: Vec<String>,
+    pub speech_segment_count: usize,
+    pub excluded_reference_count: usize,
+    pub pronunciation_rule_count: usize,
+    pub files: Vec<BackupPreviewFile>,
+    pub preview_id: String,
     pub session_id: String,
     pub session_title: String,
     pub take_count: usize,
@@ -164,12 +197,17 @@ fn validate_archive_entry_path(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn write_tar_header<W: Write>(w: &mut W, name: &str, size: u64) -> Result<(), String> {
+fn validate_tar_entry(name: &str, size: u64) -> Result<(), String> {
     validate_archive_entry_path(name)?;
-    let name_bytes = name.as_bytes();
-    if name_bytes.len() > 100 {
+    if name.len() > 100 {
         return Err(format!("Archive path exceeds POSIX tar limit (100 bytes): {name}"));
     }
+    check_size(name, size)
+}
+
+fn write_tar_header<W: Write>(w: &mut W, name: &str, size: u64) -> Result<(), String> {
+    validate_tar_entry(name, size)?;
+    let name_bytes = name.as_bytes();
     let mut header = [0u8; 512];
     header[..name_bytes.len()].copy_from_slice(name_bytes);
     // mode: 0644
@@ -217,45 +255,120 @@ fn parse_octal_field(field: &[u8]) -> Result<u64, String> {
     u64::from_str_radix(s, 8).map_err(|_| format!("Invalid tar octal number: {s}"))
 }
 
-fn read_tar_entries(archive_path: &Path) -> Result<HashMap<String, Vec<u8>>, String> {
-    let mut file = File::open(archive_path).map_err(|e| format!("Cannot open backup archive: {e}"))?;
-    let mut entries = HashMap::new();
-    let mut header = [0u8; 512];
+// Copy exactly one entry without allocating a buffer proportional to its size.
+fn copy_hashed(input: &mut File, out: &mut File, mut remaining: u64) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0; 65536];
+    while remaining > 0 {
+        let n = remaining.min(buf.len() as u64) as usize;
+        input.read_exact(&mut buf[..n]).map_err(|e| format!("Cannot read backup media: {e}"))?;
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n]).map_err(|e| format!("Cannot write backup media: {e}"))?;
+        remaining -= n as u64;
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
 
-    loop {
-        match file.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(format!("Failed reading tar header: {e}")),
-        }
-        if header.iter().all(|&b| b == 0) {
-            break;
-        }
-        let name_raw = &header[..100];
-        let name_end = name_raw.iter().position(|&b| b == 0).unwrap_or(100);
-        let name = std::str::from_utf8(&name_raw[..name_end])
-            .map_err(|_| "Invalid UTF-8 tar entry name".to_string())?
-            .to_string();
-        validate_archive_entry_path(&name)?;
+struct TarArchive {
+    file: File,
+    // offset and length, never the media bytes
+    entries: HashMap<String, (u64, u64)>,
+}
 
-        let size = parse_octal_field(&header[124..136])?;
-        if size > 2 * 1024 * 1024 * 1024 {
-            return Err(format!("Archive entry exceeds 2 GiB safety cap: {name}"));
+impl TarArchive {
+    fn open(path: &Path) -> Result<Self, String> {
+        let mut file = File::open(path).map_err(|e| format!("Cannot open backup archive: {e}"))?;
+        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        let mut entries = HashMap::new();
+        let mut offset = 0;
+        let mut header = [0; 512];
+        while offset < len {
+            file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+            file.read_exact(&mut header).map_err(|e| format!("Truncated tar header: {e}"))?;
+            if header.iter().all(|&b| b == 0) {
+                break;
+            }
+            let name_end = header[..100].iter().position(|&b| b == 0).unwrap_or(100);
+            let name = std::str::from_utf8(&header[..name_end])
+                .map_err(|_| "Invalid UTF-8 tar entry name".to_string())?;
+            let size = parse_octal_field(&header[124..136])?;
+            validate_tar_entry(name, size)?;
+            if entries.insert(name.into(), (offset + 512, size)).is_some() {
+                return Err(format!("Duplicate archive entry rejected: {name}"));
+            }
+            offset += tar_entry_size(size);
+            if offset > len {
+                return Err(format!("Truncated backup archive at '{name}'"));
+            }
         }
-        let mut buf = vec![0u8; size as usize];
-        file.read_exact(&mut buf)
-            .map_err(|e| format!("Truncated backup archive at '{name}': {e}"))?;
-        let rem = (size as usize) % 512;
-        if rem != 0 {
-            let mut skip = vec![0u8; 512 - rem];
-            file.read_exact(&mut skip)
-                .map_err(|e| format!("Truncated backup padding at '{name}': {e}"))?;
+        Ok(Self { file, entries })
+    }
+
+    fn manifest(&mut self) -> Result<BackupManifest, String> {
+        let &(offset, size) = self.entries.get("manifest.json")
+            .ok_or_else(|| "Backup archive is missing manifest.json.".to_string())?;
+        self.file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+        let mut buf = vec![0; size as usize];
+        self.file.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        let manifest: BackupManifest = serde_json::from_slice(&buf)
+            .map_err(|e| format!("Invalid backup manifest.json: {e}"))?;
+        if !(1..=BACKUP_FORMAT_VERSION).contains(&manifest.format_version) {
+            return Err(format!("Unsupported backup format version {}.", manifest.format_version));
         }
-        if entries.insert(name.clone(), buf).is_some() {
-            return Err(format!("Duplicate archive entry rejected: {name}"));
+        Ok(manifest)
+    }
+
+    // Only named, verified files are eligible for restoration. All paths on disk
+    // are generated locally, including paths for files from older archives.
+    fn stage(&mut self, files: &[BackupFileEntry], root: &Path) -> Result<StagedFiles, String> {
+        let mut staged = HashMap::new();
+        for (i, entry) in files.iter().enumerate() {
+            let name = &entry.archive_path;
+            if name == "manifest.json" || staged.contains_key(name) {
+                return Err(format!("Invalid or duplicate manifest entry: {name}"));
+            }
+            let &(offset, size) = self.entries.get(name)
+                .ok_or_else(|| format!("Backup is missing referenced file '{name}'."))?;
+            if size != entry.bytes {
+                return Err(format!("Backup file size mismatch for '{name}'."));
+            }
+            let path = root.join(format!("entry_{i}"));
+            let mut out = File::create(&path).map_err(|e| e.to_string())?;
+            self.file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+            if copy_hashed(&mut self.file, &mut out, size)? != entry.sha256 {
+                return Err(format!("Backup checksum verification failed for '{name}'."));
+            }
+            staged.insert(name.clone(), (path, entry.clone()));
+        }
+        Ok(StagedFiles(staged))
+    }
+}
+
+struct StagedFiles(HashMap<String, (PathBuf, BackupFileEntry)>);
+
+impl StagedFiles {
+    fn place(&mut self, name: &str, target: &Path) -> Result<BackupFileEntry, String> {
+        let (source, entry) = self.0.remove(name)
+            .ok_or_else(|| format!("Missing or unverified archive entry: {name}"))?;
+        let parent = target.parent().ok_or("Missing restore directory")?;
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        if target.exists() {
+            return Err(format!("Duplicate restore target for {name}"));
+        }
+        fs::rename(source, target).map_err(|e| format!("Cannot restore {name}: {e}"))?;
+        Ok(entry)
+    }
+}
+
+#[derive(Default)]
+struct RestoreDirs(Vec<PathBuf>);
+
+impl Drop for RestoreDirs {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            let _ = fs::remove_dir_all(dir);
         }
     }
-    Ok(entries)
 }
 
 fn safe_ext(path: &Path, default_ext: &str) -> String {
@@ -298,9 +411,8 @@ fn rewrite_mixer_state_paths(raw_json: &str, path_map: &HashMap<String, String>)
     if let Some(channels) = val["channels"].as_array_mut() {
         for ch in channels {
             if let Some(fp) = ch["file_path"].as_str() {
-                if let Some(mapped) = path_map.get(fp) {
-                    ch["file_path"] = serde_json::Value::String(mapped.clone());
-                }
+                let mapped = path_map.get(fp).or_else(|| path_map.get(fp.trim()));
+                ch["file_path"] = serde_json::Value::String(mapped.cloned().unwrap_or_default());
             }
         }
     }
@@ -321,8 +433,8 @@ fn rewrite_video_timeline_paths(
             val["video_path"] = serde_json::Value::String(mapped.clone());
         } else if let Some(fb) = fallback_video_path {
             val["video_path"] = serde_json::Value::String(fb.to_string());
-        } else if take_id_map.is_none() {
-            // Do not leak host absolute video path when video is excluded from backup
+        } else {
+            // Only archive references may supply a path on the restored host.
             val["video_path"] = serde_json::Value::String(String::new());
         }
     }
@@ -330,9 +442,9 @@ fn rewrite_video_timeline_paths(
         for clip in clips {
             let restored_media = clip["file_path"]
                 .as_str()
-                .and_then(|path| path_map.get(path));
-            if let Some(mapped) = restored_media {
-                clip["file_path"] = serde_json::Value::String(mapped.clone());
+                .and_then(|path| path_map.get(path).or_else(|| path_map.get(path.trim())));
+            if clip["file_path"].is_string() {
+                clip["file_path"] = serde_json::Value::String(restored_media.cloned().unwrap_or_default());
             }
             if let Some(tid_map) = take_id_map {
                 if let Some(new_id) = clip["take_id"].as_str().and_then(|id| tid_map.get(id)) {
@@ -354,7 +466,9 @@ fn collect_files_recursive(root: &Path) -> Vec<PathBuf> {
     };
     for entry in rd.flatten() {
         let p = entry.path();
-        if p.is_dir() {
+        if p.is_symlink() {
+            continue;
+        } else if p.is_dir() {
             out.extend(collect_files_recursive(&p));
         } else if p.is_file() {
             out.push(p);
@@ -364,193 +478,139 @@ fn collect_files_recursive(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-pub fn preview_backup(
+// Voice synthesis and editing use 16-bit PCM WAV. Inspect chunk boundaries
+// and the format without loading potentially long takes into memory.
+fn check_speech_wav(path: &Path) -> Result<(), String> {
+    fn valid(file: &mut File) -> std::io::Result<bool> {
+        let len = file.metadata()?.len();
+        let mut header = [0; 12];
+        file.read_exact(&mut header)?;
+        if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+            return Ok(false);
+        }
+        let mut offset = 12;
+        let mut frame_size = 0;
+        while offset + 8 <= len {
+            file.seek(SeekFrom::Start(offset))?;
+            let mut chunk = [0; 8];
+            file.read_exact(&mut chunk)?;
+            let size = u32::from_le_bytes(chunk[4..].try_into().unwrap()) as u64;
+            offset += 8 + size;
+            if offset > len {
+                return Ok(false);
+            }
+            if &chunk[..4] == b"fmt " && size >= 16 {
+                let mut fmt = [0; 16];
+                file.read_exact(&mut fmt)?;
+                if fmt[..2] != [1, 0] || fmt[4..8] == [0; 4] || fmt[14..] != [16, 0] {
+                    return Ok(false);
+                }
+                frame_size = u16::from_le_bytes([fmt[2], fmt[3]]) as u64 * 2;
+            } else if &chunk[..4] == b"data" {
+                return Ok(frame_size > 0 && size >= frame_size && size % frame_size == 0);
+            }
+            offset += size % 2;
+        }
+        Ok(false)
+    }
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    if !valid(&mut file).unwrap_or(false) {
+        return Err(format!("Invalid or truncated speech WAV: {}", path.display()));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct MediaPlan {
+    files: Vec<BackupFileEntry>,
+    sources: Vec<PathBuf>,
+    voice_paths: HashMap<String, String>,
+    missing_files: Vec<String>,
+}
+
+impl MediaPlan {
+    fn add(&mut self, source: &Path, archive_path: &str) -> Result<(), String> {
+        let bytes = source.metadata().map_err(|e| e.to_string())?.len();
+        // Preflight the same constraints enforced by both TAR writer and reader.
+        validate_tar_entry(archive_path, bytes)?;
+        self.files.push(BackupFileEntry {
+            archive_path: archive_path.into(),
+            sha256: "0".repeat(64), // fixed width for the exact manifest size
+            bytes,
+        });
+        self.sources.push(source.to_owned());
+        Ok(())
+    }
+
+    fn voice_media(&mut self, source: Option<&str>, stem: &str, default_ext: &str, speech: bool)
+        -> Result<Option<String>, String>
+    {
+        let Some(source) = source.filter(|s| !s.trim().is_empty()) else {
+            return Ok(None);
+        };
+        let path = Path::new(source);
+        if !path.is_file() {
+            self.missing_files.push(format!("{stem}: {source}"));
+            return Ok(None);
+        }
+        if let Some(previous) = self.voice_paths.get(source) {
+            if speech {
+                check_speech_wav(path)?;
+            }
+            return Ok(Some(previous.clone()));
+        }
+        let name = format!("{stem}.{}", safe_ext(path, default_ext));
+        self.add(path, &name)?;
+        if speech {
+            check_speech_wav(path)?;
+        }
+        self.voice_paths.insert(source.into(), name.clone());
+        Ok(Some(name))
+    }
+}
+
+struct BackupPlan {
+    manifest: BackupManifest,
+    sources: Vec<PathBuf>,
+    preview: BackupPreview,
+}
+
+#[cfg(test)]
+fn preview_backup(
     db: &StudioDb,
     media_dir: &Path,
     session_id: &str,
     include_video: bool,
 ) -> Result<BackupPreview, String> {
-    let sess = db
-        .get_session(session_id)?
-        .ok_or_else(|| "Projekt nebyl nalezen.".to_string())?;
-    let takes = db.list_takes(Some(session_id))?;
-    let mut cut_count = 0usize;
-    let mut original_file_count = 0usize;
-    let mut stem_file_count = 0usize;
-    let mut edit_state_count = 0usize;
-    let mut missing_files = Vec::new();
-    let mut estimated_bytes = 4096u64; // manifest allowance
-
-    for t in &takes {
-        if let Some(fp) = t.file_path.as_deref().filter(|s| !s.trim().is_empty()) {
-            let p = Path::new(fp);
-            if p.is_file() {
-                if let Ok(m) = fs::metadata(p) {
-                    estimated_bytes = estimated_bytes.saturating_add(m.len());
-                }
-            } else {
-                missing_files.push(format!("take:{}: {fp}", t.title_en));
-            }
-        }
-        if let Some(orig) = t.original_file_path.as_deref().filter(|s| !s.trim().is_empty()) {
-            let p = Path::new(orig);
-            if p.is_file() {
-                original_file_count += 1;
-                if let Ok(m) = fs::metadata(p) {
-                    estimated_bytes = estimated_bytes.saturating_add(m.len());
-                }
-            } else {
-                missing_files.push(format!("original:{}: {orig}", t.title_en));
-            }
-        }
-        let stems_dir = media_dir.join(session_id).join("stems").join(&t.id);
-        if stems_dir.is_dir() {
-            for sp in collect_files_recursive(&stems_dir) {
-                stem_file_count += 1;
-                if let Ok(m) = fs::metadata(&sp) {
-                    estimated_bytes = estimated_bytes.saturating_add(m.len());
-                }
-            }
-        }
-        if db.get_take_edit_state(&t.id)?.is_some() {
-            edit_state_count += 1;
-        }
-        let cuts = db.list_cuts(&t.id)?;
-        cut_count += cuts.len();
-        for c in cuts {
-            let cp = Path::new(&c.file_path);
-            if cp.is_file() {
-                if let Ok(m) = fs::metadata(cp) {
-                    estimated_bytes = estimated_bytes.saturating_add(m.len());
-                }
-            } else {
-                missing_files.push(format!("cut:{}: {}", c.label, c.file_path));
-            }
-        }
-    }
-
-    let mixer_states_raw = db.list_mixer_states_for_session(session_id)?;
-    let mixer_state_count = mixer_states_raw.len();
-    let vt_raw_opt = db.get_video_timeline(session_id)?;
-    let has_video_timeline = vt_raw_opt.is_some();
-
-    let mut known_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for t in &takes {
-        if let Some(fp) = t.file_path.as_deref().filter(|s| !s.trim().is_empty()) {
-            known_paths.insert(fp.to_string());
-        }
-        if let Some(op) = t.original_file_path.as_deref().filter(|s| !s.trim().is_empty()) {
-            known_paths.insert(op.to_string());
-        }
-        let stems_dir = media_dir.join(session_id).join("stems").join(&t.id);
-        for sp in collect_files_recursive(&stems_dir) {
-            known_paths.insert(sp.to_string_lossy().to_string());
-        }
-        if let Ok(cs) = db.list_cuts(&t.id) {
-            for c in cs {
-                known_paths.insert(c.file_path);
-            }
-        }
-    }
-    if let Some(vp) = sess.pinned_video_path.as_deref().filter(|s| !s.trim().is_empty()) {
-        known_paths.insert(vp.to_string());
-    }
-
-    let mut extra_checked = std::collections::HashSet::new();
-    let mut check_ref = |p_str: &str| {
-        if p_str.trim().is_empty() || known_paths.contains(p_str) || !extra_checked.insert(p_str.to_string()) {
-            return;
-        }
-        let p = Path::new(p_str);
-        if p.is_file() {
-            if let Ok(m) = fs::metadata(p) {
-                estimated_bytes = estimated_bytes.saturating_add(m.len());
-            }
-        } else {
-            missing_files.push(format!("timeline_or_mixer_ref: {p_str}"));
-        }
-    };
-    if let Some(ref vt_raw) = vt_raw_opt {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(vt_raw) {
-            if let Some(clips) = val["clips"].as_array() {
-                for c in clips {
-                    if let Some(fp) = c["file_path"].as_str() {
-                        check_ref(fp);
-                    }
-                }
-            }
-        }
-    }
-    for (_, raw) in &mixer_states_raw {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
-            if let Some(chs) = val["channels"].as_array() {
-                for ch in chs {
-                    if let Some(fp) = ch["file_path"].as_str() {
-                        check_ref(fp);
-                    }
-                }
-            }
-        }
-    }
-
-    let has_video = sess
-        .pinned_video_path
-        .as_deref()
-        .map(|p| Path::new(p).is_file())
-        .unwrap_or(false);
-    if include_video {
-        if let Some(vp) = sess.pinned_video_path.as_deref().filter(|s| !s.trim().is_empty()) {
-            let p = Path::new(vp);
-            if p.is_file() {
-                if let Ok(m) = fs::metadata(p) {
-                    estimated_bytes = estimated_bytes.saturating_add(m.len());
-                }
-            } else {
-                missing_files.push(format!("video: {vp}"));
-            }
-        }
-    }
-    Ok(BackupPreview {
-        session_id: sess.id,
-        session_title: sess.title,
-        take_count: takes.len(),
-        cut_count,
-        has_video,
-        include_video: include_video && has_video,
-        estimated_bytes,
-        excluded_sensitive: vec![
-            "API keys & OS keychain secrets".to_string(),
-            "Account tokens & email".to_string(),
-            "Local provider URLs".to_string(),
-            "Active upload queue jobs".to_string(),
-        ],
-        missing_files,
-        original_file_count,
-        stem_file_count,
-        edit_state_count,
-        mixer_state_count,
-        has_video_timeline,
-    })
+    preview_with_options(db, media_dir, session_id, include_video, false)
 }
 
-pub fn export_backup(
+pub fn preview_with_options(
     db: &StudioDb,
     media_dir: &Path,
     session_id: &str,
     include_video: bool,
-    output_path: &Path,
-) -> Result<BackupExportResult, String> {
+    include_voice_studio: bool,
+) -> Result<BackupPreview, String> {
+    Ok(plan_backup(db, media_dir, session_id, include_video, include_voice_studio)?.preview)
+}
+
+fn plan_backup(
+    db: &StudioDb,
+    media_dir: &Path,
+    session_id: &str,
+    include_video: bool,
+    include_voice_studio: bool,
+) -> Result<BackupPlan, String> {
     let sess = db
         .get_session(session_id)?
         .ok_or_else(|| "Projekt nebyl nalezen.".to_string())?;
     let takes = db.list_takes(Some(session_id))?;
 
-    let mut archive_blobs: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut files: Vec<BackupFileEntry> = Vec::new();
+    let mut media = MediaPlan::default();
     let mut take_entries: Vec<BackupTakeEntry> = Vec::new();
     let mut cut_entries: Vec<BackupCutEntry> = Vec::new();
     let mut take_edit_states: Vec<BackupTakeEditState> = Vec::new();
-    let mut missing_files: Vec<String> = Vec::new();
     let mut host_to_archive: HashMap<String, String> = HashMap::new();
 
     for (t_idx, mut take) in takes.into_iter().enumerate() {
@@ -560,20 +620,13 @@ pub fn export_backup(
         if let Some(fp) = take.file_path.as_deref().filter(|s| !s.trim().is_empty()) {
             let p = Path::new(fp);
             if p.is_file() {
-                let bytes = fs::read(p).map_err(|e| format!("Failed reading take audio: {e}"))?;
-                let sha = compute_bytes_sha256(&bytes);
                 let ext = safe_ext(p, "wav");
                 let ap = format!("media/takes/t{t_idx:04}.{ext}");
-                files.push(BackupFileEntry {
-                    archive_path: ap.clone(),
-                    sha256: sha,
-                    bytes: bytes.len() as u64,
-                });
+                media.add(p, &ap)?;
                 host_to_archive.insert(fp.to_string(), ap.clone());
-                archive_blobs.push((ap.clone(), bytes));
                 archive_path = Some(ap);
             } else {
-                missing_files.push(format!("take:{}: {fp}", take.title_en));
+                media.missing_files.push(format!("take:{}: {fp}", take.title_en));
             }
         }
 
@@ -581,20 +634,13 @@ pub fn export_backup(
         if let Some(orig) = take.original_file_path.as_deref().filter(|s| !s.trim().is_empty()) {
             let p = Path::new(orig);
             if p.is_file() {
-                let bytes = fs::read(p).map_err(|e| format!("Failed reading original audio: {e}"))?;
-                let sha = compute_bytes_sha256(&bytes);
                 let ext = safe_ext(p, "flac");
                 let ap = format!("media/originals/t{t_idx:04}.{ext}");
-                files.push(BackupFileEntry {
-                    archive_path: ap.clone(),
-                    sha256: sha,
-                    bytes: bytes.len() as u64,
-                });
+                media.add(p, &ap)?;
                 host_to_archive.insert(orig.to_string(), ap.clone());
-                archive_blobs.push((ap.clone(), bytes));
                 original_archive_path = Some(ap);
             } else {
-                missing_files.push(format!("original:{}: {orig}", take.title_en));
+                media.missing_files.push(format!("original:{}: {orig}", take.title_en));
             }
         }
 
@@ -612,21 +658,15 @@ pub fn export_backup(
                 let safe_name = safe_stem_filename(raw_name, max_name);
                 let ap = format!("{prefix}{safe_name}");
                 // Avoid archive path collisions across nested folders or truncation
-                let final_ap = if files.iter().any(|f| f.archive_path == ap) {
+                let mut final_ap = ap;
+                let mut index = s_idx;
+                while media.files.iter().any(|f| f.archive_path.eq_ignore_ascii_case(&final_ap)) {
                     let ext = safe_ext(&sp, "wav");
-                    format!("{prefix}s{s_idx:02}.{ext}")
-                } else {
-                    ap
-                };
-                let bytes = fs::read(&sp).map_err(|e| format!("Failed reading stem audio: {e}"))?;
-                let sha = compute_bytes_sha256(&bytes);
-                files.push(BackupFileEntry {
-                    archive_path: final_ap.clone(),
-                    sha256: sha,
-                    bytes: bytes.len() as u64,
-                });
+                    final_ap = format!("{prefix}s{index:02}.{ext}");
+                    index += 1;
+                }
+                media.add(&sp, &final_ap)?;
                 host_to_archive.insert(sp.to_string_lossy().to_string(), final_ap.clone());
-                archive_blobs.push((final_ap.clone(), bytes));
                 let stored_name = Path::new(&final_ap)
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -671,20 +711,13 @@ pub fn export_backup(
         for (c_idx, mut cut) in cuts.into_iter().enumerate() {
             let p = Path::new(&cut.file_path);
             if !p.is_file() {
-                missing_files.push(format!("cut:{}: {}", cut.label, cut.file_path));
+                media.missing_files.push(format!("cut:{}: {}", cut.label, cut.file_path));
                 continue;
             }
-            let bytes = fs::read(p).map_err(|e| format!("Failed reading cut audio: {e}"))?;
-            let sha = compute_bytes_sha256(&bytes);
             let ext = safe_ext(p, "wav");
             let ap = format!("media/cuts/t{t_idx:04}_c{c_idx:03}.{ext}");
-            files.push(BackupFileEntry {
-                archive_path: ap.clone(),
-                sha256: sha,
-                bytes: bytes.len() as u64,
-            });
+            media.add(p, &ap)?;
             host_to_archive.insert(cut.file_path.clone(), ap.clone());
-            archive_blobs.push((ap.clone(), bytes));
             let c_pub = BackupPublishedInfo {
                 track_id: cut.published_track_id.clone(),
                 review_status: cut.review_status.clone(),
@@ -710,87 +743,66 @@ pub fn export_backup(
         if let Some(vp) = sess.pinned_video_path.as_deref().filter(|s| !s.trim().is_empty()) {
             let p = Path::new(vp);
             if p.is_file() {
-                let bytes = fs::read(p).map_err(|e| format!("Failed reading pinned video: {e}"))?;
-                let sha = compute_bytes_sha256(&bytes);
                 let ext = safe_ext(p, "mp4");
                 let ap = format!("media/video/source.{ext}");
-                files.push(BackupFileEntry {
-                    archive_path: ap.clone(),
-                    sha256: sha,
-                    bytes: bytes.len() as u64,
-                });
+                media.add(p, &ap)?;
                 host_to_archive.insert(vp.to_string(), ap.clone());
-                archive_blobs.push((ap.clone(), bytes));
                 pinned_video_archive_path = Some(ap);
                 included_video = true;
             } else {
-                missing_files.push(format!("video: {vp}"));
+                media.missing_files.push(format!("video: {vp}"));
             }
         }
     }
 
-    let mixer_states_raw = db.list_mixer_states_for_session(session_id)?;
-    let vt_raw_opt = db.get_video_timeline(session_id)?;
-    let mut extra_refs: Vec<BackupRefEntry> = Vec::new();
-    let mut ref_idx = 0usize;
-    let mut archive_extra_ref = |fp: &str| -> Result<(), String> {
-        let trimmed = fp.trim();
-        if trimmed.is_empty() || host_to_archive.contains_key(trimmed) {
-            return Ok(());
+    let mut extra_refs = Vec::new();
+    let mut excluded_reference_count = 0;
+    let media_root = media_dir.canonicalize().unwrap_or_else(|_| media_dir.to_owned());
+    let restored_refs = media_root.join(session_id).join("refs");
+    // Mixer channels can reference session media and previously restored refs.
+    // Only the timeline supports standalone external audio clips. Neither may
+    // pull files out of other sessions or the private Voice Studio folders.
+    let mut filter_references = |raw: &str, key: &str, external_clips: bool| -> Result<String, String> {
+        let mut state: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|e| format!("Invalid backup state ({key}): {e}"))?;
+        if let Some(rows) = state[key].as_array_mut() {
+            for row in std::mem::take(rows) {
+                let fp = row["file_path"].as_str().unwrap_or("").trim();
+                if fp.is_empty() || host_to_archive.contains_key(fp) {
+                    rows.push(row);
+                    continue;
+                }
+                let path = Path::new(fp);
+                let resolved = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+                let ext = safe_ext(path, "");
+                let audio = matches!(ext.as_str(), "wav" | "flac" | "aif" | "aiff" | "mp3"
+                    | "ogg" | "opus" | "m4a" | "aac" | "wma");
+                let local_ref = resolved.parent() == Some(restored_refs.as_path());
+                let external = external_clips && !resolved.starts_with(&media_root);
+                if !audio || !(local_ref || external) {
+                    excluded_reference_count += 1;
+                    continue;
+                }
+                if !path.is_file() {
+                    media.missing_files.push(format!("timeline_or_mixer_ref: {fp}"));
+                    continue;
+                }
+                let filename = format!("r{:04}.{ext}", extra_refs.len());
+                let archive_path = format!("media/refs/{filename}");
+                media.add(path, &archive_path)?;
+                host_to_archive.insert(fp.into(), archive_path.clone());
+                extra_refs.push(BackupRefEntry { archive_path, filename });
+                rows.push(row);
+            }
         }
-        let p = Path::new(trimmed);
-        if !p.is_file() {
-            missing_files.push(format!("timeline_or_mixer_ref: {trimmed}"));
-            return Ok(());
-        }
-        let bytes = fs::read(p).map_err(|e| format!("Failed reading referenced media '{trimmed}': {e}"))?;
-        let sha = compute_bytes_sha256(&bytes);
-        let ext = safe_ext(p, "wav");
-        let ap = format!("media/refs/r{ref_idx:04}.{ext}");
-        let stored_name = format!("r{ref_idx:04}.{ext}");
-        ref_idx += 1;
-        files.push(BackupFileEntry {
-            archive_path: ap.clone(),
-            sha256: sha,
-            bytes: bytes.len() as u64,
-        });
-        host_to_archive.insert(trimmed.to_string(), ap.clone());
-        archive_blobs.push((ap.clone(), bytes));
-        extra_refs.push(BackupRefEntry {
-            archive_path: ap,
-            filename: stored_name,
-        });
-        Ok(())
+        serde_json::to_string(&state).map_err(|e| e.to_string())
     };
-    if let Some(ref vt_raw) = vt_raw_opt {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(vt_raw) {
-            if let Some(clips) = val["clips"].as_array() {
-                for c in clips {
-                    if let Some(fp) = c["file_path"].as_str() {
-                        archive_extra_ref(fp)?;
-                    }
-                }
-            }
-        }
+    let mut mixer_states_raw = db.list_mixer_states_for_session(session_id)?;
+    for (_, raw) in &mut mixer_states_raw {
+        *raw = filter_references(raw, "channels", false)?;
     }
-    for (_, raw) in &mixer_states_raw {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
-            if let Some(chs) = val["channels"].as_array() {
-                for ch in chs {
-                    if let Some(fp) = ch["file_path"].as_str() {
-                        archive_extra_ref(fp)?;
-                    }
-                }
-            }
-        }
-    }
-
-    if !missing_files.is_empty() {
-        return Err(format!(
-            "BACKUP_MISSING_MEDIA: Cannot create complete backup; missing referenced files: {}",
-            missing_files.join(", ")
-        ));
-    }
+    let vt_raw_opt = db.get_video_timeline(session_id)?
+        .map(|raw| filter_references(&raw, "clips", true)).transpose()?;
 
     let mixer_states: Vec<BackupMixerState> = mixer_states_raw
         .into_iter()
@@ -803,54 +815,69 @@ pub fn export_backup(
     let video_timeline_json = vt_raw_opt
         .map(|raw| rewrite_video_timeline_paths(&raw, &host_to_archive, None, None));
 
-    // v2: Archive local voice profiles (with prepared WAV samples) & speech projects (never API keys!)
+    // Voice Studio is global, independent of the selected music session.
+    // V3 stores only archive-relative references, never paths on the host.
     let mut voice_profiles = Vec::new();
-    if let Ok(all_vp) = db.list_voice_profiles() {
-        for (idx, vp) in all_vp.into_iter().filter(|v| v.kind != "preset").enumerate() {
-            let mut archive_ref_wav_path = None;
-            if let Some(ref p) = vp.prepared_ref_wav_path {
-                let pbuf = Path::new(p);
-                if pbuf.exists() {
-                    if let Ok(data) = fs::read(pbuf) {
-                        let ap = format!("voices/vp_{idx:03}.wav");
-                        if ap.len() <= 96 {
-                            let sha = compute_bytes_sha256(&data);
-                            files.push(BackupFileEntry {
-                                archive_path: ap.clone(),
-                                sha256: sha,
-                                bytes: data.len() as u64,
-                            });
-                            archive_blobs.push((ap.clone(), data));
-                            archive_ref_wav_path = Some(ap);
-                        }
-                    }
-                }
-            }
-            voice_profiles.push(BackupVoiceProfileEntry {
-                archive_ref_wav_path,
-                record: vp,
-            });
-        }
-    }
-
     let mut speech_projects = Vec::new();
-    if let Ok(all_sp) = db.list_speech_projects() {
-        for sp in all_sp {
-            let chapters = db.list_speech_chapters(&sp.id).unwrap_or_default();
-            let segments = db.list_speech_segments(&sp.id).unwrap_or_default();
-            speech_projects.push(BackupSpeechProjectBundle {
-                project: sp,
-                chapters,
-                segments,
-            });
+    let mut pronunciation_rules = Vec::new();
+    if include_voice_studio {
+        pronunciation_rules = db.list_pronunciation_rules(None)?;
+        for (i, mut profile) in db.list_voice_profiles()?.into_iter()
+            .filter(|v| v.kind != "preset").enumerate()
+        {
+            let archive_ref_wav_path = media.voice_media(
+                profile.prepared_ref_wav_path.as_deref(), &format!("voices/vp_{i:03}"), "wav", false,
+            )?;
+            profile.sample_paths_json = "[]".into();
+            profile.prepared_ref_wav_path = None;
+            profile.checkpoint_path = None;
+            voice_profiles.push(BackupVoiceProfileEntry { archive_ref_wav_path, record: profile });
+        }
+        for (i, mut project) in db.list_speech_projects()?.into_iter().enumerate() {
+            let chapters = db.list_speech_chapters(&project.id)?;
+            let mut segments = db.list_speech_segments(&project.id)?;
+            pronunciation_rules.extend(db.list_pronunciation_rules(Some(&project.id))?
+                .into_iter().filter(|r| r.project_id.as_ref() == Some(&project.id)));
+            let base = format!("speech/p{i:04}");
+            project.source_video_path = media.voice_media(
+                project.source_video_path.as_deref(), &format!("{base}/video"), "mp4", false,
+            )?;
+            project.source_vocals_path = media.voice_media(
+                project.source_vocals_path.as_deref(), &format!("{base}/vocals"), "wav", false,
+            )?;
+            project.source_me_path = media.voice_media(
+                project.source_me_path.as_deref(), &format!("{base}/me"), "wav", false,
+            )?;
+            for (j, seg) in segments.iter_mut().enumerate() {
+                let stem = format!("{base}/s{j:05}");
+                if seg.audio_path.as_deref().is_none_or(|p| p.trim().is_empty())
+                    && matches!(seg.status.as_str(), "ready" | "approved" | "qa_warning")
+                {
+                    media.missing_files.push(format!("{} / {}", project.title, seg.id));
+                }
+                seg.audio_path = media.voice_media(seg.audio_path.as_deref(), &stem, "wav", true)?;
+                let mut history: Vec<SpeechTakeHistoryEntry> = serde_json::from_str(&seg.take_history_json)
+                    .map_err(|e| format!("Invalid speech history for {}: {e}", seg.id))?;
+                for (k, take) in history.iter_mut().enumerate() {
+                    let archived = media.voice_media(
+                        Some(&take.audio_path), &format!("{stem}_t{k:03}"), "wav", true,
+                    )?;
+                    if take.audio_path.trim().is_empty() {
+                        media.missing_files.push(format!("{stem}_t{k:03}"));
+                    }
+                    take.audio_path = archived.unwrap_or_default();
+                }
+                seg.take_history_json = serde_json::to_string(&history).map_err(|e| e.to_string())?;
+            }
+            speech_projects.push(BackupSpeechProjectBundle { project, chapters, segments });
         }
     }
-    let pronunciation_rules = db.list_pronunciation_rules(None).unwrap_or_default();
 
     let manifest = BackupManifest {
-        format_version: BACKUP_FORMAT_VERSION,
+        format_version: if include_voice_studio { BACKUP_FORMAT_VERSION } else { 2 },
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-        created_at: Utc::now().to_rfc3339(),
+        // Fixed-width timestamp so preview size and scope are stable across calls.
+        created_at: "1970-01-01T00:00:00Z".into(),
         session_title: sess.title,
         session_description: sess.description,
         style_dna_json: sess.style_dna_json,
@@ -858,7 +885,7 @@ pub fn export_backup(
         pinned_video_duration_sec: if included_video { sess.pinned_video_duration_sec } else { None },
         takes: take_entries,
         cuts: cut_entries,
-        files,
+        files: media.files,
         take_edit_states,
         mixer_states,
         video_timeline_json,
@@ -867,38 +894,132 @@ pub fn export_backup(
         speech_projects,
         pronunciation_rules,
     };
+    let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    check_size("manifest.json", bytes.len() as u64)?;
+    let estimated_bytes = 1024 + tar_entry_size(bytes.len() as u64)
+        + manifest.files.iter().map(|f| tar_entry_size(f.bytes)).sum::<u64>();
+    let mut scope = Sha256::new();
+    scope.update(&bytes);
+    for source in &media.sources {
+        scope.update(source.as_os_str().as_encoded_bytes());
+        scope.update([0]);
+        if let Ok(time) = source.metadata().and_then(|m| m.modified()) {
+            if let Ok(delta) = time.duration_since(std::time::UNIX_EPOCH) {
+                scope.update(delta.as_nanos().to_le_bytes());
+            }
+        }
+    }
+    let preview = BackupPreview {
+        session_id: sess.id,
+        session_title: manifest.session_title.clone(),
+        take_count: manifest.takes.len(),
+        cut_count: manifest.cuts.len(),
+        has_video: sess.pinned_video_path.is_some(),
+        include_video,
+        estimated_bytes,
+        excluded_sensitive: vec![
+            "API keys & OS keychain secrets".into(),
+            "Account tokens & email".into(),
+            "Local provider URLs".into(),
+            "Active upload queue jobs".into(),
+            "Voice training data & checkpoints".into(),
+        ],
+        missing_files: media.missing_files,
+        excluded_reference_count,
+        original_file_count: manifest.takes.iter().filter(|t| t.original_archive_path.is_some()).count(),
+        stem_file_count: manifest.takes.iter().map(|t| t.stems.len()).sum(),
+        edit_state_count: manifest.take_edit_states.len(),
+        mixer_state_count: manifest.mixer_states.len(),
+        has_video_timeline: manifest.video_timeline_json.is_some(),
+        include_voice_studio,
+        voice_profiles: manifest.voice_profiles.iter().map(|v| v.record.name.clone()).collect(),
+        speech_projects: manifest.speech_projects.iter().map(|p| p.project.title.clone()).collect(),
+        speech_segment_count: manifest.speech_projects.iter().map(|p| p.segments.len()).sum(),
+        pronunciation_rule_count: manifest.pronunciation_rules.len(),
+        files: std::iter::once(BackupPreviewFile {
+            archive_path: "manifest.json".into(),
+            source_name: None,
+            bytes: bytes.len() as u64,
+        }).chain(manifest.files.iter().zip(&media.sources).map(|(entry, source)| BackupPreviewFile {
+            archive_path: entry.archive_path.clone(),
+            source_name: source.file_name().map(|name| name.to_string_lossy().to_string()),
+            bytes: entry.bytes,
+        })).collect(),
+        preview_id: hex::encode(scope.finalize()),
+    };
+    Ok(BackupPlan { manifest, sources: media.sources, preview })
+}
 
-    let manifest_bytes =
-        serde_json::to_vec_pretty(&manifest).map_err(|e| format!("Failed serializing manifest: {e}"))?;
-    let manifest_sha256 = compute_bytes_sha256(&manifest_bytes);
+#[cfg(test)]
+pub fn export_backup(
+    db: &StudioDb,
+    media_dir: &Path,
+    session_id: &str,
+    include_video: bool,
+    output_path: &Path,
+) -> Result<BackupExportResult, String> {
+    export_with_options(db, media_dir, session_id, include_video, false, None, output_path)
+}
 
+pub fn export_with_options(
+    db: &StudioDb,
+    media_dir: &Path,
+    session_id: &str,
+    include_video: bool,
+    include_voice_studio: bool,
+    preview_id: Option<&str>,
+    output_path: &Path,
+) -> Result<BackupExportResult, String> {
+    let BackupPlan { mut manifest, sources, preview } =
+        plan_backup(db, media_dir, session_id, include_video, include_voice_studio)?;
+    if !preview.missing_files.is_empty() {
+        return Err(format!("BACKUP_MISSING_MEDIA: Cannot create complete backup: {}",
+            preview.missing_files.join(", ")));
+    }
+    if (include_voice_studio || preview_id.is_some()) && preview_id != Some(&preview.preview_id) {
+        return Err("BACKUP_PREVIEW_CHANGED: Review the backup contents again.".into());
+    }
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Cannot create backup output dir: {e}"))?;
     }
-    let tmp_path = output_path.with_extension("tar.tmp");
-    {
-        let mut out = File::create(&tmp_path).map_err(|e| format!("Cannot create backup file: {e}"))?;
-        write_tar_entry(&mut out, "manifest.json", &manifest_bytes)?;
-        for (ap, data) in &archive_blobs {
-            write_tar_entry(&mut out, ap, data)?;
+    let tmp_path = output_path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let mut out = File::create_new(&tmp_path).map_err(|e| format!("Cannot create backup: {e}"))?;
+    let result = (|| -> Result<String, String> {
+        // Reserve the first entry and fill it in after hashing each file as it is copied.
+        let first_media = tar_entry_size(preview.files[0].bytes);
+        out.seek(SeekFrom::Start(first_media)).map_err(|e| e.to_string())?;
+        for (entry, path) in manifest.files.iter_mut().zip(&sources) {
+            let mut source = File::open(path).map_err(|e| format!("Cannot read backup source: {e}"))?;
+            write_tar_header(&mut out, &entry.archive_path, entry.bytes)?;
+            entry.sha256 = copy_hashed(&mut source, &mut out, entry.bytes)?;
+            if source.metadata().map_err(|e| e.to_string())?.len() != entry.bytes {
+                return Err("Backup media changed during export.".into());
+            }
+            let pad = (tar_entry_size(entry.bytes) - 512 - entry.bytes) as usize;
+            out.write_all(&[0; 512][..pad]).map_err(|e| e.to_string())?;
         }
-        // POSIX tar terminator (two 512-byte zero blocks)
-        out.write_all(&[0u8; 1024])
-            .map_err(|e| format!("Failed finalizing tar archive: {e}"))?;
-        out.flush().map_err(|e| format!("Failed flushing tar archive: {e}"))?;
-    }
-    fs::rename(&tmp_path, output_path).map_err(|e| {
+        out.write_all(&[0; 1024]).map_err(|e| e.to_string())?;
+        manifest.created_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+        if tar_entry_size(bytes.len() as u64) != first_media {
+            return Err("Backup manifest changed during export.".into());
+        }
+        out.rewind().map_err(|e| e.to_string())?;
+        write_tar_entry(&mut out, "manifest.json", &bytes)?;
+        out.sync_all().map_err(|e| format!("Cannot flush backup: {e}"))?;
+        drop(out);
+        fs::rename(&tmp_path, output_path).map_err(|e| format!("Cannot commit backup: {e}"))?;
+        Ok(compute_bytes_sha256(&bytes))
+    })();
+    let manifest_sha256 = result.inspect_err(|_| {
         let _ = fs::remove_file(&tmp_path);
-        format!("Failed committing backup archive: {e}")
     })?;
-
-    let output_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
     Ok(BackupExportResult {
         output_path: output_path.to_string_lossy().to_string(),
-        output_bytes,
+        output_bytes: preview.estimated_bytes,
         take_count: manifest.takes.len(),
         cut_count: manifest.cuts.len(),
-        included_video,
+        included_video: manifest.pinned_video_archive_path.is_some(),
         manifest_sha256,
     })
 }
@@ -908,70 +1029,46 @@ pub fn restore_backup(
     media_dir: &Path,
     archive_path: &Path,
 ) -> Result<SessionRecord, String> {
-    let entries = read_tar_entries(archive_path)?;
-    let manifest_bytes = entries
-        .get("manifest.json")
-        .ok_or_else(|| "Backup archive is missing manifest.json.".to_string())?;
-    let manifest: BackupManifest = serde_json::from_slice(manifest_bytes)
-        .map_err(|e| format!("Invalid backup manifest.json: {e}"))?;
-    if manifest.format_version == 0 || manifest.format_version > BACKUP_FORMAT_VERSION {
-        return Err(format!(
-            "Unsupported backup format version {} (supported 1..={}).",
-            manifest.format_version, BACKUP_FORMAT_VERSION
-        ));
-    }
-
-    // Verify all SHA-256 checksums before touching disk or DB
-    for f in &manifest.files {
-        validate_archive_entry_path(&f.archive_path)?;
-        let blob = entries
-            .get(&f.archive_path)
-            .ok_or_else(|| format!("Backup is missing referenced file '{}'.", f.archive_path))?;
-        if blob.len() as u64 != f.bytes {
-            return Err(format!("Backup file size mismatch for '{}'.", f.archive_path));
-        }
-        let actual_sha = compute_bytes_sha256(blob);
-        if actual_sha != f.sha256 {
-            return Err(format!("Backup checksum verification failed for '{}'.", f.archive_path));
-        }
-    }
-
-    let restored_title = if manifest.session_title.trim().is_empty() {
-        "Restored Project".to_string()
-    } else {
-        manifest.session_title.clone()
-    };
-
-    // Allocate fresh IDs and extract into a staging folder first
+    let mut archive = TarArchive::open(archive_path)?;
+    let manifest = archive.manifest()?;
     let staging_dir = media_dir.join(format!("restore_tmp_{}", Uuid::new_v4()));
-    fs::create_dir_all(&staging_dir)
-        .map_err(|e| format!("Cannot create restore staging dir: {e}"))?;
-    let cleanup_staging = || {
-        let _ = fs::remove_dir_all(&staging_dir);
+    fs::create_dir_all(&staging_dir).map_err(|e| e.to_string())?;
+    let _staging = RestoreDirs(vec![staging_dir.clone()]);
+    let mut entries = archive.stage(&manifest.files, &staging_dir)?;
+
+    // All files are verified. Keep the new rows invisible until all remapping
+    // succeeds, and roll back both the rows and their media on a failed restore.
+    let tx = db.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let restored_title = if manifest.session_title.trim().is_empty() {
+        "Restored Project"
+    } else {
+        &manifest.session_title
     };
-
-    let mut take_id_map: HashMap<String, String> = HashMap::new();
+    let new_sess = db.create_session(restored_title, &manifest.session_description, None)?;
+    let final_dir = media_dir.join(&new_sess.id);
+    fs::create_dir(&final_dir).map_err(|e| e.to_string())?;
+    let mut rollback = RestoreDirs(vec![final_dir.clone()]);
+    let take_id_map: HashMap<String, String> = manifest.takes.iter()
+        .map(|t| (t.old_id.clone(), format!("take_{}", Uuid::new_v4()))).collect();
+    let mut archive_to_final = HashMap::new();
+    let mut place = |name: &str, target: PathBuf| -> Result<(String, BackupFileEntry), String> {
+        let entry = entries.place(name, &target)?;
+        let path = target.to_string_lossy().to_string();
+        archive_to_final.insert(name.to_string(), path.clone());
+        Ok((path, entry))
+    };
     for t in &manifest.takes {
-        take_id_map.insert(t.old_id.clone(), format!("take_{}", Uuid::new_v4()));
-    }
-
-    type StagedTake = (TakeRecord, Option<String>, Option<String>, Vec<(String, String)>);
-    let mut staged_takes: Vec<StagedTake> = Vec::new();
-    for t in &manifest.takes {
-        let new_id = take_id_map
-            .get(&t.old_id)
-            .cloned()
-            .unwrap_or_else(|| format!("take_{}", Uuid::new_v4()));
         let mut rec = t.record.clone();
+        let new_id = &take_id_map[&t.old_id];
         rec.id = new_id.clone();
-        rec.parent_take_id = t
-            .old_parent_take_id
-            .as_deref()
-            .and_then(|pid| take_id_map.get(pid).cloned());
+        rec.session_id = new_sess.id.clone();
+        rec.parent_take_id = t.old_parent_take_id.as_ref().and_then(|id| take_id_map.get(id).cloned());
+        for source in &mut rec.mix_sources {
+            source.take_id = source.take_id.as_ref().and_then(|id| take_id_map.get(id).cloned());
+        }
         rec.file_path = None;
         rec.original_file_path = None;
         rec.deleted_at = None;
-        // Keep publication metadata read-only / informational until verified by account
         rec.verified_at = None;
         rec.verified_account_id = None;
         rec.published_track_id = t.published_info.track_id.clone();
@@ -980,92 +1077,37 @@ pub fn restore_backup(
         rec.review_note = t.published_info.review_note.clone();
         rec.reviewed_at = t.published_info.reviewed_at.clone();
 
-        let mut take_ap = None;
-        if let Some(ap) = t.archive_path.as_deref() {
-            if let Some(blob) = entries.get(ap) {
-                let ext = safe_ext(Path::new(ap), "wav");
-                let out_file = staging_dir.join(format!("{new_id}.{ext}"));
-                fs::write(&out_file, blob).map_err(|e| {
-                    cleanup_staging();
-                    format!("Failed extracting restored take audio: {e}")
-                })?;
-                rec.file_bytes = blob.len() as i64;
-                rec.sha256 = Some(compute_bytes_sha256(blob));
-                rec.file_path = Some(out_file.to_string_lossy().to_string());
-                take_ap = Some(ap.to_string());
-            }
+        if let Some(ap) = &t.archive_path {
+            let ext = safe_ext(Path::new(ap), "wav");
+            let (path, entry) = place(ap, final_dir.join(format!("{new_id}.{ext}")))?;
+            rec.file_path = Some(path);
+            rec.file_bytes = entry.bytes as i64;
+            rec.sha256 = Some(entry.sha256);
         }
-
-        let mut orig_ap = None;
-        if let Some(oap) = t.original_archive_path.as_deref() {
-            if let Some(blob) = entries.get(oap) {
-                let orig_dir = staging_dir.join("originals");
-                fs::create_dir_all(&orig_dir).map_err(|e| {
-                    cleanup_staging();
-                    format!("Failed creating originals dir: {e}")
-                })?;
-                let ext = safe_ext(Path::new(oap), "flac");
-                let out_orig = orig_dir.join(format!("{new_id}.{ext}"));
-                fs::write(&out_orig, blob).map_err(|e| {
-                    cleanup_staging();
-                    format!("Failed extracting restored original audio: {e}")
-                })?;
-                rec.original_file_path = Some(out_orig.to_string_lossy().to_string());
-                orig_ap = Some(oap.to_string());
-            }
+        if let Some(ap) = &t.original_archive_path {
+            let ext = safe_ext(Path::new(ap), "flac");
+            let target = final_dir.join("originals").join(format!("{new_id}.{ext}"));
+            rec.original_file_path = Some(place(ap, target)?.0);
         }
-
-        let mut stem_mappings: Vec<(String, String)> = Vec::new();
-        if !t.stems.is_empty() {
-            let stems_dir = staging_dir.join("stems").join(&new_id);
-            fs::create_dir_all(&stems_dir).map_err(|e| {
-                cleanup_staging();
-                format!("Failed creating stems dir: {e}")
-            })?;
-            for st in &t.stems {
-                if let Some(blob) = entries.get(&st.archive_path) {
-                    let safe_fn = safe_stem_filename(&st.filename, 64);
-                    let out_stem = stems_dir.join(&safe_fn);
-                    fs::write(&out_stem, blob).map_err(|e| {
-                        cleanup_staging();
-                        format!("Failed extracting restored stem audio: {e}")
-                    })?;
-                    stem_mappings.push((
-                        st.archive_path.clone(),
-                        out_stem.to_string_lossy().to_string(),
-                    ));
-                }
-            }
+        for stem in &t.stems {
+            let name = safe_stem_filename(&stem.filename, 100);
+            place(&stem.archive_path, final_dir.join("stems").join(new_id).join(name))?;
         }
-        staged_takes.push((rec, take_ap, orig_ap, stem_mappings));
-    }
-
-    let mut staged_cuts: Vec<(TakeCutRecord, String)> = Vec::new();
-    let cuts_stage = staging_dir.join("cuts");
-    if !manifest.cuts.is_empty() {
-        let _ = fs::create_dir_all(&cuts_stage);
+        db.insert_take(&rec)?;
     }
     for c in &manifest.cuts {
-        let Some(new_parent) = take_id_map.get(&c.old_parent_take_id).cloned() else {
-            continue;
-        };
-        let Some(blob) = entries.get(&c.archive_path) else {
-            cleanup_staging();
-            return Err(format!("Missing cut audio '{}' in backup.", c.archive_path));
-        };
+        let new_parent = take_id_map.get(&c.old_parent_take_id)
+            .ok_or("Missing parent for restored cut")?;
         let new_cut_id = format!("cut_{}", Uuid::new_v4());
         let ext = safe_ext(Path::new(&c.archive_path), "wav");
-        let out_file = cuts_stage.join(format!("{new_cut_id}.{ext}"));
-        fs::write(&out_file, blob).map_err(|e| {
-            cleanup_staging();
-            format!("Failed extracting restored cut audio: {e}")
-        })?;
+        let target = final_dir.join("cuts").join(format!("{new_cut_id}.{ext}"));
+        let (path, entry) = place(&c.archive_path, target)?;
         let mut rec = c.record.clone();
         rec.id = new_cut_id;
-        rec.parent_take_id = new_parent;
-        rec.file_path = out_file.to_string_lossy().to_string();
-        rec.file_bytes = blob.len() as i64;
-        rec.sha256 = compute_bytes_sha256(blob);
+        rec.parent_take_id = new_parent.clone();
+        rec.file_path = path;
+        rec.file_bytes = entry.bytes as i64;
+        rec.sha256 = entry.sha256;
         rec.deleted_at = None;
         rec.verified_at = None;
         rec.verified_account_id = None;
@@ -1074,46 +1116,20 @@ pub fn restore_backup(
         rec.published_visibility = c.published_info.visibility.clone();
         rec.review_note = c.published_info.review_note.clone();
         rec.reviewed_at = c.published_info.reviewed_at.clone();
-        staged_cuts.push((rec, c.archive_path.clone()));
+        db.insert_cut(&rec)?;
     }
-
-    let mut restored_video_stage: Option<PathBuf> = None;
-    if let Some(vap) = manifest.pinned_video_archive_path.as_deref() {
-        if let Some(blob) = entries.get(vap) {
-            let ext = safe_ext(Path::new(vap), "mp4");
-            let v_out = staging_dir.join(format!("video.{ext}"));
-            fs::write(&v_out, blob).map_err(|e| {
-                cleanup_staging();
-                format!("Failed extracting restored video: {e}")
-            })?;
-            restored_video_stage = Some(v_out);
-        }
+    for r in &manifest.extra_refs {
+        let name = safe_stem_filename(&r.filename, 64);
+        place(&r.archive_path, final_dir.join("refs").join(name))?;
     }
-
-    // Create new session and move staging folder atomically to media_dir/<new_session_id>
-    let new_sess = match db.create_session(&restored_title, &manifest.session_description, None) {
-        Ok(s) => s,
-        Err(e) => {
-            cleanup_staging();
-            return Err(e);
-        }
-    };
-    let final_dir = media_dir.join(&new_sess.id);
-    if let Err(e) = fs::rename(&staging_dir, &final_dir) {
-        let _ = db.delete_session(&new_sess.id);
-        cleanup_staging();
-        return Err(format!("Failed finalizing restored media directory: {e}"));
+    let mut restored_video_final = None;
+    if let Some(ap) = &manifest.pinned_video_archive_path {
+        let ext = safe_ext(Path::new(ap), "mp4");
+        let (path, _) = place(ap, final_dir.join(format!("video.{ext}")))?;
+        db.update_session(&new_sess.id, None, None, None, Some(Some(&path)),
+            Some(manifest.pinned_video_duration_sec))?;
+        restored_video_final = Some(path);
     }
-
-    let rewrite_path = |p: &str| -> String {
-        let old = Path::new(p);
-        if let Ok(rel) = old.strip_prefix(&staging_dir) {
-            final_dir.join(rel).to_string_lossy().to_string()
-        } else {
-            p.to_string()
-        }
-    };
-
     if let Some(ref dna_raw) = manifest.style_dna_json {
         if let Ok(mut dna_val) = serde_json::from_str::<serde_json::Value>(dna_raw) {
             if let Some(arr) = dna_val["anchor_take_ids"].as_array() {
@@ -1126,82 +1142,14 @@ pub fn restore_backup(
                 dna_val["anchor_take_ids"] = serde_json::Value::Array(mapped);
             }
             if let Ok(js) = serde_json::to_string(&dna_val) {
-                let _ = db.save_session_style_dna(&new_sess.id, &js);
-            }
-        }
-    }
-
-    let mut archive_to_final: HashMap<String, String> = HashMap::new();
-    let mut restored_video_final: Option<String> = None;
-    if let Some(v_stage) = restored_video_stage {
-        let final_v = rewrite_path(&v_stage.to_string_lossy());
-        if let Some(ref vap) = manifest.pinned_video_archive_path {
-            archive_to_final.insert(vap.clone(), final_v.clone());
-        }
-        let _ = db.update_session(
-            &new_sess.id,
-            None,
-            None,
-            None,
-            Some(Some(&final_v)),
-            Some(manifest.pinned_video_duration_sec),
-        );
-        restored_video_final = Some(final_v);
-    }
-
-    for (mut t, take_ap, orig_ap, stem_mappings) in staged_takes {
-        t.session_id = new_sess.id.clone();
-        if let Some(fp) = t.file_path.as_deref() {
-            let final_fp = rewrite_path(fp);
-            if let Some(ap) = take_ap {
-                archive_to_final.insert(ap, final_fp.clone());
-            }
-            t.file_path = Some(final_fp);
-        }
-        if let Some(op) = t.original_file_path.as_deref() {
-            let final_op = rewrite_path(op);
-            if let Some(oap) = orig_ap {
-                archive_to_final.insert(oap, final_op.clone());
-            }
-            t.original_file_path = Some(final_op);
-        }
-        for (sap, sp) in stem_mappings {
-            archive_to_final.insert(sap, rewrite_path(&sp));
-        }
-        if let Err(e) = db.insert_take(&t) {
-            let _ = db.delete_session(&new_sess.id);
-            let _ = fs::remove_dir_all(&final_dir);
-            return Err(format!("Failed inserting restored take: {e}"));
-        }
-    }
-
-    for (mut c, cap) in staged_cuts {
-        let final_cp = rewrite_path(&c.file_path);
-        archive_to_final.insert(cap, final_cp.clone());
-        c.file_path = final_cp;
-        if let Err(e) = db.insert_cut(&c) {
-            let _ = db.delete_session(&new_sess.id);
-            let _ = fs::remove_dir_all(&final_dir);
-            return Err(format!("Failed inserting restored cut: {e}"));
-        }
-    }
-
-    if !manifest.extra_refs.is_empty() {
-        let refs_dir = final_dir.join("refs");
-        fs::create_dir_all(&refs_dir).map_err(|e| format!("Failed creating refs dir: {e}"))?;
-        for r in &manifest.extra_refs {
-            if let Some(blob) = entries.get(&r.archive_path) {
-                let safe_fn = safe_stem_filename(&r.filename, 64);
-                let out_ref = refs_dir.join(&safe_fn);
-                fs::write(&out_ref, blob).map_err(|e| format!("Failed extracting ref media: {e}"))?;
-                archive_to_final.insert(r.archive_path.clone(), out_ref.to_string_lossy().to_string());
+                db.save_session_style_dna(&new_sess.id, &js)?;
             }
         }
     }
 
     for es in &manifest.take_edit_states {
         if let Some(new_tid) = take_id_map.get(&es.old_take_id) {
-            let _ = db.save_take_edit_state(new_tid, &es.state_json);
+            db.save_take_edit_state(new_tid, &es.state_json)?;
         }
     }
 
@@ -1211,7 +1159,7 @@ pub fn restore_backup(
             .as_deref()
             .and_then(|old| take_id_map.get(old).map(String::as_str));
         let remapped = rewrite_mixer_state_paths(&ms.state_json, &archive_to_final);
-        let _ = db.save_mixer_state(&new_sess.id, new_tid, &remapped);
+        db.save_mixer_state(&new_sess.id, new_tid, &remapped)?;
     }
 
     if let Some(ref vt_raw) = manifest.video_timeline_json {
@@ -1221,84 +1169,145 @@ pub fn restore_backup(
             Some(&take_id_map),
             restored_video_final.as_deref(),
         );
-        let _ = db.save_video_timeline(&new_sess.id, &remapped);
+        db.save_video_timeline(&new_sess.id, &remapped)?;
     }
 
-    // v2: Restore voice profiles, pronunciation rules, and speech projects safely with fresh IDs
-    let mut voice_id_map: HashMap<String, String> = HashMap::new();
-    if !manifest.voice_profiles.is_empty() {
-        let voices_dir = media_dir.join("voices");
-        let _ = fs::create_dir_all(&voices_dir);
-        for vpe in &manifest.voice_profiles {
-            let mut rec = vpe.record.clone();
-            let old_vid = rec.id.clone();
-            let new_vid = format!("vp_{}", Uuid::new_v4().simple());
-            rec.id = new_vid.clone();
-            rec.prepared_ref_wav_path = None;
-            if let Some(ref ap) = vpe.archive_ref_wav_path {
-                if let Some(blob) = entries.get(ap) {
-                    let out_wav = voices_dir.join(format!("{new_vid}_ref.wav"));
-                    if fs::write(&out_wav, blob).is_ok() {
-                        rec.prepared_ref_wav_path = Some(out_wav.to_string_lossy().to_string());
-                    }
-                }
-            }
-            if db.upsert_voice_profile(&rec).is_ok() {
-                voice_id_map.insert(old_vid, new_vid);
-            }
-        }
+    if !manifest.voice_profiles.is_empty() || !manifest.speech_projects.is_empty() {
+        // These projects survive deletion of the independently restored music session.
+        let speech_dir = media_dir.join("speech").join(format!("restored_{}", Uuid::new_v4()));
+        fs::create_dir_all(&speech_dir).map_err(|e| e.to_string())?;
+        rollback.0.push(speech_dir.clone());
+        restore_voice_studio(db, &manifest, &mut entries, &speech_dir)?;
+    } else {
+        restore_rules(db, &manifest.pronunciation_rules, &HashMap::new())?;
     }
-    for rule in &manifest.pronunciation_rules {
+
+    let restored = db.get_session(&new_sess.id)?
+        .ok_or_else(|| "Restored session could not be loaded.".to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    rollback.0.clear();
+    Ok(restored)
+}
+
+fn restore_rules(
+    db: &StudioDb,
+    rules: &[PronunciationRuleRecord],
+    projects: &HashMap<String, String>,
+) -> Result<(), String> {
+    for rule in rules {
         let mut r = rule.clone();
         r.id = format!("pr_{}", Uuid::new_v4().simple());
-        r.project_id = None;
-        let _ = db.upsert_pronunciation_rule(&r);
+        if let Some(id) = &rule.project_id {
+            r.project_id = Some(projects.get(id).ok_or("Unknown pronunciation project")?.clone());
+        }
+        db.upsert_pronunciation_rule(&r)?;
     }
-    for spb in &manifest.speech_projects {
-        let mapped_vp = spb
-            .project
-            .default_voice_profile_id
-            .as_deref()
-            .and_then(|old| voice_id_map.get(old).map(String::as_str).or(Some(old)));
-        if let Ok(restored_sp) = db.create_speech_project(
-            &spb.project.kind,
-            &format!("{} (Restored)", spb.project.title),
-            &spb.project.source_language,
-            &spb.project.target_language,
-            None,
-            mapped_vp,
-        ) {
-            let mut ch_map: HashMap<String, String> = HashMap::new();
-            for ch in &spb.chapters {
-                let mut new_ch = ch.clone();
-                let old_ch_id = new_ch.id.clone();
-                new_ch.id = format!("ch_{}", Uuid::new_v4().simple());
-                new_ch.project_id = restored_sp.id.clone();
-                if db.insert_speech_chapter(&new_ch).is_ok() {
-                    ch_map.insert(old_ch_id, new_ch.id);
+    Ok(())
+}
+
+fn restore_voice_studio(
+    db: &StudioDb,
+    manifest: &BackupManifest,
+    entries: &mut StagedFiles,
+    root: &Path,
+) -> Result<(), String> {
+    let mut restored_paths: HashMap<String, String> = HashMap::new();
+    let mut restore_media = |name: &str, speech: bool| -> Result<String, String> {
+        if let Some(path) = restored_paths.get(name) {
+            if speech {
+                check_speech_wav(Path::new(path))?;
+            }
+            return Ok(path.clone());
+        }
+        if !name.starts_with("speech/") && !name.starts_with("voices/") {
+            return Err(format!("Invalid voice media reference: {name}"));
+        }
+        let ext = safe_ext(Path::new(name), "wav");
+        let target = root.join(format!("{}.{}", Uuid::new_v4(), ext));
+        entries.place(name, &target)?;
+        if speech {
+            check_speech_wav(&target)?;
+        }
+        let path = target.to_string_lossy().to_string();
+        restored_paths.insert(name.into(), path.clone());
+        Ok(path)
+    };
+    let mut voice_ids = HashMap::new();
+    for vpe in &manifest.voice_profiles {
+        let mut profile = vpe.record.clone();
+        profile.id = format!("vp_{}", Uuid::new_v4().simple());
+        profile.checkpoint_path = None;
+        profile.prepared_ref_wav_path = vpe.archive_ref_wav_path.as_deref()
+            .map(|name| restore_media(name, false)).transpose()?;
+        profile.sample_paths_json = serde_json::to_string(&profile.prepared_ref_wav_path.iter().collect::<Vec<_>>())
+            .map_err(|e| e.to_string())?;
+        db.upsert_voice_profile(&profile)?;
+        voice_ids.insert(vpe.record.id.clone(), profile.id);
+    }
+    for preset in db.list_voice_profiles()?.into_iter().filter(|p| p.kind == "preset") {
+        voice_ids.insert(preset.id.clone(), preset.id);
+    }
+    let mut project_ids = HashMap::new();
+    for bundle in &manifest.speech_projects {
+        let project = &bundle.project;
+        let mut video = None;
+        let mut vocals = None;
+        let mut me = None;
+        // V1/V2 contained stale absolute paths, not archived speech project media.
+        if manifest.format_version >= 3 {
+            video = project.source_video_path.as_deref().map(|n| restore_media(n, false)).transpose()?;
+            vocals = project.source_vocals_path.as_deref().map(|n| restore_media(n, false)).transpose()?;
+            me = project.source_me_path.as_deref().map(|n| restore_media(n, false)).transpose()?;
+        }
+        let default_voice = project.default_voice_profile_id.as_ref().and_then(|id| voice_ids.get(id));
+        let restored = db.create_speech_project(
+            &project.kind, &format!("{} (Restored)", project.title),
+            &project.source_language, &project.target_language, video.as_deref(),
+            default_voice.map(String::as_str),
+        )?;
+        db.update_speech_project_media(&restored.id, None, vocals.as_deref(), me.as_deref())?;
+        project_ids.insert(project.id.clone(), restored.id.clone());
+        let mut chapter_ids = HashMap::new();
+        for ch in &bundle.chapters {
+            let mut chapter = ch.clone();
+            chapter.id = format!("ch_{}", Uuid::new_v4().simple());
+            chapter.project_id = restored.id.clone();
+            db.insert_speech_chapter(&chapter)?;
+            chapter_ids.insert(ch.id.clone(), chapter.id);
+        }
+        for seg in &bundle.segments {
+            let mut row = seg.clone();
+            row.id = format!("seg_{}", Uuid::new_v4().simple());
+            row.project_id = restored.id.clone();
+            row.chapter_id = seg.chapter_id.as_ref().and_then(|id| chapter_ids.get(id).cloned());
+            row.voice_profile_id = seg.voice_profile_id.as_ref().and_then(|id| voice_ids.get(id).cloned());
+            if manifest.format_version >= 3 {
+                row.audio_path = seg.audio_path.as_deref().map(|n| restore_media(n, true)).transpose()?;
+                if row.audio_path.is_none() && matches!(row.status.as_str(), "ready" | "approved" | "qa_warning") {
+                    return Err(format!("Missing speech audio for {}", seg.id));
                 }
+                let mut history: Vec<SpeechTakeHistoryEntry> = serde_json::from_str(&seg.take_history_json)
+                    .map_err(|e| format!("Invalid speech history: {e}"))?;
+                for take in &mut history {
+                    take.audio_path = restore_media(&take.audio_path, true)?;
+                }
+                row.take_history_json = serde_json::to_string(&history).map_err(|e| e.to_string())?;
+                if row.status == "queued" {
+                    row.status = "draft".into();
+                }
+            } else {
+                row.audio_path = None;
+                row.audio_duration_sec = None;
+                row.peaks_hex = None;
+                row.take_count = 0;
+                row.active_take_index = 0;
+                row.take_history_json = "[]".into();
+                row.status = "draft".into();
             }
-            for seg in &spb.segments {
-                let mut new_seg = seg.clone();
-                new_seg.id = format!("seg_{}", Uuid::new_v4().simple());
-                new_seg.project_id = restored_sp.id.clone();
-                new_seg.chapter_id = new_seg
-                    .chapter_id
-                    .as_deref()
-                    .and_then(|old| ch_map.get(old).cloned());
-                new_seg.voice_profile_id = new_seg
-                    .voice_profile_id
-                    .as_deref()
-                    .and_then(|old| voice_id_map.get(old).cloned().or_else(|| Some(old.to_string())));
-                new_seg.audio_path = None;
-                new_seg.status = "draft".into();
-                let _ = db.upsert_speech_segment(&new_seg);
-            }
+            db.upsert_speech_segment(&row)?;
         }
     }
-
-    db.get_session(&new_sess.id)?
-        .ok_or_else(|| "Restored session could not be loaded.".to_string())
+    restore_rules(db, &manifest.pronunciation_rules, &project_ids)
 }
 
 pub fn pick_backup_archive_file() -> Result<Option<String>, String> {
@@ -1357,24 +1366,231 @@ pub fn pick_backup_archive_file() -> Result<Option<String>, String> {
 }
 
 pub(crate) fn read_backup_manifest_only(archive_path: &Path) -> Result<BackupManifest, String> {
-    let entries = read_tar_entries(archive_path)?;
-    let raw = entries
-        .get("manifest.json")
-        .ok_or_else(|| "Backup archive is missing manifest.json.".to_string())?;
-    let manifest: BackupManifest = serde_json::from_slice(raw)
-        .map_err(|e| format!("Invalid backup manifest.json: {e}"))?;
-    if manifest.format_version == 0 || manifest.format_version > BACKUP_FORMAT_VERSION {
-        return Err(format!(
-            "Unsupported backup format version {} (supported 1..={}).",
-            manifest.format_version, BACKUP_FORMAT_VERSION
-        ));
-    }
-    Ok(manifest)
+    TarArchive::open(archive_path)?.manifest()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_voice_studio_is_opt_in_and_restores_playable_takes_and_video() {
+        let root = std::env::temp_dir().join(format!("ls_voice_backup_{}", Uuid::new_v4()));
+        let _cleanup = RestoreDirs(vec![root.clone()]);
+        let media = root.join("private_media");
+        fs::create_dir_all(&media).unwrap();
+        let db = StudioDb::open_in_memory().unwrap();
+        let session = db.create_session("Music only", "", None).unwrap();
+        let wav = crate::audio::encode_stereo_f64_to_wav_plain(
+            24000, &vec![0.1; 24000], &vec![0.1; 24000]);
+        let source = |name: &str| media.join(name).to_string_lossy().to_string();
+        let sample = source("sample.wav");
+        let active = source("active.wav");
+        let older = source("older.wav");
+        let video = source("source.mp4");
+        for file in [&sample, &active, &older] {
+            fs::write(file, &wav).unwrap();
+        }
+        fs::write(&video, b"VIDEO_MEDIA").unwrap();
+        db.conn.execute(
+            "INSERT INTO voice_profiles (id,name,sample_paths_json,prepared_ref_wav_path,checkpoint_path,created_at,updated_at)
+             VALUES ('private_voice','Private narrator',?1,?2,?3,'now','now')",
+            rusqlite::params![serde_json::json!([sample]).to_string(), &sample, source("model.pt")],
+        ).unwrap();
+        let book = db.create_speech_project("audiobook", "Private book", "en", "cs", None, Some("private_voice")).unwrap();
+        let dub = db.create_speech_project("video_dub", "Private dub", "en", "cs", Some(&video), None).unwrap();
+        db.update_speech_project_media(&dub.id, None, Some(&sample), Some(&older)).unwrap();
+        let history: Vec<_> = [&older, &active].iter().enumerate().map(|(i, path)| SpeechTakeHistoryEntry {
+            take_index: i as i32 + 1, audio_path: path.to_string(), duration_sec: 1.0,
+            peaks_hex: "12".into(), engine_name: "test".into(), created_at: "now".into(), stale: false,
+        }).collect();
+        db.conn.execute(
+            "INSERT INTO speech_segments (id, project_id, voice_profile_id, source_text, audio_path, status,
+             take_count, active_take_index, take_history_json, created_at, updated_at)
+             VALUES ('seg1',?1,'private_voice','Secret text',?2,'ready',2,2,?3,'now','now')",
+            rusqlite::params![&book.id, &active, serde_json::to_string(&history).unwrap()],
+        ).unwrap();
+        db.conn.execute(
+            "INSERT INTO pronunciation_rules (id, project_id, pattern, replacement, created_at)
+             VALUES ('global',NULL,'Secret rule','replacement','now'), ('book',?1,'word','reading','now')",
+            [&book.id],
+        ).unwrap();
+
+        let local = preview_backup(&db, &media, &session.id, false).unwrap();
+        assert_eq!(local.files.len(), 1);
+        assert_eq!(local.files[0].archive_path, "manifest.json");
+        let project_path = root.join("project.tar");
+        export_backup(&db, &media, &session.id, false, &project_path).unwrap();
+        assert_eq!(local.estimated_bytes, project_path.metadata().unwrap().len());
+        let bytes = fs::read(&project_path).unwrap();
+        let raw = String::from_utf8_lossy(&bytes);
+        for secret in ["Private", "Secret", "voices/", "speech/", "private_media"] {
+            assert!(!raw.contains(secret));
+        }
+        let clean = StudioDb::open_in_memory().unwrap();
+        restore_backup(&clean, &root.join("music"), &project_path).unwrap();
+        assert!(clean.list_speech_projects().unwrap().is_empty());
+        assert!(clean.list_pronunciation_rules(None).unwrap().is_empty());
+        assert!(clean.list_voice_profiles().unwrap().iter().all(|v| v.kind == "preset"));
+
+        let archive = root.join("studio.tar");
+        let preview = preview_with_options(&db, &media, &session.id, false, true).unwrap();
+        assert_eq!(preview.voice_profiles, ["Private narrator"]);
+        assert_eq!(preview.speech_projects.len(), 2);
+        assert_eq!(preview.speech_segment_count, 1);
+        assert_eq!(preview.pronunciation_rule_count, 2);
+        assert_eq!(preview.files.len(), 5);
+        let export = |token| export_with_options(&db, &media, &session.id, false, true, token, &archive);
+        assert!(export(None).unwrap_err().contains("BACKUP_PREVIEW_CHANGED"));
+        assert!(export(Some(&local.preview_id)).unwrap_err().contains("BACKUP_PREVIEW_CHANGED"));
+        assert!(!archive.exists());
+        export(Some(&preview.preview_id)).unwrap();
+        assert_eq!(archive.metadata().unwrap().len(), preview.estimated_bytes);
+        let manifest = read_backup_manifest_only(&archive).unwrap();
+        assert!(!serde_json::to_string(&manifest).unwrap().contains("private_media"));
+        fs::remove_dir_all(&media).unwrap();
+        let missing = preview_with_options(&db, &media, &session.id, false, true).unwrap();
+        assert!(!missing.missing_files.is_empty());
+        assert!(export(Some(&preview.preview_id)).unwrap_err().contains("BACKUP_MISSING_MEDIA"));
+
+        let restored = StudioDb::open_in_memory().unwrap();
+        let target = root.join("restored");
+        restore_backup(&restored, &target, &archive).unwrap();
+        let projects = restored.list_speech_projects().unwrap();
+        let book = projects.iter().find(|p| p.kind == "audiobook").unwrap();
+        let dub = projects.iter().find(|p| p.kind == "video_dub").unwrap();
+        assert_eq!(fs::read(dub.source_video_path.as_ref().unwrap()).unwrap(), b"VIDEO_MEDIA");
+        assert_eq!(fs::read(dub.source_vocals_path.as_ref().unwrap()).unwrap(), wav);
+        assert_eq!(fs::read(dub.source_me_path.as_ref().unwrap()).unwrap(), wav);
+        assert_eq!(restored.list_pronunciation_rules(None).unwrap().len(), 1);
+        assert_eq!(restored.list_pronunciation_rules(Some(&book.id)).unwrap().len(), 2);
+        let segment = restored.list_speech_segments(&book.id).unwrap().remove(0);
+        assert_eq!(segment.status, "ready");
+        let voice = restored.get_voice_profile(book.default_voice_profile_id.as_ref().unwrap()).unwrap().unwrap();
+        assert_eq!(segment.voice_profile_id, Some(voice.id));
+        assert_eq!(fs::read(voice.prepared_ref_wav_path.unwrap()).unwrap(), wav);
+        assert!(voice.checkpoint_path.is_none());
+        assert!(!voice.sample_paths_json.contains("private_media"));
+        let takes: Vec<SpeechTakeHistoryEntry> = serde_json::from_str(&segment.take_history_json).unwrap();
+        assert_eq!(takes.len(), 2);
+        assert_eq!(segment.audio_path.as_deref(), Some(takes[1].audio_path.as_str()));
+        assert_ne!(takes[0].audio_path, takes[1].audio_path);
+        for take in takes {
+            let bytes = fs::read(&take.audio_path).unwrap();
+            assert!(crate::audio::is_valid_pcm_wav(&bytes));
+            assert_eq!(bytes, wav);
+        }
+    }
+
+    #[test]
+    fn backup_excludes_unrelated_mixer_and_private_timeline_sources() {
+        let root = std::env::temp_dir().join(format!("ls_backup_scope_{}", Uuid::new_v4()));
+        let _cleanup = RestoreDirs(vec![root.clone()]);
+        let db = StudioDb::open_in_memory().unwrap();
+        let music = db.create_session("Music", "", None).unwrap();
+        let other = db.create_session("Other", "", None).unwrap();
+        let media = root.join("media");
+        let other_track = media.join(other.id).join("track.wav");
+        let private_voice = media.join("speech").join("segment.wav");
+        let external = root.join("private.wav");
+        for file in [&other_track, &private_voice, &external] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"private-audio").unwrap();
+        }
+        db.save_mixer_state(&music.id, None, &serde_json::json!({
+            "channels": [
+                {"file_path":other_track,"label":"private-track"},
+                {"file_path":private_voice,"label":"private-voice"},
+                {"file_path":external,"label":"private-external"}
+            ]
+        }).to_string()).unwrap();
+        db.save_video_timeline(&music.id, &serde_json::json!({
+            "video_path": "", "clips": [{"file_path":private_voice,"label":"private-voice"}]
+        }).to_string()).unwrap();
+        let preview = preview_backup(&db, &media, &music.id, false).unwrap();
+        assert_eq!(preview.excluded_reference_count, 4);
+        assert_eq!(preview.files.len(), 1);
+        let archive = root.join("music.tar");
+        export_backup(&db, &media, &music.id, false, &archive).unwrap();
+        let bytes = fs::read(&archive).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("private-"));
+    }
+
+    #[test]
+    fn oversized_media_is_rejected_before_writing_and_on_import() {
+        let root = std::env::temp_dir().join(format!("ls_backup_size_{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let _cleanup = RestoreDirs(vec![root.clone()]);
+        let db = StudioDb::open_in_memory().unwrap();
+        let session = db.create_session("Video", "", None).unwrap();
+        let video = root.join("large.mp4");
+        let mut sparse = File::create(&video).unwrap();
+        sparse.seek(SeekFrom::Start(MEDIA_LIMIT)).unwrap();
+        sparse.write_all(&[1]).unwrap();
+        db.update_session(&session.id, None, None, None, Some(Some(video.to_str().unwrap())), None).unwrap();
+        let output = root.join("backup.tar");
+        assert!(preview_backup(&db, &root, &session.id, false).is_ok());
+        assert!(preview_backup(&db, &root, &session.id, true).unwrap_err().contains("2 GiB"));
+        assert!(export_backup(&db, &root, &session.id, true, &output).unwrap_err().contains("2 GiB"));
+        assert!(!output.exists());
+        let mut header = Vec::new();
+        write_tar_header(&mut header, "video.mp4", MEDIA_LIMIT).unwrap();
+        header[124..136].copy_from_slice(format!("{:011o}\0", MEDIA_LIMIT + 1).as_bytes());
+        fs::write(&output, header).unwrap();
+        assert!(read_backup_manifest_only(&output).unwrap_err().contains("2 GiB"));
+        assert!(write_tar_header(&mut Vec::new(), "too-big", u64::MAX).is_err());
+    }
+
+    #[test]
+    fn restore_does_not_trust_legacy_host_paths_or_invalid_v3_audio() {
+        let root = std::env::temp_dir().join(format!("ls_backup_legacy_{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let _cleanup = RestoreDirs(vec![root.clone()]);
+        let db = StudioDb::open_in_memory().unwrap();
+        let session = db.create_session("Legacy", "", None).unwrap();
+        let book = db.create_speech_project("audiobook", "Legacy", "en", "cs", None, None).unwrap();
+        db.conn.execute(
+            "INSERT INTO speech_segments (id, project_id, created_at, updated_at) VALUES ('seg1',?1,'now','now')",
+            [&book.id],
+        ).unwrap();
+        let mut manifest = plan_backup(&db, &root, &session.id, false, true).unwrap().manifest;
+        let archive = root.join("legacy.tar");
+        let restored = StudioDb::open_in_memory().unwrap();
+        let target = root.join("restored");
+        let seg = &mut manifest.speech_projects[0].segments[0];
+        seg.audio_path = Some("speech/bad.wav".into());
+        seg.status = "ready".into();
+        let invalid = b"invalid speech wav";
+        manifest.files.push(BackupFileEntry {
+            archive_path: "speech/bad.wav".into(), bytes: invalid.len() as u64,
+            sha256: compute_bytes_sha256(invalid),
+        });
+        {
+            let mut out = File::create(&archive).unwrap();
+            write_tar_entry(&mut out, "manifest.json", &serde_json::to_vec(&manifest).unwrap()).unwrap();
+            write_tar_entry(&mut out, "speech/bad.wav", invalid).unwrap();
+        }
+        let before = restored.list_sessions().unwrap().len();
+        assert!(restore_backup(&restored, &target, &archive).unwrap_err().contains("speech WAV"));
+        assert!(restored.list_speech_projects().unwrap().is_empty());
+        assert_eq!(restored.list_sessions().unwrap().len(), before);
+
+        manifest.format_version = 2;
+        manifest.files.clear();
+        let bundle = &mut manifest.speech_projects[0];
+        bundle.project.source_video_path = Some("/old/host/video.mp4".into());
+        bundle.segments[0].audio_path = Some("/old/host/audio.wav".into());
+        bundle.segments[0].take_history_json = r#"[{"audio_path":"/old/host/audio.wav"}]"#.into();
+        write_tar_entry(&mut File::create(&archive).unwrap(), "manifest.json",
+            &serde_json::to_vec(&manifest).unwrap()).unwrap();
+        restore_backup(&restored, &target, &archive).unwrap();
+        let project = restored.list_speech_projects().unwrap().remove(0);
+        assert!(project.source_video_path.is_none());
+        let seg = restored.list_speech_segments(&project.id).unwrap().remove(0);
+        assert_eq!(seg.status, "draft");
+        assert!(seg.audio_path.is_none());
+        assert_eq!(seg.take_history_json, "[]");
+    }
 
     #[test]
     fn backup_roundtrip_preserves_czech_project_branches_anchors_and_hashes() {
@@ -1448,12 +1664,20 @@ mod tests {
             color_label: None,
             revision_of_track_id: None,
             original_file_path: None,
+            mix_sources: vec![],
             source_origin_kind: "generated".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
         };
         db.insert_take(&mk_take("orig_t1", None, &f1, b1)).unwrap();
-        db.insert_take(&mk_take("orig_t2", Some("orig_t1"), &f2, b2)).unwrap();
+        let mut mix = mk_take("orig_t2", Some("orig_t1"), &f2, b2);
+        mix.mix_sources = ["orig_t1", "external"].into_iter().map(|id| crate::db::MixSource {
+            take_id: Some(id.into()),
+            provider_origin: "voice:local-speech".into(),
+            sha256: compute_bytes_sha256(b1),
+            public_eligible: false,
+        }).collect();
+        db.insert_take(&mix).unwrap();
         db.save_session_style_dna(&sess.id, r#"{"enabled":true,"anchor_take_ids":["orig_t1"]}"#).unwrap();
         db.insert_cut(&TakeCutRecord {
             id: "orig_c1".to_string(),
@@ -1497,6 +1721,9 @@ mod tests {
         let root_take = rtakes.iter().find(|t| t.parent_take_id.is_none()).unwrap();
         let child_take = rtakes.iter().find(|t| t.parent_take_id.is_some()).unwrap();
         assert_eq!(child_take.parent_take_id.as_deref(), Some(root_take.id.as_str()));
+        assert_eq!(child_take.mix_sources[0].take_id.as_deref(), Some(root_take.id.as_str()));
+        assert!(child_take.mix_sources[1].take_id.is_none());
+        assert!(!child_take.mix_sources[1].public_eligible);
         assert_ne!(root_take.id, "orig_t1");
         assert!(root_take.verified_account_id.is_none());
         assert_eq!(
@@ -1636,6 +1863,7 @@ mod tests {
             color_label: None,
             revision_of_track_id: None,
             original_file_path: Some(f_orig.to_string_lossy().to_string()),
+            mix_sources: vec![],
             source_origin_kind: "imported".to_string(),
             created_at: now.clone(),
             updated_at: now,

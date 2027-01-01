@@ -416,15 +416,20 @@ export const voiceApi = {
     project_id: string;
     file_path?: string | null;
     raw_text?: string | null;
+    replace_version?: string | null;
   }) =>
     vcall<SpeechProjectDetail>('import_audiobook_source_cmd', args, () => {
       const detail = previewVoiceStore.details[args.project_id];
       const now = new Date().toISOString();
       const chId = `ch_${crypto.randomUUID().slice(0, 6)}`;
-      const chunks = (args.raw_text || 'Chapter 1.\n\nThe harbor was quiet.')
+      const chunks = (args.raw_text ?? '')
         .split(/\n\n+/)
         .map((s) => s.trim())
         .filter(Boolean);
+      if (!chunks.length) throw new Error('No readable text.');
+      if ((detail.chapters.length || detail.segments.length) && args.replace_version !== detail.project.updated_at) {
+        throw new Error('Refresh the project and confirm replacement of its current contents.');
+      }
       detail.chapters = [
         { id: chId, project_id: args.project_id, order_index: 0, title: 'Chapter 1', pause_before_ms: 500, pause_after_ms: 1500, created_at: now },
       ];
@@ -459,6 +464,7 @@ export const voiceApi = {
         updated_at: now,
       }));
       detail.project.segment_count = detail.segments.length;
+      detail.project.updated_at = now;
       return { ...detail };
     }),
 
@@ -477,7 +483,18 @@ export const voiceApi = {
       for (const detail of Object.values(previewVoiceStore.details)) {
         const seg = detail.segments.find((s) => s.id === input.id);
         if (seg) {
+          const changed = (['target_text', 'emotion_hint', 'voice_profile_id', 'speed_ratio'] as const)
+            .some((key) => input[key] !== undefined && input[key] !== seg[key]);
           Object.assign(seg, input);
+          if (changed) {
+            Object.assign(seg, {
+              status: 'draft', audio_path: null, audio_duration_sec: null, peaks_hex: null,
+              qa_notes: null, qa_wer: null, spoken_transcript: null, active_take_index: 0,
+              normalized_text: seg.target_text,
+              take_history_json: JSON.stringify(JSON.parse(seg.take_history_json).map((t: object) => ({ ...t, stale: true }))),
+            });
+          }
+          seg.updated_at = detail.project.updated_at = new Date().toISOString();
           return { ...seg };
         }
       }
@@ -495,6 +512,7 @@ export const voiceApi = {
           seg.audio_duration_sec = Math.max(2.0, Math.round((seg.target_text.split(/\s+/).length / 2.6) * 10) / 10);
           seg.peaks_hex = DEMO_PEAKS;
           seg.qa_notes = 'DSP clean · -19.8 LUFS (preview)';
+          seg.updated_at = detail.project.updated_at = new Date().toISOString();
           return { ...seg };
         }
       }
@@ -513,8 +531,8 @@ export const voiceApi = {
   prepareVideoDub: (project_id: string, video_path: string) =>
     vcall<VideoDubStemsResult>('prepare_video_dub_cmd', { project_id, video_path }),
 
-  transcribeVideoDub: (project_id: string, stt_engine_id?: string | null) =>
-    vcall<SpeechProjectDetail>('transcribe_video_dub_cmd', { project_id, stt_engine_id: stt_engine_id ?? null }),
+  transcribeVideoDub: (project_id: string, stt_engine_id?: string | null, replace_version?: string | null) =>
+    vcall<SpeechProjectDetail>('transcribe_video_dub_cmd', { project_id, stt_engine_id: stt_engine_id ?? null, replace_version }),
 
   fitDubCueIsochronyLlm: (segment_id: string) =>
     vcall<SpeechSegmentRecord>('fit_dub_cue_isochrony_llm_cmd', { segment_id }),

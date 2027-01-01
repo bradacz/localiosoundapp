@@ -693,23 +693,36 @@ async fn try_forward_to_running_gui(state: &AppState, msg: &Value) -> Option<Opt
         return None;
     }
     let mcp_url = format!("http://127.0.0.1:{}/mcp", settings.port);
+    // From here on the GUI may have accepted the command. An invalid or
+    // missing response cannot safely authorize a second, local execution.
+    Some(forward_mcp_request(state, &mcp_url, &token, msg).await)
+}
+
+async fn forward_mcp_request(state: &AppState, mcp_url: &str, token: &str, msg: &Value) -> Option<Value> {
     let resp = state
         .http
-        .post(&mcp_url)
-        .bearer_auth(&token)
+        .post(mcp_url)
+        .bearer_auth(token)
         .timeout(Duration::from_secs(360))
         .json(msg)
         .send()
-        .await
-        .ok()?;
-    if resp.status().as_u16() == 202 {
-        return Some(None);
+        .await;
+    let id = msg.get("id")?; // Notifications have no response.
+    if let Ok(resp) = resp {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.json::<Value>().await {
+                if body.get("id") == Some(id) && body["jsonrpc"] == "2.0"
+                    && (body.get("result").is_some() ^ body.get("error").is_some())
+                {
+                    return Some(body);
+                }
+            }
+        }
     }
-    if !resp.status().is_success() {
-        return None;
-    }
-    let json_val: Value = resp.json().await.ok()?;
-    Some(Some(json_val))
+    Some(json!({
+        "jsonrpc": "2.0", "id": id,
+        "error": { "code": -32001, "message": "Unknown MCP outcome. Check the Studio before retrying. No local retry was attempted." }
+    }))
 }
 
 pub async fn handle_jsonrpc_message(state: &AppState, msg: Value) -> Option<Value> {
@@ -2091,6 +2104,30 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("MCP Project"));
+    }
+
+    #[tokio::test]
+    async fn forwarded_action_losing_its_reply_is_not_replayed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let state = test_app_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let command = json!({
+            "jsonrpc": "2.0", "id": "test-command", "method": "tools/call",
+            "params": { "name": "create_session", "arguments": { "title": "Once" } }
+        });
+        let gui = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            let result = handle_jsonrpc_message(&state, command.clone()).await.unwrap();
+            assert_eq!(result["result"]["isError"], false);
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{").await.unwrap();
+        };
+        let (_, reply) = tokio::join!(gui, forward_mcp_request(&state, &url, "test", &command));
+        let reply = reply.unwrap();
+        assert_eq!(reply["id"], "test-command");
+        assert_eq!(reply["error"]["code"], -32001);
     }
 
     #[tokio::test]

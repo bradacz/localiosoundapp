@@ -175,6 +175,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   };
 
   useEffect(() => {
+    resetAttestations();
+  }, [account?.user.id]);
+
+  useEffect(() => {
     metaEditSeqRef.current += 1;
     suggestReqIdRef.current += 1;
     setBusy(false);
@@ -220,7 +224,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const isDspSynth = Boolean(
     take && (take.provider_origin.startsWith('dsp:') || take.model_revision.toLowerCase().includes('+dsp-synth')),
   );
-  const isPrivateOnly = Boolean(take && take.provider_origin.startsWith('private:'));
+  const isPrivateOnly = Boolean(take && (
+    take.provider_origin.startsWith('private:') || take.provider_origin.startsWith('voice:') ||
+    (take.take_role === 'mix' && !take.mix_sources?.length) ||
+    take.mix_sources?.some((source) => !source.public_eligible || !source.take_id)
+  ));
   const isImported = Boolean(
     take && (take.source_origin_kind === 'imported' || take.provider_origin.startsWith('import:')),
   );

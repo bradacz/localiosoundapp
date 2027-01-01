@@ -104,8 +104,17 @@ pub struct MixerState {
     pub target_sample_rate: u32,
 }
 
+impl MixerState {
+    pub fn active_channels(&self) -> Vec<&MixerChannel> {
+        let any_solo = self.channels.iter().any(|c| c.solo);
+        self.channels.iter().filter(|c| if any_solo { c.solo } else { !c.mute }).collect()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MixerRenderResult {
+    #[serde(skip)]
+    pub channel_hashes: Vec<String>,
     pub output: TrimmedCutOutput,
     pub channel_peaks_dbfs: Vec<(String, f64)>,
     pub master_peak_dbfs: f64,
@@ -418,9 +427,13 @@ pub fn render_editor_state_wav(
 fn process_channel_audio(
     ch: &MixerChannel,
     target_sr: u32,
+    hashes: Option<&mut Vec<String>>,
 ) -> Result<(Vec<f64>, Vec<f64>, f64, bool), String> {
     let raw = fs::read(&ch.file_path)
         .map_err(|e| format!("Cannot read mixer channel '{}': {e}", ch.label))?;
+    if let Some(hashes) = hashes {
+        hashes.push(compute_bytes_sha256(&raw));
+    }
     let imported_marker_missing = !crate::audio::has_ai_act_marker(&raw);
     let (sr, raw_l, raw_r) = parse_wav_pcm_stereo_f64(&raw)
         .ok_or_else(|| format!("Channel '{}' must be 16-bit PCM WAV.", ch.label))?;
@@ -477,23 +490,19 @@ pub fn render_multitrack_mix_wav(
         return Err("Mixer nemá žádné stopy.".to_string());
     }
     let sr = state.target_sample_rate.max(8000);
-    let any_solo = state.channels.iter().any(|c| c.solo);
-    let active: Vec<&MixerChannel> = state
-        .channels
-        .iter()
-        .filter(|c| if any_solo { c.solo } else { !c.mute })
-        .collect();
+    let active = state.active_channels();
     if active.is_empty() {
         return Err("Všechny stopy jsou ztlumené.".to_string());
     }
 
+    let mut channel_hashes = Vec::with_capacity(active.len());
     let mut processed = Vec::with_capacity(active.len());
     let mut channel_peaks_dbfs = Vec::with_capacity(active.len());
     let mut max_len = 0usize;
     let mut any_imported = false;
 
     for ch in active {
-        let (l, r, pk, missing_ai) = process_channel_audio(ch, sr)?;
+        let (l, r, pk, missing_ai) = process_channel_audio(ch, sr, Some(&mut channel_hashes))?;
         if missing_ai {
             any_imported = true;
         }
@@ -534,6 +543,7 @@ pub fn render_multitrack_mix_wav(
     let dur_sec = (max_len as f64 / sr as f64).round().max(1.0) as i32;
 
     Ok(MixerRenderResult {
+        channel_hashes,
         output: TrimmedCutOutput {
             file_path: target_path.to_string_lossy().to_string(),
             file_bytes: wav_bytes.len() as i64,
@@ -682,7 +692,7 @@ pub fn execute_daw_export(opts: &DawExportOptions) -> Result<DawExportResult, St
     let mut any_imported = false;
 
     for ch in &opts.channels {
-        let (l, r, _pk, missing_ai) = process_channel_audio(ch, target_sr)?;
+        let (l, r, _pk, missing_ai) = process_channel_audio(ch, target_sr, None)?;
         if missing_ai {
             any_imported = true;
         }

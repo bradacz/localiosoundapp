@@ -1000,6 +1000,7 @@ export const desktopApi = {
   accountMe: () => call<AccountOverview>('account_me'),
 
   publishTrack: (args: {
+    account_id: string;
     take_id: string;
     cut_id?: string | null;
     target_visibility: 'project_private' | 'social_library';
@@ -1326,21 +1327,34 @@ export const desktopApi = {
       total_bytes: 0,
     })),
   emptyTrash: () => call<number>('empty_trash_cmd', undefined, () => 0),
-  previewProjectBackup: (session_id: string, include_video: boolean) =>
-    call<BackupPreview>('preview_project_backup', { session_id, include_video }, () => ({
+  previewProjectBackup: (session_id: string, include_video: boolean, include_voice_studio = false) =>
+    call<BackupPreview>('preview_project_backup', { session_id, include_video, include_voice_studio }, () => ({
       session_id,
       session_title: 'Preview Session',
+      include_voice_studio,
+      voice_profiles: [],
+      speech_projects: [],
+      speech_segment_count: 0,
+      pronunciation_rule_count: 0,
+      excluded_reference_count: 0,
+      files: [{ archive_path: 'manifest.json', source_name: null, bytes: 2048 }],
+      preview_id: 'preview',
       take_count: 0,
       cut_count: 0,
       has_video: false,
-      include_video: false,
+      include_video,
       estimated_bytes: 4096,
       excluded_sensitive: ['API keys', 'Tokens', 'Local URLs'],
     })),
-  exportProjectBackup: (session_id: string, include_video: boolean, output_path?: string | null) =>
+  exportProjectBackup: (
+    session_id: string, include_video: boolean, output_path?: string | null,
+    include_voice_studio = false, preview_id?: string,
+  ) =>
     call<BackupExportResult>('export_project_backup', {
       session_id,
       include_video,
+      include_voice_studio,
+      preview_id,
       output_path: output_path ?? null,
     }),
   pickBackupArchive: () => call<string | null>('pick_backup_archive', undefined, () => null),
@@ -1423,8 +1437,8 @@ export const desktopApi = {
     matrix_mode?: 'seed' | 'energy';
     max_batch_credits?: number | null;
   }) => call<GenerationJobRecord[]>('enqueue_generation_batch', { input }, () => []),
-  runGenerationJob: (job_id: string, confirm_unknown_retry = false) =>
-    call<TakeRecord>('run_generation_job', { job_id, confirm_unknown_retry }),
+  runGenerationJob: (job_id: string, confirm_unknown_retry = false, only_if_queued = false) =>
+    call<TakeRecord>('run_generation_job', { job_id, confirm_unknown_retry, only_if_queued }),
   listGenerationQueue: (limit = 200) =>
     call<GenerationJobRecord[]>('list_generation_queue', { limit }, () => []),
   cancelGenerationJob: (job_id: string) =>
@@ -1671,6 +1685,8 @@ export const desktopApi = {
       recommended_fade_in_sec: 0.1,
       recommended_fade_out_sec: 0.5,
     })),
+  discardMasteringPreview: (path: string) =>
+    call<void>('discard_mastering_preview_cmd', { path }, () => undefined),
   renderMasteringPreview: (args: {
     take_id: string;
     target_lufs: number;

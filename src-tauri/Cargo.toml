@@ -1,6 +1,6 @@
 [package]
 name = "localiosound-desktop"
-version = "1.2.0"
+version = "1.2.1"
 description = "LocalioSound Studio Desktop App (Tauri 2) — AI Music, Voice Lab, Audiobooks, Video Dubbing, CLI Agents, Google Colab GPU & MCP"
 authors = ["Localio Labs s.r.o. <support@localiobuzz.com>"]
 edition = "2021"
@@ -27,3 +27,6 @@ url = "2"
 dirs = "5"
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }

@@ -62,6 +62,7 @@ pub struct VideoMixCommandOptions {
     pub loudness_preset: String,  // "social" (-16 LUFS) | "youtube" (-14 LUFS)
     pub video_mode: String,       // "copy" | "hw_h264" | "audio_only_wav"
     pub hw_encoder: String,
+    pub embed_ai_act: bool,
     pub model_revision: String,
     pub take_id: String,
 }
@@ -307,7 +308,8 @@ pub fn build_video_mix_args(opts: &VideoMixCommandOptions) -> Vec<String> {
     let offset = opts.music_offset_sec.max(0.0);
     let duck_db = opts.ducking_db.clamp(-24.0, -4.0);
     let fade_in = opts.fade_in_sec.clamp(0.0, 4.0);
-    let need_loop = opts.short_music_mode == "seamless_loop" && opts.music_duration_sec > 0.0 && opts.music_duration_sec < video_dur;
+    let need_loop = opts.short_music_mode == "seamless_loop"
+        && opts.music_duration_sec - offset < video_dur;
     let effective_music_dur = if need_loop || opts.music_duration_sec <= 0.0 {
         video_dur
     } else {
@@ -412,11 +414,13 @@ pub fn build_video_mix_args(opts: &VideoMixCommandOptions) -> Vec<String> {
         ]);
     }
 
-    let comment = format!(
-        "ai_generated_audio=true;model={};standard=eu-ai-act-art50;take={}",
-        opts.model_revision, opts.take_id
-    );
-    args.extend(["-metadata".to_string(), format!("comment={comment}")]);
+    if opts.embed_ai_act {
+        let comment = format!(
+            "ai_generated_audio=true;model={};standard=eu-ai-act-art50;take={}",
+            opts.model_revision, opts.take_id
+        );
+        args.extend(["-metadata".to_string(), format!("comment={comment}")]);
+    }
     args.push(opts.output_path.clone());
     args
 }
@@ -865,9 +869,65 @@ mod tests {
             loudness_preset: "social".into(),
             video_mode: "hw_h264".into(),
             hw_encoder: "h264_videotoolbox".into(),
+            embed_ai_act: true,
             model_revision: "ace-step-1.5-xl-turbo".into(),
             take_id: "take_abc".into(),
         }
+    }
+
+    #[test]
+    fn loop_covers_offset_and_import_has_no_ai_label() {
+        let mut opts = sample_opts();
+        opts.music_duration_sec = 40.0;
+        opts.video_duration_sec = 30.0;
+        opts.music_offset_sec = 20.0;
+        opts.embed_ai_act = false;
+        opts.model_revision = "local-import".into();
+        for mode in ["copy", "audio_only_wav"] {
+            opts.video_mode = mode.into();
+            let args = build_video_mix_args(&opts).join(" ");
+            assert!(args.contains("-stream_loop -1"));
+            assert!(args.contains("atrim=start=20.00:duration=30.00"));
+            assert!(!args.contains("ai_generated_audio"));
+        }
+        opts.music_offset_sec = 10.0;
+        assert!(!build_video_mix_args(&opts).contains(&"-stream_loop".to_string()));
+    }
+
+    #[test]
+    fn ffmpeg_offset_loop_keeps_last_seconds_audible_and_respects_provenance() {
+        let tools = check_media_tools(None, None);
+        let (Some(ff), Some(fp)) = (&tools.ffmpeg_path, &tools.ffprobe_path) else { return; };
+        let dir = std::env::temp_dir().join(format!("video-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut opts = sample_opts();
+        opts.video_path = dir.join("video.mp4").to_string_lossy().into();
+        opts.music_path = dir.join("tone.wav").to_string_lossy().into();
+        opts.video_duration_sec = 0.0;
+        opts.music_duration_sec = 40.0;
+        opts.music_offset_sec = 20.0;
+        assert!(quiet_command(ff).args(["-v", "error", "-f", "lavfi", "-i",
+            "color=black:s=64x64:r=10:d=30", "-c:v", "mpeg4", &opts.video_path]).status().unwrap().success());
+        assert!(quiet_command(ff).args(["-v", "error", "-f", "lavfi", "-i",
+            "sine=frequency=350:duration=40:sample_rate=48000", &opts.music_path]).status().unwrap().success());
+        for (mode, filename, ai) in [("audio_only_wav", "out.wav", false), ("copy", "out.mp4", true)] {
+            opts.video_mode = mode.into();
+            opts.embed_ai_act = ai;
+            opts.output_path = dir.join(filename).to_string_lossy().into();
+            let out = execute_offline_video_mix(&tools, opts.clone()).unwrap();
+            assert!((out.duration_sec - 30.0).abs() < 0.1);
+            let audio = quiet_command(ff).args(["-v", "error", "-ss", "27", "-i", &out.output_path,
+                "-t", "1", "-f", "s16le", "-ac", "1", "-ar", "8000", "-"]).output().unwrap();
+            assert!(audio.status.success());
+            let peak = audio.stdout.chunks_exact(2)
+                .map(|w| i16::from_le_bytes([w[0], w[1]]).unsigned_abs()).max().unwrap();
+            assert!(peak > 1000, "{filename} silent near the end");
+            let info = quiet_command(fp).args(["-v", "error", "-show_entries", "format_tags=comment",
+                &out.output_path]).output().unwrap();
+            assert!(info.status.success());
+            assert_eq!(String::from_utf8_lossy(&info.stdout).contains("ai_generated_audio=true"), ai);
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -670,6 +670,7 @@ pub fn is_public_upload_blocked(provider_origin: &str, model_revision: &str) -> 
 }
 
 pub struct PublishParams<'a> {
+    pub account_id: &'a str,
     pub media_dir: &'a Path,
     pub take_id: &'a str,
     pub cut_id: Option<&'a str>,
@@ -686,13 +687,17 @@ struct StagedUploadMeta {
     has_preview: bool,
 }
 
-fn check_public_eligibility_chain(db: &StudioDb, take: &crate::db::TakeRecord) -> Result<(), String> {
-    let mut cur_opt = Some(take.clone());
-    for _ in 0..16 {
-        let Some(cur) = cur_opt else {
-            break;
-        };
-        if is_public_upload_blocked(&cur.provider_origin, &cur.model_revision) {
+pub(crate) fn check_public_eligibility_chain(db: &StudioDb, take: &crate::db::TakeRecord) -> Result<(), String> {
+    let mut pending = vec![take.clone()];
+    let mut checked = HashSet::new();
+    while let Some(cur) = pending.pop() {
+        if !checked.insert(cur.id.clone()) {
+            continue;
+        }
+        if cur.source_origin_kind == "imported"
+            || is_public_upload_blocked(&cur.provider_origin, &cur.model_revision)
+            || (cur.take_role == "mix" && cur.mix_sources.is_empty())
+        {
             return Err(
                 "Demo, DSP-synthesized, or private-only tracks cannot be submitted to the public Social Library."
                     .to_string(),
@@ -713,12 +718,84 @@ fn check_public_eligibility_chain(db: &StudioDb, take: &crate::db::TakeRecord) -
             }
             _ => {}
         }
-        cur_opt = match cur.parent_take_id.as_deref() {
-            Some(pid) => db.get_take(pid)?,
-            None => None,
-        };
+        // A mix is a graph, not a single parent chain. Recheck current provider
+        // rights as well as restrictions captured when each channel was rendered.
+        for source in &cur.mix_sources {
+            if !source.public_eligible || is_public_upload_blocked(&source.provider_origin, "") {
+                return Err("A mixer source is restricted to private use.".into());
+            }
+            let input = source.take_id.as_deref().ok_or("Missing mixer source.")?;
+            if !checked.contains(input) {
+                let t = db.get_take(input)?.ok_or("Missing mixer source.")?;
+                if t.session_id != cur.session_id || t.provider_origin != source.provider_origin {
+                    return Err("Mixer source provenance has changed.".into());
+                }
+                pending.push(t);
+            }
+        }
+        if let Some(pid) = cur.parent_take_id {
+            if !checked.contains(&pid) {
+                pending.push(db.get_take(&pid)?.ok_or("The original track is missing.")?);
+            }
+        }
     }
     Ok(())
+}
+
+struct UploadSession<'a> {
+    http: &'a reqwest::Client,
+    cloud_url: &'a str,
+    account_id: &'a str,
+    token: String,
+}
+
+impl UploadSession<'_> {
+    // Bind the entire operation to the exact bearer checked by /me. Token
+    // rotation must repeat that check before sending any data or consent.
+    async fn verify(&mut self, allow_refresh: bool) -> Result<(), String> {
+        let url = format!("{}/api/v1/desktop/me", self.cloud_url.trim_end_matches('/'));
+        let mut resp = self.http.get(&url).bearer_auth(&self.token).send().await.map_err(|e| e.to_string())?;
+        if allow_refresh && resp.status().as_u16() == 401 {
+            self.token = refresh_desktop_session(self.http, self.cloud_url).await?;
+            resp = self.http.get(&url).bearer_auth(&self.token).send().await.map_err(|e| e.to_string())?;
+        }
+        let me: Value = resp.error_for_status().map_err(|e| e.to_string())?
+            .json().await.map_err(|e| e.to_string())?;
+        if self.account_id.trim().is_empty() || me["user"]["id"].as_str() != Some(self.account_id) {
+            return Err("Upload account changed. Please confirm rights again in the Inspector.".into());
+        }
+        Ok(())
+    }
+
+    async fn fetch_track(&mut self, id: &str) -> Result<Value, String> {
+        let http = self.http;
+        let url = format!("{}/api/v1/desktop/library/my-tracks", self.cloud_url.trim_end_matches('/'));
+        self.send(|token| http.get(&url).query(&[("ids", id)]).bearer_auth(token)).await?
+            .error_for_status().map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())
+    }
+
+    async fn send(&mut self, build: impl Fn(&str) -> reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+        let resp = build(&self.token).send().await.map_err(|e| e.to_string())?;
+        if resp.status().as_u16() == 401 {
+            self.token = refresh_desktop_session(self.http, self.cloud_url).await?;
+            self.verify(false).await?;
+            return build(&self.token).send().await.map_err(|e| e.to_string());
+        }
+        Ok(resp)
+    }
+}
+
+fn upload_idempotency_key(account_id: &str, target: &str, visibility: &str, sha: &str) -> String {
+    let payload = json!([account_id, target, visibility, sha]).to_string();
+    format!("desk_{}", compute_bytes_sha256(payload.as_bytes()))
+}
+
+fn upload_stage_key(owner: Option<&str>, target: &str, visibility: &str, sha: &str) -> String {
+    let legacy = format!("{target}_{visibility}_{}", &sha[..16]);
+    match owner {
+        Some(account_id) => format!("{legacy}_{}", &compute_bytes_sha256(account_id.as_bytes())[..16]),
+        None => legacy,
+    }
 }
 
 pub async fn publish_to_library(
@@ -727,7 +804,18 @@ pub async fn publish_to_library(
     db: &Mutex<StudioDb>,
     params: PublishParams<'_>,
 ) -> Result<PublishResult, String> {
+    publish_with_token(http, cloud_url, db, params, get_valid_access_token(http, cloud_url)).await
+}
+
+async fn publish_with_token(
+    http: &reqwest::Client,
+    cloud_url: &str,
+    db: &Mutex<StudioDb>,
+    params: PublishParams<'_>,
+    token: impl std::future::Future<Output = Result<String, String>>,
+) -> Result<PublishResult, String> {
     let PublishParams {
+        account_id,
         media_dir,
         take_id,
         cut_id,
@@ -759,6 +847,10 @@ pub async fn publish_to_library(
         (t, c, ff, fp)
     };
 
+    if take.deleted_at.is_some() || cut.as_ref().is_some_and(|c| c.deleted_at.is_some()) {
+        return Err("Restore this item from trash before publishing.".into());
+    }
+    let _session_lease = db.lock().map_err(|_| "DB lock")?.active_session_lease(&take.session_id)?;
     let (source_path, duration_sec, parent_track_id, title_en, title_cs, orig_format) = match &cut {
         Some(c) => (
             c.file_path.clone(),
@@ -802,6 +894,9 @@ pub async fn publish_to_library(
         }
     }
 
+    let mut session = UploadSession { http, cloud_url, account_id, token: token.await? };
+    session.verify(true).await?;
+
     // Bonus: Compute peaksHex from original PCM/stored peaks rather than transcoded FLAC.
     let raw_peaks_hex = cut
         .as_ref()
@@ -831,12 +926,7 @@ pub async fn publish_to_library(
     };
 
     // R4: Persist transcoded master + Opus preview under deterministic staging dir so retries send identical checksums.
-    let stage_key = format!(
-        "{}_{}_{}",
-        cut_id.unwrap_or(take_id),
-        target_visibility,
-        &raw_source_sha[..16]
-    );
+    let stage_key = upload_stage_key(Some(account_id), cut_id.unwrap_or(take_id), target_visibility, &raw_source_sha);
     let staging_dir = media_dir.join("upload_staging").join(&stage_key);
     let staged_master = staging_dir.join("master.bin");
     let staged_preview = staging_dir.join("preview.ogg");
@@ -916,183 +1006,118 @@ pub async fn publish_to_library(
 
     let sha256 = compute_bytes_sha256(&bytes);
     let preview_sha = preview_bytes_opt.as_ref().map(|b| compute_bytes_sha256(b));
-    let idempotency_key = format!(
-        "desk_{}_{}_{}",
-        cut_id.unwrap_or(take_id),
-        target_visibility,
-        &sha256[..16]
-    );
+    let idempotency_key = upload_idempotency_key(account_id, cut_id.unwrap_or(take_id), target_visibility, &sha256);
     let now = Utc::now().to_rfc3339();
-    struct CompletedReplayInfo {
-        track_id: String,
-        stored_review: String,
-        stored_visibility: String,
-    }
-    let (queue_id, attempt_num, created_at, completed_replay) = {
+    // Claim a retry atomically across GUI instances. All outcome paths reuse
+    // this record, including its owner, source checksums and consent.
+    let item = {
         let guard = db.lock().map_err(|_| "DB lock error".to_string())?;
+        let tx = rusqlite::Transaction::new_unchecked(&guard.conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         let existing = guard.get_upload_queue_by_idempotency(&idempotency_key)?;
-        if let Some(ref ex) = existing {
-            if ex.status == "completed" {
-                if let Some(ref existing_tid) = ex.track_id {
-                    let stored_review = cut
-                        .as_ref()
-                        .and_then(|c| c.review_status.clone())
-                        .or_else(|| take.review_status.clone())
-                        .unwrap_or_else(|| {
-                            if ex.target_visibility == "social_library" {
-                                "pending_review".to_string()
-                            } else {
-                                "approved".to_string()
-                            }
-                        });
-                    let stored_visibility = cut
-                        .as_ref()
-                        .and_then(|c| c.published_visibility.clone())
-                        .or_else(|| take.published_visibility.clone())
-                        .unwrap_or_else(|| {
-                            if stored_review == "approved" {
-                                ex.target_visibility.clone()
-                            } else {
-                                "project_private".to_string()
-                            }
-                        });
-                    (
-                        ex.id.clone(),
-                        ex.attempts,
-                        ex.created_at.clone(),
-                        Some(CompletedReplayInfo {
-                            track_id: existing_tid.clone(),
-                            stored_review,
-                            stored_visibility,
-                        }),
-                    )
-                } else {
-                    let qid = ex.id.clone();
-                    let att = ex.attempts + 1;
-                    let cat = ex.created_at.clone();
-                    guard.upsert_upload_queue(&UploadQueueRecord {
-                        id: qid.clone(),
-                        take_id: take_id.to_string(),
-                        cut_id: cut_id.map(|s| s.to_string()),
-                        target_visibility: target_visibility.to_string(),
-                        idempotency_key: idempotency_key.clone(),
-                        status: "uploading".to_string(),
-                        error_message: None,
-                        upload_id: None,
-                        track_id: None,
-                        attempts: att,
-                        attest_ai_generated: Some(attestations.attest_ai_generated),
-                        attest_no_third_party_copyright: Some(attestations.attest_no_third_party_copyright),
-                        attest_license_grant: Some(attestations.attest_license_grant),
-                        source_sha256: Some(sha256.clone()),
-                        original_source_sha256: Some(raw_source_sha.clone()),
-                        created_at: cat.clone(),
-                        updated_at: now.clone(),
-                    })?;
-                    (qid, att, cat, None)
-                }
-            } else {
-                let qid = ex.id.clone();
-                let att = ex.attempts + 1;
-                let cat = ex.created_at.clone();
-                guard.upsert_upload_queue(&UploadQueueRecord {
-                    id: qid.clone(),
-                    take_id: take_id.to_string(),
-                    cut_id: cut_id.map(|s| s.to_string()),
-                    target_visibility: target_visibility.to_string(),
-                    idempotency_key: idempotency_key.clone(),
-                    status: "uploading".to_string(),
-                    error_message: None,
-                    upload_id: None,
-                    track_id: None,
-                    attempts: att,
-                    attest_ai_generated: Some(attestations.attest_ai_generated),
-                    attest_no_third_party_copyright: Some(attestations.attest_no_third_party_copyright),
-                    attest_license_grant: Some(attestations.attest_license_grant),
-                    source_sha256: Some(sha256.clone()),
-                    original_source_sha256: Some(raw_source_sha.clone()),
-                    created_at: cat.clone(),
-                    updated_at: now.clone(),
-                })?;
-                (qid, att, cat, None)
+        if let Some(retry_id) = retry_queue_id {
+            if existing.as_ref().map(|ex| ex.id.as_str()) != Some(retry_id) {
+                return Err("Upload changed. Please confirm rights again in the Inspector.".into());
             }
+        }
+        if let Some(ref ex) = existing {
+            if ex.account_id.as_deref() != Some(account_id) {
+                return Err("Upload owner changed. Please confirm rights again in the Inspector.".into());
+            }
+            if ex.status == "uploading" {
+                return Err("This upload is already running.".into());
+            }
+        }
+        let entry = if let Some(done) = existing.as_ref().filter(|ex| ex.status == "completed" && ex.track_id.is_some()) {
+            done.clone()
         } else {
-            let qid = retry_queue_id
-                .map(String::from)
-                .unwrap_or_else(|| format!("uq_{}", Uuid::new_v4()));
-            let att = 1;
-            let cat = now.clone();
-            guard.upsert_upload_queue(&UploadQueueRecord {
-                id: qid.clone(),
+            let item = UploadQueueRecord {
+                account_id: Some(account_id.to_string()),
+                id: existing.as_ref().map(|ex| ex.id.clone()).unwrap_or_else(|| format!("uq_{}", Uuid::new_v4())),
                 take_id: take_id.to_string(),
-                cut_id: cut_id.map(|s| s.to_string()),
+                cut_id: cut_id.map(String::from),
                 target_visibility: target_visibility.to_string(),
                 idempotency_key: idempotency_key.clone(),
                 status: "uploading".to_string(),
                 error_message: None,
                 upload_id: None,
                 track_id: None,
-                attempts: att,
+                attempts: existing.as_ref().map_or(1, |ex| ex.attempts + 1),
                 attest_ai_generated: Some(attestations.attest_ai_generated),
                 attest_no_third_party_copyright: Some(attestations.attest_no_third_party_copyright),
                 attest_license_grant: Some(attestations.attest_license_grant),
                 source_sha256: Some(sha256.clone()),
-                original_source_sha256: Some(raw_source_sha.clone()),
-                created_at: cat.clone(),
-                updated_at: now.clone(),
-            })?;
-            (qid, att, cat, None)
-        }
+                original_source_sha256: Some(raw_source_sha),
+                created_at: existing.map_or_else(|| now.clone(), |ex| ex.created_at),
+                updated_at: now,
+            };
+            guard.upsert_upload_queue(&item)?;
+            item
+        };
+        tx.commit().map_err(|e| e.to_string())?;
+        entry
     };
 
-    if let Some(info) = completed_replay {
+    if let Some(track_id) = item.track_id.as_deref() {
         let _ = fs::remove_dir_all(&staging_dir);
-        if let Ok(val) =
-            fetch_my_desktop_tracks_by_ids(http, cloud_url, std::slice::from_ref(&info.track_id)).await
-        {
-            if let Some((server_review, server_vis)) =
-                reconcile_completed_from_my_tracks_value(db, take_id, cut_id, &info.track_id, &val)
+        if let Ok(val) = session.fetch_track(track_id).await {
+            if let Some((review_status, visibility)) =
+                reconcile_completed_from_my_tracks_value(db, take_id, cut_id, track_id, &val)
             {
                 return Ok(PublishResult {
-                    track_id: info.track_id,
-                    review_status: server_review,
-                    visibility: server_vis,
-                    contributor_trust: Value::Null,
-                    status_verified: true,
+                    track_id: track_id.to_string(), review_status, visibility,
+                    contributor_trust: Value::Null, status_verified: true,
                 });
             }
         }
+        // The same local take can also have been published by another user.
+        // Never substitute that track's cached review for this owner's upload.
+        let (review, visibility) = match &cut {
+            Some(c) if c.published_track_id.as_deref() == Some(track_id) =>
+                (c.review_status.clone(), c.published_visibility.clone()),
+            None if take.published_track_id.as_deref() == Some(track_id) =>
+                (take.review_status.clone(), take.published_visibility.clone()),
+            _ => (None, None),
+        };
+        let review_status = review.unwrap_or_else(|| {
+            if target_visibility == "social_library" { "pending_review".into() } else { "approved".into() }
+        });
+        let visibility = visibility.unwrap_or_else(|| {
+            if review_status == "approved" { target_visibility.into() } else { "project_private".into() }
+        });
         return Ok(PublishResult {
-            track_id: info.track_id,
-            review_status: info.stored_review,
-            visibility: info.stored_visibility,
-            contributor_trust: Value::Null,
-            status_verified: false,
+            track_id: track_id.to_string(), review_status, visibility,
+            contributor_trust: Value::Null, status_verified: false,
         });
     }
 
-    let record_failure = |err_msg: &str, upload_id_opt: Option<String>| {
+    let record_failure = |err_msg: &str, upload_id: Option<String>| {
         if let Ok(guard) = db.lock() {
             let _ = guard.upsert_upload_queue(&UploadQueueRecord {
-                id: queue_id.clone(),
-                take_id: take_id.to_string(),
-                cut_id: cut_id.map(|s| s.to_string()),
-                target_visibility: target_visibility.to_string(),
-                idempotency_key: idempotency_key.clone(),
                 status: "failed".to_string(),
                 error_message: Some(err_msg.to_string()),
-                upload_id: upload_id_opt,
-                track_id: None,
-                attempts: attempt_num,
-                attest_ai_generated: Some(attestations.attest_ai_generated),
-                attest_no_third_party_copyright: Some(attestations.attest_no_third_party_copyright),
-                attest_license_grant: Some(attestations.attest_license_grant),
-                source_sha256: Some(sha256.clone()),
-                original_source_sha256: Some(raw_source_sha.clone()),
-                created_at: created_at.clone(),
+                upload_id,
                 updated_at: Utc::now().to_rfc3339(),
+                ..item.clone()
             });
         }
+    };
+    let record_success = |track: &str, review: &str, visibility: &str, upload_id: Option<String>| -> Result<(), String> {
+        let guard = db.lock().map_err(|_| "DB lock")?;
+        let tx = guard.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        if let Some(cid) = cut_id {
+            guard.mark_cut_published(cid, track, review, visibility)?;
+        } else {
+            guard.mark_take_published(take_id, track, review, visibility)?;
+        }
+        guard.upsert_upload_queue(&UploadQueueRecord {
+            status: "completed".to_string(),
+            track_id: Some(track.to_string()),
+            upload_id,
+            updated_at: Utc::now().to_rfc3339(),
+            ..item.clone()
+        })?;
+        tx.commit().map_err(|e| e.to_string())
     };
 
     let base = cloud_url.trim_end_matches('/');
@@ -1123,7 +1148,7 @@ pub async fn publish_to_library(
         "attestLicenseGrant": attestations.attest_license_grant,
     });
 
-    let init_resp = match authed_send(http, cloud_url, |token| {
+    let init_resp = match session.send(|token| {
         http.post(format!("{base}/api/v1/desktop/uploads/init"))
             .bearer_auth(token)
             .header("Idempotency-Key", &idempotency_key)
@@ -1148,32 +1173,7 @@ pub async fn publish_to_library(
                     if let Some(tid) = v["trackId"].as_str().filter(|s| !s.is_empty()) {
                         let rev_status = v["reviewStatus"].as_str().unwrap_or("approved").to_string();
                         let vis = v["visibility"].as_str().unwrap_or(target_visibility).to_string();
-                        if let Ok(guard) = db.lock() {
-                            if let Some(cid) = cut_id {
-                                let _ = guard.mark_cut_published(cid, tid, &rev_status, &vis);
-                            } else {
-                                let _ = guard.mark_take_published(take_id, tid, &rev_status, &vis);
-                            }
-                            let _ = guard.upsert_upload_queue(&UploadQueueRecord {
-                                id: queue_id,
-                                take_id: take_id.to_string(),
-                                cut_id: cut_id.map(|s| s.to_string()),
-                                target_visibility: target_visibility.to_string(),
-                                idempotency_key,
-                                status: "completed".to_string(),
-                                error_message: None,
-                                upload_id: None,
-                                track_id: Some(tid.to_string()),
-                                attempts: attempt_num,
-                                attest_ai_generated: Some(attestations.attest_ai_generated),
-                                attest_no_third_party_copyright: Some(attestations.attest_no_third_party_copyright),
-                                attest_license_grant: Some(attestations.attest_license_grant),
-                                source_sha256: Some(sha256),
-                                original_source_sha256: Some(raw_source_sha),
-                                created_at,
-                                updated_at: Utc::now().to_rfc3339(),
-                            });
-                        }
+                        record_success(tid, &rev_status, &vis, None)?;
                         let _ = fs::remove_dir_all(&staging_dir);
                         return Ok(PublishResult {
                             track_id: tid.to_string(),
@@ -1224,32 +1224,7 @@ pub async fn publish_to_library(
                 "project_private"
             })
             .to_string();
-        if let Ok(guard) = db.lock() {
-            if let Some(cid) = cut_id {
-                let _ = guard.mark_cut_published(cid, &track_id, &review_status, &visibility);
-            } else {
-                let _ = guard.mark_take_published(take_id, &track_id, &review_status, &visibility);
-            }
-            let _ = guard.upsert_upload_queue(&UploadQueueRecord {
-                id: queue_id,
-                take_id: take_id.to_string(),
-                cut_id: cut_id.map(|s| s.to_string()),
-                target_visibility: target_visibility.to_string(),
-                idempotency_key,
-                status: "completed".to_string(),
-                error_message: None,
-                upload_id: None,
-                track_id: Some(track_id.clone()),
-                attempts: attempt_num,
-                attest_ai_generated: Some(attestations.attest_ai_generated),
-                attest_no_third_party_copyright: Some(attestations.attest_no_third_party_copyright),
-                attest_license_grant: Some(attestations.attest_license_grant),
-                source_sha256: Some(sha256),
-                original_source_sha256: Some(raw_source_sha),
-                created_at,
-                updated_at: Utc::now().to_rfc3339(),
-            });
-        }
+        record_success(&track_id, &review_status, &visibility, None)?;
         let _ = fs::remove_dir_all(&staging_dir);
         return Ok(PublishResult {
             track_id,
@@ -1269,7 +1244,7 @@ pub async fn publish_to_library(
     };
     let mime = if audio_format == "flac" { "audio/flac" } else { "audio/wav" };
 
-    let bin_resp = match authed_send(http, cloud_url, |token| {
+    let bin_resp = match session.send(|token| {
         http.put(format!("{base}{master_url}"))
             .bearer_auth(token)
             .header("Content-Type", mime)
@@ -1292,7 +1267,7 @@ pub async fn publish_to_library(
     }
 
     if let (Some(preview_bytes), Some(preview_url)) = (preview_bytes_opt, init_data["previewUploadUrl"].as_str()) {
-        let p_resp = match authed_send(http, cloud_url, |token| {
+        let p_resp = match session.send(|token| {
             http.put(format!("{base}{preview_url}"))
                 .bearer_auth(token)
                 .header("Content-Type", "audio/ogg")
@@ -1315,7 +1290,7 @@ pub async fn publish_to_library(
         }
     }
 
-    let commit_resp = match authed_send(http, cloud_url, |token| {
+    let commit_resp = match session.send(|token| {
         http.post(format!("{base}/api/v1/desktop/uploads/{upload_id}/commit"))
             .bearer_auth(token)
     })
@@ -1346,32 +1321,7 @@ pub async fn publish_to_library(
     let review_status = commit_data["review_status"].as_str().unwrap_or("approved").to_string();
     let visibility = commit_data["track"]["visibility"].as_str().unwrap_or(target_visibility).to_string();
 
-    if let Ok(guard) = db.lock() {
-        if let Some(cid) = cut_id {
-            let _ = guard.mark_cut_published(cid, &track_id, &review_status, &visibility);
-        } else {
-            let _ = guard.mark_take_published(take_id, &track_id, &review_status, &visibility);
-        }
-        let _ = guard.upsert_upload_queue(&UploadQueueRecord {
-            id: queue_id,
-            take_id: take_id.to_string(),
-            cut_id: cut_id.map(|s| s.to_string()),
-            target_visibility: target_visibility.to_string(),
-            idempotency_key,
-            status: "completed".to_string(),
-            error_message: None,
-            upload_id: Some(upload_id),
-            track_id: Some(track_id.clone()),
-            attempts: attempt_num,
-            attest_ai_generated: Some(attestations.attest_ai_generated),
-            attest_no_third_party_copyright: Some(attestations.attest_no_third_party_copyright),
-            attest_license_grant: Some(attestations.attest_license_grant),
-            source_sha256: Some(sha256),
-            original_source_sha256: Some(raw_source_sha),
-            created_at,
-            updated_at: Utc::now().to_rfc3339(),
-        });
-    }
+    record_success(&track_id, &review_status, &visibility, Some(upload_id))?;
     let _ = fs::remove_dir_all(&staging_dir);
 
     Ok(PublishResult {
@@ -1420,7 +1370,7 @@ pub fn prune_orphaned_upload_staging(media_dir: &Path, db: &StudioDb) {
         }
         let target = q.cut_id.as_deref().unwrap_or(&q.take_id);
         if let Some(orig_sha) = q.original_source_sha256.as_deref().filter(|s| s.len() >= 16) {
-            active_exact.insert(format!("{}_{}_{}", target, q.target_visibility, &orig_sha[..16]));
+            active_exact.insert(upload_stage_key(q.account_id.as_deref(), target, &q.target_visibility, orig_sha));
         } else {
             active_prefixes.push(format!("{}_{}_", target, q.target_visibility));
         }
@@ -1702,6 +1652,7 @@ mod tests {
                 color_label: None,
                 revision_of_track_id: None,
                 original_file_path: None,
+                mix_sources: vec![],
                 source_origin_kind: "generated".to_string(),
                 created_at: now.clone(),
                 updated_at: now.clone(),
@@ -1764,6 +1715,7 @@ mod tests {
             "http://127.0.0.1:9",
             &db,
             PublishParams {
+                account_id: "account-a",
                 media_dir: &dir,
                 take_id: "take_b",
                 cut_id: Some("cut_a"),
@@ -1782,6 +1734,7 @@ mod tests {
             "http://127.0.0.1:9",
             &db,
             PublishParams {
+                account_id: "account-a",
                 media_dir: &dir,
                 take_id: "take_a",
                 cut_id: Some("cut_a"),
@@ -1800,6 +1753,7 @@ mod tests {
             "http://127.0.0.1:9",
             &db,
             PublishParams {
+                account_id: "account-a",
                 media_dir: &dir,
                 take_id: "take_legacy_priv",
                 cut_id: None,
@@ -1891,6 +1845,7 @@ mod tests {
                 color_label: None,
                 revision_of_track_id: None,
                 original_file_path: None,
+                mix_sources: vec![],
                 source_origin_kind: "generated".to_string(),
                 created_at: now.clone(),
                 updated_at: now.clone(),
@@ -1935,6 +1890,7 @@ mod tests {
                 "http://127.0.0.1:9",
                 &db,
                 PublishParams {
+                    account_id: "account-a",
                     media_dir: &dir,
                     take_id: "take_t",
                     cut_id: Some("cut_t"),
@@ -2026,11 +1982,13 @@ mod tests {
             color_label: None,
             revision_of_track_id: None,
             original_file_path: None,
+            mix_sources: vec![],
             source_origin_kind: "generated".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
         }).unwrap();
         db.upsert_upload_queue(&UploadQueueRecord {
+            account_id: None,
             id: "uq_keep".to_string(),
             take_id: "take_keep".to_string(),
             cut_id: None,
@@ -2057,12 +2015,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn completed_replay_returns_true_pending_review_status() {
+    fn pending_upload_fixture() -> (std::path::PathBuf, Mutex<StudioDb>, String) {
         let dir = std::env::temp_dir().join(format!("ls_sync_replay_{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let db = Mutex::new(StudioDb::open_in_memory().unwrap());
-        let http = reqwest::Client::new();
         let now = Utc::now().to_rfc3339();
 
         let raw_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt pending-review-track";
@@ -2071,19 +2027,23 @@ mod tests {
         let sha = compute_file_sha256(&wav_file).unwrap();
 
         // Pre-populate deterministic staging dir so FFmpeg transcoding is bypassed in unit test
-        let staging_dir = dir
-            .join("upload_staging")
-            .join(format!("take_p_social_library_{}", &sha[..16]));
-        fs::create_dir_all(&staging_dir).unwrap();
-        fs::write(staging_dir.join("master.bin"), raw_bytes).unwrap();
         let meta = StagedUploadMeta {
             original_source_sha256: sha.clone(),
             audio_format: "wav".to_string(),
             has_preview: false,
         };
-        fs::write(staging_dir.join("meta.json"), serde_json::to_string(&meta).unwrap()).unwrap();
+        for (account, visibility) in [
+            ("account-a", "social_library"),
+            ("account-a", "project_private"),
+            ("account-b", "project_private"),
+        ] {
+            let stage = dir.join("upload_staging").join(upload_stage_key(Some(account), "take_p", visibility, &sha));
+            fs::create_dir_all(&stage).unwrap();
+            fs::write(stage.join("master.bin"), raw_bytes).unwrap();
+            fs::write(stage.join("meta.json"), serde_json::to_string(&meta).unwrap()).unwrap();
+        }
 
-        let idem = format!("desk_take_p_social_library_{}", &sha[..16]);
+        let idem = upload_idempotency_key("account-a", "take_p", "social_library", &sha);
         {
             let guard = db.lock().unwrap();
             let sess = guard.create_session("S", "", Some("prov_local_acestep")).unwrap();
@@ -2137,11 +2097,13 @@ mod tests {
                 color_label: None,
                 revision_of_track_id: None,
                 original_file_path: None,
+                mix_sources: vec![],
                 source_origin_kind: "generated".to_string(),
                 created_at: now.clone(),
                 updated_at: now.clone(),
             }).unwrap();
             guard.upsert_upload_queue(&UploadQueueRecord {
+                account_id: Some("account-a".into()),
                 id: "uq_p".to_string(),
                 take_id: "take_p".to_string(),
                 cut_id: None,
@@ -2156,17 +2118,98 @@ mod tests {
                 attest_no_third_party_copyright: Some(true),
                 attest_license_grant: Some(true),
                 source_sha256: Some(sha.clone()),
-                original_source_sha256: Some(sha),
+                original_source_sha256: Some(sha.clone()),
                 created_at: now.clone(),
                 updated_at: now,
             }).unwrap();
         }
+        (dir, db, sha)
+    }
 
-        let res = publish_to_library(
-            &http,
-            "http://127.0.0.1:9",
+    // Only the two test tokens are accepted. No OS credentials are read.
+    async fn upload_test_server() -> (String, tokio::task::JoinHandle<()>, Arc<StdMutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let log = calls.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let mut bytes = vec![];
+                while !bytes.windows(4).any(|s| s == b"\r\n\r\n") {
+                    if client.read_buf(&mut bytes).await.unwrap() == 0 { return; }
+                }
+                let req = String::from_utf8_lossy(&bytes).to_lowercase();
+                let account = if req.contains("authorization: bearer test-a\r\n") {
+                    "account-a"
+                } else {
+                    assert!(req.contains("authorization: bearer test-b\r\n"));
+                    "account-b"
+                };
+                let (status, body) = if req.starts_with("get /api/v1/desktop/me ") {
+                    ("200 OK", json!({"user": {"id": account}}).to_string())
+                } else {
+                    if req.starts_with("post ") {
+                        assert!(req.starts_with("post /api/v1/desktop/uploads/init "));
+                        log.lock().unwrap().push(req);
+                    }
+                    ("503 Service Unavailable", "{}".into())
+                };
+                let response = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                client.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (url, server, calls)
+    }
+
+    #[tokio::test]
+    async fn retry_rejects_another_account_before_post_and_fresh_consent_uses_new_key() {
+        let (dir, db, sha) = pending_upload_fixture();
+        let (url, server, calls) = upload_test_server().await;
+        let http = reqwest::Client::new();
+        let att = PublishAttestations {
+            attest_ai_generated: true, attest_no_third_party_copyright: true, attest_license_grant: false,
+        };
+        let params = |account_id, retry_queue_id| PublishParams {
+            media_dir: &dir, account_id, take_id: "take_p", cut_id: None, target_visibility: "project_private",
+            attestations: &att, expected_source_sha256: Some(&sha), retry_queue_id,
+        };
+        let err = publish_with_token(&http, &url, &db, params("account-a", None), async { Ok("test-a".into()) })
+            .await.unwrap_err();
+        assert!(err.contains("Upload init rejected"), "{err}");
+        let key_a = upload_idempotency_key("account-a", "take_p", "project_private", &sha);
+        let item = db.lock().unwrap().get_upload_queue_by_idempotency(&key_a).unwrap().unwrap();
+        assert_eq!(item.account_id.as_deref(), Some("account-a"));
+        let err = publish_with_token(&http, &url, &db, params("account-a", Some(&item.id)), async { Ok("test-b".into()) })
+            .await.unwrap_err();
+        assert!(err.contains("account changed"), "{err}");
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let err = publish_with_token(&http, &url, &db, params("account-b", None), async { Ok("test-b".into()) })
+            .await.unwrap_err();
+        assert!(err.contains("Upload init rejected"), "{err}");
+        let key_b = upload_idempotency_key("account-b", "take_p", "project_private", &sha);
+        assert_ne!(key_a, key_b);
+        let log = calls.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains(&key_a) && log[1].contains(&key_b));
+        let mut reassigned = item;
+        reassigned.account_id = Some("account-b".into());
+        assert!(db.lock().unwrap().upsert_upload_queue(&reassigned).is_err());
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn completed_replay_returns_true_pending_review_status() {
+        let (dir, db, sha) = pending_upload_fixture();
+        let staging_dir = dir.join("upload_staging").join(upload_stage_key(Some("account-a"), "take_p", "social_library", &sha));
+        let (url, server, calls) = upload_test_server().await;
+        let res = publish_with_token(
+            &reqwest::Client::new(),
+            &url,
             &db,
             PublishParams {
+                account_id: "account-a",
                 media_dir: &dir,
                 take_id: "take_p",
                 cut_id: None,
@@ -2179,9 +2222,12 @@ mod tests {
                 expected_source_sha256: None,
                 retry_queue_id: None,
             },
+            async { Ok("test-a".into()) },
         )
         .await
         .unwrap();
+        server.abort();
+        assert!(calls.lock().unwrap().is_empty());
         assert_eq!(res.track_id, "trk_pending_1");
         assert_eq!(res.review_status, "pending_review");
         assert_eq!(res.visibility, "project_private");
@@ -2251,6 +2297,7 @@ mod tests {
                 color_label: None,
                 revision_of_track_id: None,
                 original_file_path: None,
+                mix_sources: vec![],
                 source_origin_kind: "generated".to_string(),
                 created_at: now.clone(),
                 updated_at: now.clone(),

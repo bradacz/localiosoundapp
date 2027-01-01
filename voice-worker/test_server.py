@@ -1,12 +1,35 @@
 import base64
 import os
 import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 os.environ["VOICE_DRY_RUN"] = "1"
 import server  # noqa: E402
 
 
 class VoiceWorkerTests(unittest.TestCase):
+    def test_conditioning_applies_both_embeddings_and_restores_model(self) -> None:
+        model = MagicMock()
+        original = model.conds
+        template = MagicMock()
+        template.numel.return_value = 2
+        conds = SimpleNamespace(t3=SimpleNamespace(speaker_emb=template), gen={"embedding": template})
+        model.prepare_conditionals.side_effect = lambda *a, **k: setattr(model, "conds", conds)
+        adapter = {"schema_version": 1, "multilingual": False,
+                   "speaker_embedding": [1.0, 0.3], "generator_embedding": [0.2, -1.0]}
+        server._generate_conditioned(model, "test", {"audio_prompt_path": "ref.wav", "exaggeration": 0.5},
+                                     adapter, False)
+        model.generate.assert_called_once_with("test", exaggeration=0.5)
+        self.assertEqual([c.args[0] for c in template.new_tensor.call_args_list],
+                         [adapter["speaker_embedding"], adapter["generator_embedding"]])
+        self.assertIs(model.conds, original)
+        for invalid in [[], [1], [1, float("inf")], ["a", "b"]]:
+            with self.assertRaises(ValueError):
+                server._speaker_tensor(invalid, template)
+        with self.assertRaises(ValueError):
+            server.synthesize_tts({"text": "test", "speaker_adapter": adapter})
+
     def test_dry_run_tts_produces_valid_pcm_wav(self) -> None:
         wav = server.synthesize_tts({"text": "Welcome to LocalioSound Studio.", "voice_id": "af_bella", "speed": 1.0})
         self.assertGreater(len(wav), 44)

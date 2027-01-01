@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { desktopApi, mediaUrlFromPath } from '../lib/ipc';
 import { voiceApi } from '../lib/voiceApi';
+import { useSpeechProjectSetup } from './SpeechProjectSetup';
 import type { PreparedVoiceSample, SpeechProjectDetail, SpeechSegmentRecord, VoiceProfileRecord } from '../types';
 import type { Lang } from '../i18n/strings';
 
@@ -22,7 +23,7 @@ interface VideoDubbingViewProps {
   profiles: VoiceProfileRecord[];
   activeEngineId: string | null;
   inspectorOpen: boolean;
-  onCreateDubProject: (title: string, videoPath: string) => Promise<SpeechProjectDetail | null>;
+  onCreateDubProject: (title: string, videoPath: string, source: string, target: string) => Promise<SpeechProjectDetail | null>;
   onRefreshProject: (projectId?: string) => Promise<void>;
   onRefreshProfiles: () => Promise<void>;
   onPlayAudioUrl: (url: string, label: string) => void;
@@ -49,6 +50,7 @@ export const VideoDubbingView: React.FC<VideoDubbingViewProps> = ({
   onToast,
 }) => {
   const cs = lang === 'cs';
+  const setup = useSpeechProjectSetup(cs, projectDetail);
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [listenMode, setListenMode] = useState<'original' | 'dub' | 'mix'>('mix');
   const [selectedCueId, setSelectedCueId] = useState<string | null>(null);
@@ -69,6 +71,11 @@ export const VideoDubbingView: React.FC<VideoDubbingViewProps> = ({
 
   const project = projectDetail?.project ?? null;
   const cues = projectDetail?.segments ?? [];
+
+  useEffect(() => {
+    setPreviewAudioUrl(null);
+    setPreviewModeRendered(null);
+  }, [project?.id, project?.updated_at, dubGainDb, meDuckDb]);
 
   useEffect(() => {
     if (!project) {
@@ -122,7 +129,7 @@ export const VideoDubbingView: React.FC<VideoDubbingViewProps> = ({
       const picked = await desktopApi.pickLocalVideo();
       if (!picked) return;
       const stem = picked.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, '') || 'Video Dub';
-      const created = await onCreateDubProject(stem, picked);
+      const created = await onCreateDubProject(stem, picked, setup.source, setup.target);
       if (created) {
         onToast(cs ? 'Video připojeno — pokračujte Krokem 1 (Oddělit M&E).' : 'Video attached — run Step 1 to separate M&E.');
       }
@@ -130,6 +137,10 @@ export const VideoDubbingView: React.FC<VideoDubbingViewProps> = ({
       onToast(e instanceof Error ? e.message : String(e));
     }
   };
+
+  const separationWarning = cs
+    ? 'Hlas se nepodařilo oddělit. Přepis použije původní zvuk a v podkresu může zůstat dialog.'
+    : 'Vocals could not be isolated. Transcription uses the original mix and dialogue may remain in the background.';
 
   const handlePrepareMe = async () => {
     if (!project?.source_video_path) return;
@@ -139,7 +150,7 @@ export const VideoDubbingView: React.FC<VideoDubbingViewProps> = ({
       await onRefreshProject();
       setStep(2);
       onToast(
-        cs
+        !res.vocals_isolated ? separationWarning : cs
           ? `Audio odděleno (${res.engine} · ${res.duration_sec}s) — původní hudba a ruchy zachovány.`
           : `M&E separated (${res.engine} · ${res.duration_sec}s) — background music & effects preserved.`,
       );
@@ -151,10 +162,10 @@ export const VideoDubbingView: React.FC<VideoDubbingViewProps> = ({
   };
 
   const handleTranscribe = async () => {
-    if (!project) return;
+    if (!project || !(await setup.confirmReplacement())) return;
     setBusyAction('transcribe');
     try {
-      const detail = await voiceApi.transcribeVideoDub(project.id);
+      const detail = await voiceApi.transcribeVideoDub(project.id, null, setup.replaceVersion);
       await onRefreshProject();
       setStep(3);
       onToast(
@@ -190,6 +201,7 @@ export const VideoDubbingView: React.FC<VideoDubbingViewProps> = ({
     setBusyAction(cue.id);
     try {
       await voiceApi.fitDubCueIsochronyLlm(cue.id);
+      await onRefreshProject();
       await voiceApi.generateSegment(cue.id, activeEngineId);
       await onRefreshProject();
       onToast(cs ? 'Replika zkrácena přes LLM a znovu vygenerována.' : 'Cue shortened with AI and regenerated.');
@@ -305,14 +317,15 @@ export const VideoDubbingView: React.FC<VideoDubbingViewProps> = ({
           </div>
           <div>
             <h2 className="text-[17px] font-semibold text-white font-display">
-              {cs ? 'Video Dubbing Studio (EN-first)' : 'Video Dubbing Studio (EN-first)'}
+              Video Dubbing Studio
             </h2>
             <p className="text-[12.5px] text-[#9AA3B2] mt-1 leading-relaxed">
               {cs
-                ? 'Původní hudba a ruchy zůstanou zachované díky separaci M&E. Video se zpracovává 100 % lokálně na vašem počítači.'
-                : 'Original music & sound effects stay intact via M&E separation. Video stays 100% local on your machine.'}
+                ? 'Vyberte jazyk dialogu ve videu a jazyk dabingu. Oddělení hlasu od hudby a ruchů vyžaduje Demucs.'
+                : 'Choose the dialogue and dubbing languages. Separating speech from music and effects requires Demucs.'}
             </p>
           </div>
+          {setup.languageFields}
           <button
             type="button"
             onClick={handlePickVideo}
@@ -330,7 +343,11 @@ export const VideoDubbingView: React.FC<VideoDubbingViewProps> = ({
 
   return (
     <div className="flex-1 flex min-h-0 overflow-hidden bg-[#090A0D]">
+      {setup.replacementDialog}
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
+        {project.source_vocals_path?.endsWith('source_audio_48k.wav') && (
+          <p role="status" className="text-amber-300 text-xs px-5 py-2">{separationWarning}</p>
+        )}
         {/* 4-Step Guided Stepper */}
         <div className="shrink-0 px-5 py-2.5 border-b border-white/[0.06] flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-1.5 flex-wrap">
@@ -444,7 +461,7 @@ export const VideoDubbingView: React.FC<VideoDubbingViewProps> = ({
                     {previewAudioUrl && <audio ref={dubAudioRef} src={previewAudioUrl} className="hidden" />}
                   </>
                 ) : (
-                  <span className="text-[12px] text-[#687283]">{project.title}</span>
+                  <span className="text-[12px] text-[#687283]">{project.title} · {project.source_language.toUpperCase()} → {project.target_language.toUpperCase()}</span>
                 )}
               </div>
 

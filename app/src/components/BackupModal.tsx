@@ -13,34 +13,57 @@ interface BackupModalProps {
 }
 
 function fmtMb(bytes: number): string {
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return bytes < 1024 * 1024 ? `${bytes} B` : `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
-export const BackupModal: React.FC<BackupModalProps> = ({
+function backupError(error: unknown, cs: boolean): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (message.includes('BACKUP_PREVIEW_CHANGED')) {
+    return cs
+      ? 'Obsah zálohy se změnil. Před exportem znovu zkontrolujte náhled.'
+      : 'The backup contents changed. Refresh and review the preview before exporting.';
+  }
+  const file = message.match(/BACKUP_FILE_TOO_LARGE: (.+) exceeds 2 GiB/);
+  if (file) return cs
+    ? `Soubor ${file[1]} překračuje limit 2 GiB na jeden soubor v záloze.`
+    : `${file[1]} exceeds the 2 GiB limit per file in a backup.`;
+  return message;
+}
+
+// Never carry consent to include other projects over to another backup dialog.
+export const BackupModal: React.FC<BackupModalProps> = (props) =>
+  props.open ? <BackupContent key={props.session?.id} {...props} /> : null;
+
+const BackupContent: React.FC<BackupModalProps> = ({
   lang,
-  open,
   session,
   onClose,
   onRestored,
 }) => {
   const cs = lang === 'cs';
   const [includeVideo, setIncludeVideo] = useState(false);
+  const [includeVoiceStudio, setIncludeVoiceStudio] = useState(false);
+  const [revision, setRevision] = useState(0);
   const [preview, setPreview] = useState<BackupPreview | null>(null);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<BackupExportResult | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open || !session) return;
+    if (!session) return;
+    let active = true;
+    setPreview(null);
     setResult(null);
     setError(null);
     void desktopApi
-      .previewProjectBackup(session.id, includeVideo)
-      .then(setPreview)
-      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
-  }, [open, session?.id, includeVideo]);
+      .previewProjectBackup(session.id, includeVideo, includeVoiceStudio)
+      .then((data) => { if (active) setPreview(data); })
+      .catch((e) => { if (active) setError(backupError(e, cs)); });
+    return () => { active = false; };
+  }, [session?.id, includeVideo, includeVoiceStudio, revision, cs]);
 
-  if (!open) return null;
+  const ready = preview && preview.include_video === includeVideo &&
+    preview.include_voice_studio === includeVoiceStudio && !preview.missing_files?.length;
 
   return (
     <div
@@ -58,7 +81,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
             onClose();
           }
         }}
-        className="w-full max-w-[520px] bg-[#111318] border border-white/[0.14] rounded-2xl shadow-2xl overflow-hidden"
+        className="w-full max-w-[520px] max-h-[92vh] bg-[#111318] border border-white/[0.14] rounded-2xl shadow-2xl overflow-y-auto"
       >
         <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -83,6 +106,23 @@ export const BackupModal: React.FC<BackupModalProps> = ({
               <div className="text-[13px] font-semibold text-white">
                 {cs ? `Zálohovat: ${session.title}` : `Back up: ${session.title}`}
               </div>
+              <label className="flex items-start gap-2 text-[#C4CBD6] cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={busy}
+                  checked={includeVoiceStudio}
+                  onChange={(e) => setIncludeVoiceStudio(e.target.checked)}
+                  className="mt-0.5 accent-[#FF5A36]"
+                />
+                <span>
+                  {cs ? 'Přidat celé hlasové studio' : 'Also include the entire Voice Studio'}
+                  <span className="block text-[11px] text-[#9AA3B2]">
+                    {cs
+                      ? 'Zahrne soukromé hlasové vzorky, texty, nahrávky včetně historie, videa a pravidla výslovnosti ze všech aktivních hlasových projektů. Archiv není šifrovaný.'
+                      : 'Includes private voice samples, texts, recordings and history, videos and pronunciation rules from all active speech projects. The archive is unencrypted.'}
+                  </span>
+                </span>
+              </label>
               {preview && (
                 <div className="p-3 rounded-lg bg-[#090A0D] border border-white/[0.07] space-y-1.5 font-mono text-[11.5px] text-[#9AA3B2]">
                   <div>
@@ -103,10 +143,39 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                       <b className="text-white">{preview.has_video_timeline ? 'yes' : 'no'}</b>
                     </div>
                   )}
-                  <div className="text-[10.5px] text-[#687283]">
+                  {preview.excluded_reference_count > 0 && (
+                    <div className="text-amber-200">
+                      {cs
+                        ? `Vynechané odkazy v mixéru nebo na časové ose mimo rozsah projektu (${preview.excluded_reference_count}).`
+                        : `Mixer or timeline references outside project scope omitted (${preview.excluded_reference_count}).`}
+                    </div>
+                  )}
+                  {preview.include_voice_studio ? (
+                    <div className="text-amber-200 break-words">
+                      <div>{cs ? 'Vlastní hlasy' : 'Custom voices'} ({preview.voice_profiles.length}) · {preview.voice_profiles.join(', ')}</div>
+                      <div>{cs ? 'Hlasové projekty' : 'Speech projects'} ({preview.speech_projects.length}) · {preview.speech_projects.join(', ')}</div>
+                      <div>{preview.speech_segment_count} {cs ? 'replik' : 'segments'} · {preview.pronunciation_rule_count} {cs ? 'pravidel výslovnosti' : 'pronunciation rules'}</div>
+                    </div>
+                  ) : (
+                    <div>{cs ? 'Samostatné hlasové projekty a vlastní hlasy nejsou zahrnuty.' : 'Separate speech projects and custom voices are excluded.'}</div>
+                  )}
+                  <details>
+                    <summary className="cursor-pointer text-[#C4CBD6]">
+                      {cs ? 'Soubory v archivu' : 'Archive contents'} ({preview.files.length}) · {preview.estimated_bytes.toLocaleString()} B
+                    </summary>
+                    <ul className="max-h-28 overflow-y-auto break-all">
+                      {preview.files.map((file) => (
+                        <li key={file.archive_path}>
+                          {file.source_name && <span className="text-[#C4CBD6]">{file.source_name} → </span>}
+                          {file.archive_path} · {fmtMb(file.bytes)}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                  <div className="text-[10.5px] text-[#9AA3B2]">
                     {cs
-                      ? 'Vyloučeno z bezpečnostních důvodů: API klíče, tokeny, e-mail, lokální URL adresy a aktivní úlohy fronty.'
-                      : 'Excluded for security: API keys, tokens, email, local URLs, and active queue jobs.'}
+                      ? 'Vynecháváme API klíče, tokeny, e-mail účtu, lokální adresy služeb, aktivní úlohy, trénovací data a adaptéry LoRA. Limit je 2 GiB na soubor.'
+                      : 'Excludes API keys, tokens, account email, local service URLs, active jobs, training data and LoRA adapters. Limit of 2 GiB per file.'}
                   </div>
                 </div>
               )}
@@ -124,10 +193,11 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                 </div>
               )}
 
-              {preview?.has_video && (
+              {session.pinned_video_path && (
                 <label className="flex items-center gap-2 text-[#C4CBD6] cursor-pointer">
                   <input
                     type="checkbox"
+                    disabled={busy}
                     checked={includeVideo}
                     onChange={(e) => setIncludeVideo(e.target.checked)}
                     className="accent-[#FF5A36]"
@@ -138,15 +208,21 @@ export const BackupModal: React.FC<BackupModalProps> = ({
 
               <button
                 type="button"
-                disabled={busy || Boolean(preview?.missing_files?.length)}
+                disabled={busy || !ready}
                 onClick={async () => {
+                  if (!ready || !preview) return;
                   setBusy(true);
+                  setResult(null);
                   setError(null);
                   try {
-                    const out = await desktopApi.exportProjectBackup(session.id, includeVideo);
+                    const out = await desktopApi.exportProjectBackup(
+                      session.id, includeVideo, null, includeVoiceStudio, preview.preview_id,
+                    );
                     setResult(out);
                   } catch (e) {
-                    setError(e instanceof Error ? e.message : String(e));
+                    const message = e instanceof Error ? e.message : String(e);
+                    if (message.includes('BACKUP_PREVIEW_CHANGED')) setPreview(null);
+                    setError(backupError(message, cs));
                   } finally {
                     setBusy(false);
                   }
@@ -157,6 +233,8 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                   ? cs
                     ? 'Vytvářím zálohu…'
                     : 'Creating backup…'
+                  : includeVoiceStudio
+                    ? cs ? 'Zálohovat projekt i hlasové studio (.tar)' : 'Export project and Voice Studio (.tar)'
                   : cs
                     ? 'Zálohovat projekt do Stažených (.tar)'
                     : 'Export backup to Downloads (.tar)'}
@@ -187,8 +265,8 @@ export const BackupModal: React.FC<BackupModalProps> = ({
             </div>
             <p className="text-[11.5px] text-[#9AA3B2]">
               {cs
-                ? 'Archiv se před zařazením ověří (SHA-256) a obnoví jako nový projekt bez aktivace placených úloh nebo publikací.'
-                : 'The archive is verified (SHA-256) before restoring as a new project without activating paid jobs or uploads.'}
+                ? 'Ověříme soubory (SHA-256) a vytvoříme nový projekt bez spouštění úloh nebo publikací. Pokud archiv obsahuje i hlasové studio, obnoví se také jeho hlasy, projekty a pravidla výslovnosti.'
+                : 'Files are verified (SHA-256) before creating a new project without starting jobs or uploads. Archives that include Voice Studio also restore its voices, projects and pronunciation rules.'}
             </p>
             <button
               type="button"
@@ -203,7 +281,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                   await onRestored(restored);
                   onClose();
                 } catch (e) {
-                  setError(e instanceof Error ? e.message : String(e));
+                  setError(backupError(e, cs));
                 } finally {
                   setBusy(false);
                 }
@@ -218,6 +296,12 @@ export const BackupModal: React.FC<BackupModalProps> = ({
           {error && (
             <div className="p-2.5 rounded-lg bg-rose-500/12 border border-rose-500/30 text-[11.5px] text-rose-300">
               {error}
+              {session && (
+                <button type="button" className="block mt-2 underline" disabled={busy}
+                  onClick={() => setRevision((n) => n + 1)}>
+                  {cs ? 'Aktualizovat náhled' : 'Refresh preview'}
+                </button>
+              )}
             </div>
           )}
         </div>

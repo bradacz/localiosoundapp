@@ -2,8 +2,8 @@
 
 # LocalioSound Studio
 
-**Local-first, open-source AI music, voice, audiobook & video-dubbing studio for macOS, Windows & Linux — with a built-in native MCP server (`24` tools) and local CLI Agent Co-pilot for Codex, Antigravity, Gemini CLI & Claude.**  
-Produce music and spoken audio in one native app: lock **Style DNA**, generate **full-length tracks (up to 10–30 min)** with **Google Lyria 4 / 3.5 (`Gemini API v1beta`)**, **Local ACE-Step**, **RunPod**, and 8 more engines; clone voices locally in **Voice Lab** (EN-first, CS-ready), produce **ACX M4B Audiobooks** with Whisper QA, dub videos with **M&E preservation**, run **Google Colab GPU** LoRA & batch audiobook renders, chat with the built-in **AI Producer Agent**, and optionally publish curated music tracks to [LocalioSound](https://localiosound.com).
+**Local-first, open-source AI music, voice, audiobook & video-dubbing studio for macOS, Windows & Linux — with a built-in native MCP server (`24` tools) and local CLI Agent Co-pilot for Codex, Antigravity, Gemini CLI & Claude.**<br>
+Produce music and spoken audio in one native app: lock **Style DNA**, generate **full-length tracks (up to 10–30 min)** with **Google Lyria 4 / 3.5 (`Gemini API v1beta`)**, **Local ACE-Step**, **RunPod**, and 8 more engines; clone voices locally in **Voice Lab** (EN-first, CS-ready), produce **ACX M4B Audiobooks** with Whisper QA, dub videos with **M&E preservation**, run **Google Colab GPU** speaker adapter preparation and batch audiobook renders, chat with the built-in **AI Producer Agent**, and optionally publish curated music tracks to [LocalioSound](https://localiosound.com).
 
 [![MCP Ready](https://img.shields.io/badge/MCP-Codex%20%C2%B7%20Antigravity%20%C2%B7%20Claude-FF5A36)](#-control-studio-from-codex-antigravity--claude-built-in-mcp-server)
 [![Google Lyria 4 / 3.5](https://img.shields.io/badge/Google_Lyria-4_%2F_3.5_(v1beta)-4285F4?logo=google&logoColor=white)](#-ai-engine-hub-11-providers--6-co-pilot-llms)
@@ -101,7 +101,7 @@ claude mcp add --transport http localiosound-studio http://127.0.0.1:43118/mcp \
 | Voice Lab · Local Voice Cloning | Audiobook Studio · Chapters, Cast & Colab GPU |
 | --- | --- |
 | <img src="docs/screenshots/voice-lab.png" alt="Voice Lab with local private voice profiles, waveforms, and Quick Test Playground" width="100%" /> | <img src="docs/screenshots/audiobook-studio.png" alt="Audiobook Studio with chapter rail, cast assignments, Auto-Cast, Colab GPU export, Whisper QA, and ACX M4B export" width="100%" /> |
-| Clone any consented voice locally (mic + VU meter or WAV/MP3), test live in the Inspector, or export a Google Colab GPU LoRA notebook. | Import `.txt`/`.md`/`.epub`, run LLM Auto-Cast and Whisper QA, batch-render on Google Colab GPU, and export chaptered ACX M4B. |
+| Clone any consented voice locally (mic + VU meter or WAV/MP3), test live in the Inspector, or export a Google Colab GPU speaker adapter notebook. | Import `.txt`/`.md`/`.epub`, run LLM Auto-Cast and Whisper QA, batch-render on Google Colab GPU, and export chaptered ACX M4B. |
 
 | Local CLI Agents (Zero Extra API Keys) | Built-in AI Producer Agent Drawer |
 | --- | --- |
@@ -172,11 +172,11 @@ claude mcp add --transport http localiosound-studio http://127.0.0.1:43118/mcp \
 ### Voice Studio (Voice Lab, Audiobooks, Video Dubbing & Google Colab GPU)
 | Feature | What it does |
 | --- | --- |
-| **Voice Lab (EN-first, CS-ready)** | 3-step voice cloning wizard (file upload or live microphone recording with VU meter, FFmpeg 24 kHz mono prep & SNR QA), Quick Test Playground, 1-click **Send to Music Session / Mixer**, optional 1-click **ElevenLabs Instant Voice Clone (BYOK)**, and **LoRA Dataset Builder** (8s 24 kHz slices + `metadata.csv`). All voices enforce explicit consent (`CONSENT_REQUIRED`) and are permanently blocked from public catalog publishing (`voice:*`). |
+| **Voice Lab (EN-first, CS-ready)** | 3-step voice cloning wizard (file upload or live microphone recording with VU meter, FFmpeg 24 kHz mono prep & SNR QA), Quick Test Playground, 1-click **Send to Music Session / Mixer**, optional 1-click **ElevenLabs Instant Voice Clone (BYOK)**, and **Voice Dataset Builder** (8s 24 kHz slices + `metadata.csv`). All voices enforce explicit consent (`CONSENT_REQUIRED`) and are permanently blocked from public catalog publishing (`voice:*`). |
 | **Audiobook Studio** | Import `.txt`, `.md`, or `.epub` (or paste scripts), sentence-level chapter chunking, **LLM Auto-Cast** for speakers & emotions, EN/CS text normalization + Pronunciation Dictionary, **Whisper STT QA** with Levenshtein WER checks, chapter playback, and **ACX M4B** (with chapters & `-20 LUFS`), Podcast MP3, or Master WAV export. |
 | **Video Dubbing Studio** | 4-step pipeline: Demucs/DSP **M&E (Music & Effects) stem separation**, Whisper STT + speaker diarization, **LLM Isochrony Shorten** to fit original time slots, synced `Original / Dub Only / Dub + M&E` monitor, clamped `atempo` (`0.88–1.15`) audio timing fit, and MP4 mux export. |
 | **Local Python Voice Worker** | Optional companion worker at [`voice-worker/server.py`](voice-worker/README.md) (`127.0.0.1:8880` with Origin CSRF guard) supporting **Chatterbox** (EN + Multilingual), **Kokoro-82M**, and **mlx-whisper / faster-whisper** + `VOICE_DRY_RUN=1` testing. |
-| **Google Colab GPU Export & Import** | 1-click **Export Google Colab Notebook (`.ipynb` + ZIP)** in both **Voice Lab** (LoRA / multi-clip speaker adapter training + checkpoint import) and **Audiobook Studio** (batch GPU render with Chatterbox or Kokoro + 1-click `rendered_segments.zip` import with DSP QA & waveform peaks) — designed to leverage **Google AI Pro** monthly Colab GPU Compute Units. |
+| **Google Colab GPU Export & Import** | 1-click **Export Google Colab Notebook (`.ipynb` + ZIP)** in both **Voice Lab** (multi-clip speaker embedding averaging, ZIP import and confirmed local Chatterbox playback) and **Audiobook Studio** (batch GPU render with Chatterbox or Kokoro + 1-click `rendered_segments.zip` import with DSP QA & waveform peaks) — designed to leverage **Google AI Pro** monthly Colab GPU Compute Units. |
 | **Built-in AI Producer Agent** | Context-aware chat drawer (`AI Agent` in TopBar or `⌘K`) powered by your selected local CLI Agent (`agy`, `gemini`, `claude`, `codex`) or LLM Co-pilot. Proposes clickable Studio actions (fill Music Composer, update Style DNA, create speech projects, add segments/pronunciation rules, run Auto-Cast, export Colab bundles) — never executes without your explicit click. |
 | **Backup Manifest v2** | Portable project backups (`.lsstudio.tar`) archive Music sessions **plus** Voice Profiles (WAV + SHA-256), Speech Projects, Chapters, Segments, and Pronunciation Rules without ever exporting API secrets (backward compatible with v1). |
 
@@ -287,7 +287,7 @@ For **offline MP4 Video Mix & multi-clip timeline rendering** (H.264 / Apple Vid
   sudo apt-get update && sudo apt-get install -y ffmpeg
   ```
 
-**Optional — Neural 4-Stem Separation:**  
+**Optional — Neural 4-Stem Separation:**<br>
 Install [`demucs`](https://github.com/facebookresearch/demucs) (`pip install demucs`). When `demucs` is found on `PATH`, LocalioSound Studio automatically uses it for stem separation; otherwise it falls back to the built-in pure-Rust DSP splitter.
 
 ---
@@ -334,6 +334,12 @@ cargo check --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
+
+The native smoke test uses a temporary home directory and requires FFmpeg and ffprobe.
+Run `cargo build --locked --manifest-path src-tauri/Cargo.toml`, then `python3 scripts/test_studio_mcp.py`.
+For the offline browser smoke test, install Chrome and make `playwright-core` available to Node
+(for example via `npm install --no-save --package-lock=false playwright-core` in the repository root).
+Run `node scripts/test_studio_browser.cjs` after building the frontend.
 
 ### Production Build & Bunny.net Releases
 ```bash

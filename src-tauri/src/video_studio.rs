@@ -155,6 +155,7 @@ fn file_content_fingerprint(path: &str) -> String {
 pub fn accurate_preview_cache_key(opts: &AccuratePreviewOptions) -> String {
     let payload = serde_json::json!({
         "opts": opts,
+        "mix_version": 2,
         "video_fp": file_content_fingerprint(&opts.video_path),
         "music_fp": file_content_fingerprint(&opts.music_path),
     })
@@ -170,8 +171,8 @@ pub fn build_accurate_preview_args(opts: &AccuratePreviewOptions, out_wav: &Path
     let ctx_dur = win_dur + preroll;
     let target_lufs = if opts.loudness_preset == "youtube" { -14.0 } else { -16.0 };
     let need_loop = opts.short_music_mode == "seamless_loop"
-        && opts.music_duration_sec > 0.0
-        && opts.music_duration_sec < (opts.video_duration_sec.max(win_start + win_dur));
+        && opts.music_duration_sec - opts.music_offset_sec.max(0.0)
+            < opts.video_duration_sec.max(win_start + win_dur);
     let duck_db = opts.ducking_db.clamp(-24.0, -4.0);
     let _ratio = (1.0 + duck_db.abs() / 3.0).clamp(2.0, 10.0);
 
@@ -786,6 +787,10 @@ mod tests {
         assert!(joined.contains("sidechaincompress"));
         assert!(joined.contains("loudnorm=I=-16.0"));
         assert!(joined.contains("atrim=start=2.000:duration=12.000"));
+        changed.music_duration_sec = 40.0;
+        changed.music_offset_sec = 20.0;
+        let offset = build_accurate_preview_args(&changed, Path::new("/tmp/prev.wav"));
+        assert!(offset.contains(&"-stream_loop".to_string()));
     }
 
     #[test]

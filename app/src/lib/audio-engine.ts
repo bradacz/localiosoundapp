@@ -118,7 +118,7 @@ class MultiSlotAudioEngine {
       });
 
       el.addEventListener('pause', () => {
-        if (this.activeSlot !== s) return;
+        if (this.activeSlot !== s || !el.paused) return;
         this.playIntent = false;
         this.stopProgressLoop();
         this.emit();
@@ -320,6 +320,14 @@ class MultiSlotAudioEngine {
     this.emit();
   }
 
+  releasePreview(slot: SlotId, url: string | null) {
+    if (!url || this.slotUrls[slot] !== url) return;
+    if (this.activeSlot === slot) this.pause();
+    this.loadSlot(slot, null, '', 0);
+    this.lastError = null;
+    this.emit();
+  }
+
   loadSlot(
     slot: SlotId,
     url: string | null,
@@ -347,6 +355,7 @@ class MultiSlotAudioEngine {
     }
 
     const wasPlaying = this.activeSlot === slot && (!el.paused || this.playIntent);
+    if (this.activeSlot === slot) this.playToken += 1;
     this.slotDurations[slot] = safeFallback;
     this.pendingSeek[slot] = null;
 
@@ -427,6 +436,8 @@ class MultiSlotAudioEngine {
       return;
     }
 
+    // loadSlot/selectSlot may already have resumed this element synchronously.
+    if (this.playIntent && !el.paused && !el.ended) return;
     const token = ++this.playToken;
     this.lastError = null;
     this.playIntent = true;
@@ -435,10 +446,9 @@ class MultiSlotAudioEngine {
 
     try {
       await el.play();
-      if (token !== this.playToken || this.activeSlot !== slot) {
-        el.pause();
-        return;
-      }
+      // The same element may now be playing a newer URL. Only the current
+      // request owns playback. pause(), stop() and slot changes pause directly.
+      if (token !== this.playToken || this.activeSlot !== slot) return;
       this.playIntent = true;
       this.startProgressLoop();
       this.emit();

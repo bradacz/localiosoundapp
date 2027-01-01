@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { desktopApi, mediaUrlFromPath } from '../lib/ipc';
 import { voiceApi } from '../lib/voiceApi';
+import { useSpeechProjectSetup } from './SpeechProjectSetup';
 import { WaveformCanvas, type WaveformStyle } from './WaveformCanvas';
 import type {
   ColabExportResult,
@@ -37,7 +38,7 @@ interface AudiobookViewProps {
   activeEngineId: string | null;
   waveformStyle?: WaveformStyle;
   inspectorOpen: boolean;
-  onCreateAudiobookProject: (title: string) => Promise<SpeechProjectDetail | null>;
+  onCreateAudiobookProject: (title: string, source: string, target: string) => Promise<SpeechProjectDetail | null>;
   onRefreshProject: (projectId?: string) => Promise<void>;
   onPlayAudioUrl: (url: string, label: string) => void;
   onToast: (msg: string) => void;
@@ -59,6 +60,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
   onToast,
 }) => {
   const cs = lang === 'cs';
+  const setup = useSpeechProjectSetup(cs, projectDetail);
   const [activeChapterId, setActiveChapterId] = useState<string | null>(null);
   const [selectedSegId, setSelectedSegId] = useState<string | null>(null);
   const [filterMode, setFilterMode] = useState<'all' | 'issues'>('all');
@@ -70,9 +72,11 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
 
   // Modals
   const [pasteModalOpen, setPasteModalOpen] = useState(false);
-  const [pasteTitle, setPasteTitle] = useState('The Harbor · English Audiobook');
+  const [pasteTitle, setPasteTitle] = useState(cs ? 'Přístav' : 'The Harbor');
   const [pasteText, setPasteText] = useState(
-    `# Chapter 1: The Harbor\n\nThe harbor was quiet except for the wind tapping against the rusted cranes.\n\n"Did you hear that?" she whispered, stepping back from the wet timber.\n\n"Stay behind the lantern. Whatever it is, it came in with the tide."\n\nFootsteps echoed once across the pier, then dissolved into the silver mist.`,
+    cs
+      ? `# Kapitola 1: Přístav\n\nV přístavu bylo ticho. Jen vítr chrastil rezavými jeřáby.\n\n„Slyšel jsi to?“ zašeptala a ustoupila od mokrého zábradlí.\n\n„Zůstaň za lucernou. Ať je to cokoli, přinesl to příliv.“\n\nOzvěnu kroků vzápětí pohltila stříbrná mlha.`
+      : `# Chapter 1: The Harbor\n\nThe harbor was quiet except for the wind tapping against the rusted cranes.\n\n"Did you hear that?" she whispered, stepping back from the wet timber.\n\n"Stay behind the lantern. Whatever it is, it came in with the tide."\n\nFootsteps echoed once across the pier, then dissolved into the silver mist.`,
   );
   const [dictOpen, setDictOpen] = useState(false);
   const [rules, setRules] = useState<PronunciationRuleRecord[]>([]);
@@ -106,17 +110,18 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
     return allSegments.filter((s) => s.chapter_id === activeChapterId);
   }, [allSegments, chapters.length, activeChapterId]);
 
-  const issueCount = useMemo(
-    () => chapterSegments.filter((s) => s.status === 'qa_warning' || s.status === 'failed').length,
+  const issues = useMemo(
+    () => chapterSegments.filter((s) => !s.audio_path || s.status === 'qa_warning' || s.status === 'failed'),
     [chapterSegments],
   );
+  const issueCount = issues.length;
 
   const visibleSegments = useMemo(() => {
     if (filterMode === 'issues') {
-      return chapterSegments.filter((s) => s.status === 'qa_warning' || s.status === 'failed');
+      return issues;
     }
     return chapterSegments;
-  }, [chapterSegments, filterMode]);
+  }, [chapterSegments, filterMode, issues]);
 
   useEffect(() => {
     if (visibleSegments.length > 0 && !visibleSegments.some((s) => s.id === selectedSegId)) {
@@ -154,10 +159,12 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
       let targetProject = projectDetail;
       if (!targetProject) {
         const stem = picked.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, '') || 'Audiobook';
-        targetProject = await onCreateAudiobookProject(stem);
+        targetProject = await onCreateAudiobookProject(stem, setup.source, setup.target);
       }
-      if (!targetProject) return;
-      await voiceApi.importAudiobookSource({ project_id: targetProject.project.id, file_path: picked });
+      if (!targetProject || !(await setup.confirmReplacement())) return;
+      await voiceApi.importAudiobookSource({
+        project_id: targetProject.project.id, file_path: picked, replace_version: setup.replaceVersion,
+      });
       await onRefreshProject(targetProject.project.id);
       onToast(cs ? 'Kniha naimportována a rozdělena na kapitoly.' : 'Book imported and split into chapters & segments.');
     } catch (e) {
@@ -170,11 +177,12 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
     try {
       let targetProject = projectDetail;
       if (!targetProject) {
-        targetProject = await onCreateAudiobookProject(pasteTitle.trim() || 'English Audiobook');
+        targetProject = await onCreateAudiobookProject(pasteTitle.trim() || 'Audiobook', setup.source, setup.target);
       }
-      if (!targetProject) return;
+      if (!targetProject || !(await setup.confirmReplacement())) return;
       await voiceApi.importAudiobookSource({
         project_id: targetProject.project.id,
+        replace_version: setup.replaceVersion,
         raw_text: pasteText.trim(),
       });
       await onRefreshProject(targetProject.project.id);
@@ -204,7 +212,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
       batchStopRef.current = true;
       return;
     }
-    const queue = chapterSegments.filter((s) => s.status === 'draft' || s.status === 'failed' || s.status === 'qa_warning');
+    const queue = chapterSegments.filter((s) => !s.audio_path || s.status === 'draft' || s.status === 'failed' || s.status === 'qa_warning');
     const targets = queue.length > 0 ? queue : chapterSegments;
     if (targets.length === 0) return;
 
@@ -316,8 +324,9 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
     }
   };
 
+  const incomplete = allSegments.filter((s) => !s.audio_path || !s.active_take_index || s.status === 'draft' || s.status === 'failed');
   const handleExport = async () => {
-    if (!projectDetail || exportBusy) return;
+    if (!projectDetail || exportBusy || incomplete.length) return;
     setExportBusy(true);
     try {
       const res = await voiceApi.exportAudiobook({
@@ -343,6 +352,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
   if (!projectDetail || allSegments.length === 0) {
     return (
       <div className="flex-1 flex items-center justify-center p-8 bg-[#090A0D]">
+        {setup.replacementDialog}
         <div className="max-w-lg w-full rounded-2xl bg-[#111318] border border-white/[0.08] p-7 text-center space-y-4">
           <div className="w-12 h-12 rounded-2xl bg-teal-500/15 border border-teal-500/30 text-teal-400 flex items-center justify-center mx-auto">
             <BookOpen className="w-6 h-6" />
@@ -357,6 +367,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
                 : 'Import a book (.txt, .md, or .epub) or paste text. Studio splits chapters into clean sentences, casts voices, verifies speech via Whisper QA, and masters M4B with chapters.'}
             </p>
           </div>
+          {!projectDetail && setup.languageFields}
           <div className="flex items-center justify-center gap-2.5 flex-wrap pt-1">
             <button
               type="button"
@@ -423,6 +434,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
 
   return (
     <div className="flex-1 flex min-h-0 overflow-hidden bg-[#090A0D]">
+      {setup.replacementDialog}
       {/* Left Inner Chapters & Cast Rail */}
       <div className="w-[210px] shrink-0 bg-[#0D0F14] border-r border-white/[0.07] p-3 overflow-y-auto space-y-5 hidden md:block">
         <div>
@@ -490,6 +502,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-[13.5px] font-semibold text-white">
               {chapters.find((c) => c.id === activeChapterId)?.title || projectDetail.project.title}
+              <small className="ml-2 text-[#9AA3B2] uppercase">{projectDetail.project.source_language} → {projectDetail.project.target_language}</small>
             </span>
             <div className="inline-flex p-0.5 rounded-lg bg-[#111318] border border-white/[0.08] text-[11.5px]">
               <button
@@ -657,7 +670,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
                             </span>
                           ) : (
                             <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/[0.06] text-[#9AA3B2]">
-                              {cs ? 'Koncept' : 'Draft'}
+                              {seg.take_count > 0 && !seg.audio_path ? (cs ? 'Zastaralá' : 'Outdated') : cs ? 'Koncept' : 'Draft'}
                             </span>
                           )}
 
@@ -830,6 +843,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
                   <button
                     key={th.take_index}
                     type="button"
+                    disabled={th.stale || th.take_index === selectedSeg.active_take_index}
                     onClick={() =>
                       void voiceApi
                         .updateSegment({ id: selectedSeg.id, active_take_index: th.take_index })
@@ -841,7 +855,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
                         : 'bg-[#090A0D] border-white/[0.06] text-[#9AA3B2] hover:text-white'
                     }`}
                   >
-                    <span>Take #{th.take_index}</span>
+                    <span>Take #{th.take_index} {th.stale && <span className="text-amber-300">{cs ? 'Zastaralá' : 'Outdated'}</span>}</span>
                     <span className="font-mono text-[11px]">{th.duration_sec}s</span>
                   </button>
                 ))}
@@ -856,7 +870,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
                 <ShieldCheck className="w-3.5 h-3.5 text-teal-400" /> Whisper QA
               </span>
               <span className={selectedSeg.status === 'qa_warning' ? 'text-amber-300' : 'text-emerald-400'}>
-                {selectedSeg.status === 'qa_warning' ? '⚠ Check' : '✓ OK'}
+                {selectedSeg.status === 'qa_warning' ? '⚠ Check' : selectedSeg.qa_wer == null ? '—' : '✓ OK'}
               </span>
             </div>
             <p className="text-[11.5px] text-[#9AA3B2]">
@@ -886,7 +900,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
           <div className="w-full max-w-lg rounded-2xl bg-[#111318] border border-white/[0.14] shadow-2xl p-5 space-y-4 text-[12px]" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between">
               <h3 className="text-[14.5px] font-semibold text-white">
-                {cs ? 'Slovník výslovnosti (EN)' : 'Pronunciation Dictionary (EN)'}
+                {cs ? 'Slovník výslovnosti' : 'Pronunciation Dictionary'} ({projectDetail.project.target_language.toUpperCase()})
               </h3>
               <button type="button" onClick={() => setDictOpen(false)} className="text-[#9AA3B2] hover:text-white"><X className="w-4 h-4" /></button>
             </div>
@@ -909,7 +923,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
                   if (!newPattern.trim() || !newReplacement.trim()) return;
                   await voiceApi.savePronunciationRule({
                     project_id: projectDetail.project.id,
-                    language: 'en',
+                    language: projectDetail.project.target_language,
                     pattern: newPattern.trim(),
                     replacement: newReplacement.trim(),
                   });
@@ -1128,13 +1142,25 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
                 </button>
               ))}
             </div>
+            {incomplete.length > 0 && (
+              <div role="alert" className="text-amber-300">
+                {cs ? 'Před exportem vygenerujte všechny chybějící nebo zastaralé věty.' : 'Generate missing or outdated recordings before export.'}
+                <ul className="max-h-28 mt-1 overflow-y-auto">
+                  {incomplete.map((s) => (
+                    <li key={s.id} className="truncate">
+                      #{s.order_index + 1} · {s.take_count ? (cs ? 'Zastaralá' : 'Outdated') : (cs ? 'Chybí' : 'Missing')} · {s.target_text}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setExportOpen(false)} className="px-3 py-2 rounded-lg bg-white/[0.06] text-[#9AA3B2]">
                 {cs ? 'Zrušit' : 'Cancel'}
               </button>
               <button
                 type="button"
-                disabled={exportBusy}
+                disabled={exportBusy || incomplete.length > 0}
                 onClick={handleExport}
                 className="px-4 py-2 rounded-lg bg-teal-500 hover:bg-teal-400 disabled:opacity-45 text-white font-semibold"
               >

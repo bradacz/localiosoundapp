@@ -219,6 +219,7 @@ export interface TakeRecord {
   revision_of_track_id?: string | null;
   original_file_path?: string | null;
   source_origin_kind?: 'generated' | 'imported' | string;
+  mix_sources?: { take_id: string | null; provider_origin: string; sha256: string; public_eligible: boolean }[];
   created_at: string;
   updated_at: string;
 }
@@ -249,6 +250,7 @@ export interface TakeCutRecord {
 
 export interface UploadQueueRecord {
   id: string;
+  account_id: string | null;
   take_id: string;
   cut_id: string | null;
   target_visibility: string;
@@ -541,6 +543,14 @@ export interface DeleteImpact {
 export interface BackupPreview {
   session_id: string;
   session_title: string;
+  include_voice_studio: boolean;
+  voice_profiles: string[];
+  speech_projects: string[];
+  speech_segment_count: number;
+  pronunciation_rule_count: number;
+  excluded_reference_count: number;
+  files: { archive_path: string; source_name: string | null; bytes: number }[];
+  preview_id: string;
   take_count: number;
   cut_count: number;
   has_video: boolean;
@@ -1136,6 +1146,7 @@ export interface VoiceProfileRecord {
 }
 
 export interface VoiceSynthesizeClipResult {
+  adapter_applied?: boolean;
   audio_path: string;
   duration_sec: number;
   peaks_hex: string;
@@ -1187,6 +1198,7 @@ export interface SpeechChapterRecord {
 }
 
 export interface SpeechTakeHistoryEntry {
+  stale?: boolean;
   take_index: number;
   audio_path: string;
   duration_sec: number;
@@ -1243,6 +1255,7 @@ export interface AudiobookExportResult {
 }
 
 export interface VideoDubStemsResult {
+  vocals_isolated: boolean;
   vocals_path: string;
   me_background_path: string;
   engine: string;

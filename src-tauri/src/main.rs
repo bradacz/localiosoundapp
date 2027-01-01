@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai_assist;
+#[cfg(test)]
+mod audit_tests;
 mod app_info;
 mod audio;
 mod backup;
@@ -631,6 +633,8 @@ pub(crate) async fn execute_single_generation(
     input: GenerateInput,
     idempotency_key: Option<String>,
 ) -> Result<TakeRecord, String> {
+    let _session_lease = state.db.lock().map_err(|_| "DB lock")?
+        .active_session_lease(&input.session_id)?;
     let (provider, dna, anchor_path, resolved_ref, custom_ff, custom_fp) = {
         let guard = state.db.lock().map_err(|_| "DB lock")?;
         let p = guard
@@ -782,7 +786,10 @@ pub(crate) async fn execute_single_generation(
     let session_dir = state.media_dir.join(&input.session_id);
     fs::create_dir_all(&session_dir).map_err(|e| format!("Cannot create session media dir: {e}"))?;
     let file_path = session_dir.join(format!("{take_id}.{detected_fmt}"));
-    fs::write(&file_path, &final_bytes).map_err(|e| format!("Cannot save audio file: {e}"))?;
+    if let Err(e) = fs::write(&file_path, &final_bytes) {
+        let _ = fs::remove_file(&file_path);
+        return Err(format!("Cannot save audio file: {e}"));
+    }
 
     // Decode non-PCM formats via FFmpeg when available so QA, peaks, and duration are genuinely measured.
     let tools = detect_media_tools(custom_ff.as_deref(), custom_fp.as_deref());
@@ -926,12 +933,18 @@ pub(crate) async fn execute_single_generation(
         color_label: None,
         revision_of_track_id: input.revision_of_track_id.filter(|s| !s.trim().is_empty()),
         original_file_path: None,
+        mix_sources: vec![],
         source_origin_kind: "generated".to_string(),
         created_at: now.clone(),
         updated_at: now,
     };
 
-    state.db.lock().map_err(|_| "DB lock")?.insert_take(&record)?;
+    if let Err(e) = state.db.lock().map_err(|_| "DB lock".to_string())
+        .and_then(|db| db.insert_take(&record))
+    {
+        let _ = fs::remove_file(&file_path);
+        return Err(e);
+    }
     Ok(record)
 }
 
@@ -1891,6 +1904,8 @@ async fn retry_upload_item(state: State<'_, AppState>, id: String) -> Result<Pub
         .into_iter()
         .find(|q| q.id == id)
         .ok_or("Queue item was not found.")?;
+    let account_id = item.account_id.as_deref().filter(|id| !id.trim().is_empty())
+        .ok_or("This upload has no verified owner. Confirm rights again in the Inspector.")?;
     let (Some(attest_ai), Some(attest_cp), Some(attest_lic), Some(orig_sha)) = (
         item.attest_ai_generated,
         item.attest_no_third_party_copyright,
@@ -1907,6 +1922,7 @@ async fn retry_upload_item(state: State<'_, AppState>, id: String) -> Result<Pub
         &state.cloud_url,
         &state.db,
         PublishParams {
+            account_id,
             media_dir: &state.media_dir,
             take_id: &item.take_id,
             cut_id: item.cut_id.as_deref(),
@@ -1955,6 +1971,7 @@ async fn account_me(state: State<'_, AppState>) -> Result<Value, String> {
 #[tauri::command(rename_all = "snake_case")]
 async fn publish_track(
     state: State<'_, AppState>,
+    account_id: String,
     take_id: String,
     cut_id: Option<String>,
     target_visibility: String,
@@ -1966,6 +1983,7 @@ async fn publish_track(
         &state.cloud_url,
         &state.db,
         PublishParams {
+            account_id: &account_id,
             media_dir: &state.media_dir,
             take_id: &take_id,
             cut_id: cut_id.as_deref(),
@@ -2102,6 +2120,7 @@ async fn render_offline_video_mix(state: State<'_, AppState>, input: RenderMixIn
                 loudness_preset: input.loudness_preset.unwrap_or_else(|| "social".to_string()),
                 video_mode,
                 hw_encoder: tools.recommended_video_encoder.clone(),
+                embed_ai_act: !take.provider_origin.starts_with("import:") && take.source_origin_kind != "imported",
                 model_revision: take.model_revision,
                 take_id: take.id,
             },
@@ -2386,6 +2405,7 @@ struct DerivedTakeSpec<'a> {
     note_prompt: &'a str,
     is_dsp_synth: bool,
     force_imported_origin: bool,
+    mix_sources: Vec<db::MixSource>,
 }
 
 fn insert_derived_take(
@@ -2408,6 +2428,8 @@ fn insert_derived_take(
         (parent.provider_origin.clone(), parent.model_revision.clone())
     } else if spec.force_imported_origin {
         ("import:mixed-source".to_string(), parent.model_revision.clone())
+    } else if spec.mix_sources.iter().any(|source| !source.public_eligible) {
+        ("private:multitrack-mix".to_string(), parent.model_revision.clone())
     } else if spec.is_dsp_synth {
         let origin = if parent.provider_origin.starts_with("demo:") {
             parent.provider_origin.clone()
@@ -2474,6 +2496,7 @@ fn insert_derived_take(
         color_label: None,
         revision_of_track_id: None,
         original_file_path: parent.original_file_path.clone(),
+        mix_sources: spec.mix_sources,
         source_origin_kind: if spec.force_imported_origin || parent.provider_origin.starts_with("import:") {
             "imported".to_string()
         } else {
@@ -2548,6 +2571,7 @@ fn inpaint_take(
             note_prompt: &format!("DSP Inpaint [{start_sec:.1}s–{end_sec:.1}s]: {prompt}"),
             is_dsp_synth: true,
             force_imported_origin: false,
+            mix_sources: parent.mix_sources.clone(),
         },
     )
 }
@@ -2619,6 +2643,7 @@ fn extend_take(
             note_prompt: &prompt,
             is_dsp_synth: true,
             force_imported_origin: false,
+            mix_sources: parent.mix_sources.clone(),
         },
     )
 }
@@ -2666,6 +2691,7 @@ fn create_seamless_loop(
             note_prompt: &parent.prompt,
             is_dsp_synth: false,
             force_imported_origin: false,
+            mix_sources: parent.mix_sources.clone(),
         },
     )
 }
@@ -2724,6 +2750,7 @@ pub(crate) fn apply_mastering_chain_core(
             note_prompt: &parent.prompt,
             is_dsp_synth: false,
             force_imported_origin: false,
+            mix_sources: parent.mix_sources.clone(),
         },
     )
 }
@@ -2764,7 +2791,7 @@ pub(crate) async fn separate_take_stems_core(
     let stems_dir = state.media_dir.join(&parent.session_id).join("stems").join(&parent.id);
     let embed_ai =
         !parent.provider_origin.starts_with("import:") && parent.source_origin_kind != "imported";
-    tokio::task::spawn_blocking(move || {
+    let stems = tokio::task::spawn_blocking(move || {
         let tools = detect_media_tools(custom_ff.as_deref(), custom_fp.as_deref());
         let (pcm_src, tmp_src) = ensure_pcm_wav_source(std::path::Path::new(&src), &tools)?;
         let res = separate_stems_wav_with_provenance(
@@ -2780,7 +2807,12 @@ pub(crate) async fn separate_take_stems_core(
         res
     })
     .await
-    .map_err(|e| format!("Stem separation task failed: {e}"))?
+    .map_err(|e| format!("Stem separation task failed: {e}"))??;
+    for stem in &stems {
+        let hash = compute_file_sha256(std::path::Path::new(&stem.file_path))?;
+        state.db.lock().map_err(|_| "DB lock")?.record_stem_hash(&take_id, &hash)?;
+    }
+    Ok(stems)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -3110,9 +3142,11 @@ fn preview_project_backup(
     state: State<'_, AppState>,
     session_id: String,
     include_video: bool,
+    include_voice_studio: Option<bool>,
 ) -> Result<backup::BackupPreview, String> {
     let guard = state.db.lock().map_err(|_| "DB lock")?;
-    backup::preview_backup(&guard, &state.media_dir, &session_id, include_video)
+    backup::preview_with_options(&guard, &state.media_dir, &session_id, include_video,
+        include_voice_studio.unwrap_or(false))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -3120,6 +3154,8 @@ fn export_project_backup(
     state: State<'_, AppState>,
     session_id: String,
     include_video: bool,
+    include_voice_studio: Option<bool>,
+    preview_id: Option<String>,
     output_path: Option<String>,
 ) -> Result<backup::BackupExportResult, String> {
     let guard = state.db.lock().map_err(|_| "DB lock")?;
@@ -3139,7 +3175,8 @@ fn export_project_backup(
         let base_dir = dirs::download_dir().unwrap_or_else(|| state.media_dir.clone());
         base_dir.join(format!("LocalioSound_Backup_{safe}_{ts}.lsstudio.tar"))
     };
-    backup::export_backup(&guard, &state.media_dir, &session_id, include_video, &target_path)
+    backup::export_with_options(&guard, &state.media_dir, &session_id, include_video,
+        include_voice_studio.unwrap_or(false), preview_id.as_deref(), &target_path)
 }
 
 #[tauri::command]
@@ -3182,6 +3219,7 @@ fn enqueue_generation_batch(
     let variants = input.variants.clamp(1, 8);
     let mode = input.matrix_mode.unwrap_or_else(|| "seed".to_string());
     let guard = state.db.lock().map_err(|_| "DB lock")?;
+    let _session_lease = guard.active_session_lease(&input.base.session_id)?;
     let provider = guard
         .get_provider(&input.base.provider_id)?
         .ok_or_else(|| "Zvolený AI poskytovatel nebyl nalezen.".to_string())?;
@@ -3374,6 +3412,7 @@ async fn run_generation_job(
     state: State<'_, AppState>,
     job_id: String,
     confirm_unknown_retry: Option<bool>,
+    only_if_queued: Option<bool>,
 ) -> Result<TakeRecord, String> {
     let job = {
         let guard = state.db.lock().map_err(|_| "DB lock")?;
@@ -3382,6 +3421,9 @@ async fn run_generation_job(
             .ok_or_else(|| "Generation job not found.".to_string())?
     };
 
+    if only_if_queued.unwrap_or(false) && job.status != "queued" {
+        return Err("JOB_NOT_QUEUED: This job is no longer waiting to start.".to_string());
+    }
     if job.status == "completed" {
         if let Some(ref tid) = job.result_take_id {
             let guard = state.db.lock().map_err(|_| "DB lock")?;
@@ -3431,6 +3473,9 @@ async fn run_generation_job(
 
     let payload: GenerateInput = serde_json::from_str(&job.payload_json)
         .map_err(|e| format!("Invalid stored job payload: {e}"))?;
+    if payload.session_id != job.session_id {
+        return Err("Stored generation payload belongs to another project.".into());
+    }
 
     {
         let guard = state.db.lock().map_err(|_| "DB lock")?;
@@ -3731,6 +3776,7 @@ pub(crate) fn import_local_audio_core(
         color_label: None,
         revision_of_track_id: None,
         original_file_path: Some(imp.original_path),
+        mix_sources: vec![],
         source_origin_kind: "imported".to_string(),
         created_at: now.clone(),
         updated_at: now,
@@ -3909,6 +3955,7 @@ fn render_edited_take_cmd(
             note_prompt: &parent.prompt,
             is_dsp_synth: false,
             force_imported_origin: false,
+            mix_sources: parent.mix_sources.clone(),
         },
     )
 }
@@ -3948,31 +3995,85 @@ fn render_mixer_take_cmd(
     mixer_state: MixerState,
     title_suffix: Option<String>,
 ) -> Result<(TakeRecord, MixerRenderResult), String> {
-    let parent_opt = if let Some(ref pid) = parent_take_id {
-        state.db.lock().map_err(|_| "DB lock")?.get_take(pid)?
-    } else {
-        None
+    render_mixer_take(state.inner(), session_id, parent_take_id, mixer_state, title_suffix)
+}
+
+fn render_mixer_take(
+    state: &AppState,
+    session_id: String,
+    parent_take_id: Option<String>,
+    mixer_state: MixerState,
+    title_suffix: Option<String>,
+) -> Result<(TakeRecord, MixerRenderResult), String> {
+    let takes = {
+        let db = state.db.lock().map_err(|_| "DB lock")?;
+        db.get_session(&session_id)?.filter(|s| s.deleted_at.is_none())
+            .ok_or("Mixer project does not exist.")?;
+        db.list_takes(Some(&session_id))?
     };
-    let embed_ai = parent_opt
-        .as_ref()
-        .map(|p| !p.provider_origin.starts_with("import:"))
-        .unwrap_or(false);
+    let parent_opt = parent_take_id.as_ref().map(|pid|
+        takes.iter().find(|t| t.id == *pid).ok_or("Mixer parent not in this project.")
+    ).transpose()?;
     let out_dir = state.media_dir.join(&session_id);
+    let stems_dir = out_dir.join("stems");
+    // Match real files to this project's records, never to client labels or channel IDs.
+    let mut tracks = std::collections::HashMap::new();
+    for t in &takes {
+        if let Some(path) = t.file_path.as_ref().and_then(|p| fs::canonicalize(p).ok()) {
+            tracks.entry(path).and_modify(|v| *v = None).or_insert(Some(t));
+        }
+    }
+    let inputs: Vec<_> = mixer_state.active_channels().into_iter().map(|ch| {
+        let path = fs::canonicalize(&ch.file_path).ok()?;
+        if let Some(owner) = tracks.get(&path) {
+            return owner.map(|t| (t, false));
+        }
+        let rel = path.strip_prefix(fs::canonicalize(&stems_dir).ok()?).ok()?;
+        let id = rel.components().next()?.as_os_str().to_str()?;
+        takes.iter().find(|t| t.id == id).map(|t| (t, true))
+    }).collect();
+    let imported = |t: &TakeRecord| t.provider_origin.starts_with("import:") || t.source_origin_kind == "imported";
+    let has_import = inputs.iter().any(|input| input.is_none_or(|(t, _)| imported(t)));
+    let embed_ai = parent_opt.is_some_and(|t| !imported(t)) && !has_import;
     let out_path = out_dir.join(format!("mix_{}.wav", Uuid::new_v4()));
     let job_id = format!("mix_{}", Uuid::new_v4());
     let model_rev = parent_opt
         .as_ref()
         .map(|p| p.model_revision.as_str())
         .unwrap_or("multitrack-mix");
-    let res = render_multitrack_mix_wav(&mixer_state, &out_path, embed_ai, model_rev, &job_id)?;
+    let mut res = render_multitrack_mix_wav(&mixer_state, &out_path, embed_ai, model_rev, &job_id)?;
+    res.any_imported |= has_import;
+    let mut mix_sources = Vec::with_capacity(inputs.len());
+    {
+        let db = state.db.lock().map_err(|_| "DB lock")?;
+        for (input, hash) in inputs.into_iter().zip(&res.channel_hashes) {
+            let public_eligible = if let Some((t, is_stem)) = input {
+                let verified = if is_stem {
+                    db.is_known_stem(&t.id, hash)?
+                } else {
+                    t.sha256.as_ref() == Some(hash)
+                };
+                verified && sync::check_public_eligibility_chain(&db, t).is_ok()
+            } else {
+                false
+            };
+            mix_sources.push(db::MixSource {
+                take_id: input.map(|(t, _)| t.id.clone()),
+                provider_origin: input.map(|(t, _)| t.provider_origin.clone())
+                    .unwrap_or_else(|| "import:unknown".into()),
+                sha256: hash.clone(),
+                public_eligible,
+            });
+        }
+    }
     let suffix = title_suffix
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Mix".to_string());
 
     let take = if let Some(parent) = parent_opt {
         insert_derived_take(
-            &state,
-            &parent,
+            state,
+            parent,
             DerivedTakeSpec {
                 title_suffix_en: &suffix,
                 title_suffix_cs: &suffix,
@@ -3982,6 +4083,7 @@ fn render_mixer_take_cmd(
                 note_prompt: &parent.prompt,
                 is_dsp_synth: false,
                 force_imported_origin: res.any_imported,
+                mix_sources,
             },
         )?
     } else {
@@ -4042,6 +4144,7 @@ fn render_mixer_take_cmd(
             color_label: None,
             revision_of_track_id: None,
             original_file_path: None,
+            mix_sources,
             source_origin_kind: if res.any_imported { "imported" } else { "generated" }.to_string(),
             created_at: now.clone(),
             updated_at: now,
@@ -4180,6 +4283,36 @@ fn analyze_mastering_advice_cmd(
     res
 }
 
+fn valid_preview_path(media_dir: &std::path::Path, path: &std::path::Path) -> bool {
+    path.parent().is_some_and(|p| p == media_dir.join("mastering_previews"))
+        && path.extension().is_some_and(|e| e == "wav")
+        && path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| Uuid::parse_str(s).is_ok())
+}
+
+fn prune_mastering_previews(media_dir: &std::path::Path) {
+    // The modal normally releases each file immediately. Sweep abandoned renders
+    // after a crash, allowing other running windows to finish their comparison.
+    let Ok(files) = fs::read_dir(media_dir.join("mastering_previews")) else { return; };
+    for file in files.flatten() {
+        let age = file.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|d| d.as_secs() > 86400) && valid_preview_path(media_dir, &file.path()) {
+            let _ = fs::remove_file(file.path());
+        }
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn discard_mastering_preview_cmd(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let path = PathBuf::from(path);
+    if !valid_preview_path(&state.media_dir, &path) {
+        return Err("Invalid mastering preview path.".into());
+    }
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.to_string()),
+        _ => Ok(()),
+    }
+}
+
 #[tauri::command(rename_all = "snake_case")]
 fn render_mastering_preview_cmd(
     state: State<'_, AppState>,
@@ -4201,8 +4334,10 @@ fn render_mastering_preview_cmd(
     };
     let fp = take.file_path.ok_or_else(|| "Skladba nemá audio soubor.".to_string())?;
     let tools = detect_media_tools(custom_ff.as_deref(), custom_fp.as_deref());
+    let preview_dir = state.media_dir.join("mastering_previews");
+    fs::create_dir_all(&preview_dir).map_err(|e| e.to_string())?;
+    let preview_path = preview_dir.join(format!("{}.wav", Uuid::new_v4()));
     let (pcm_src, tmp_src) = ensure_pcm_wav_source(std::path::Path::new(&fp), &tools)?;
-    let preview_path = std::env::temp_dir().join(format!("ls_master_prev_{}.wav", Uuid::new_v4()));
     let embed_ai =
         !take.provider_origin.starts_with("import:") && take.source_origin_kind != "imported";
     let out = apply_mastering_chain_wav_with_provenance(
@@ -4219,6 +4354,9 @@ fn render_mastering_preview_cmd(
     );
     if let Some(t) = tmp_src {
         let _ = fs::remove_file(t);
+    }
+    if out.is_err() {
+        let _ = fs::remove_file(&preview_path);
     }
     Ok(out?.file_path)
 }
@@ -4551,8 +4689,13 @@ fn main() {
     let media_dir = data_dir.join("media");
     let _ = fs::create_dir_all(&media_dir);
 
-    let db = StudioDb::open(&db_path).expect("failed to initialize LocalioSound Studio SQLite database");
-    prune_orphaned_upload_staging(&media_dir, &db);
+    let stdio = std::env::args().any(|a| a == "--mcp");
+    let db = if stdio { StudioDb::open_for_mcp(&db_path) } else { StudioDb::open(&db_path) }
+        .expect("failed to initialize LocalioSound Studio SQLite database");
+    if db.recovered_queues {
+        prune_orphaned_upload_staging(&media_dir, &db);
+    prune_mastering_previews(&media_dir);
+    }
     let cloud_url = std::env::var("LOCALIOSOUND_CLOUD_URL")
         .unwrap_or_else(|_| DEFAULT_CLOUD_URL.to_string());
 
@@ -4565,7 +4708,7 @@ fn main() {
         app_handle: std::sync::Arc::new(Mutex::new(None)),
     };
 
-    if std::env::args().any(|a| a == "--mcp") {
+    if stdio {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -4731,6 +4874,7 @@ fn main() {
             propose_smart_cuts_cmd,
             analyze_mastering_advice_cmd,
             render_mastering_preview_cmd,
+            discard_mastering_preview_cmd,
             list_prompt_templates_cmd,
             save_prompt_template_cmd,
             delete_prompt_template_cmd,
@@ -4927,6 +5071,7 @@ mod tests {
             color_label: None,
             revision_of_track_id: None,
             original_file_path: None,
+            mix_sources: vec![],
             source_origin_kind: "imported".to_string(),
             created_at: now.clone(),
             updated_at: now,
@@ -4968,16 +5113,11 @@ mod tests {
         assert!(free_prompt.contains("C major"));
     }
 
-    #[test]
-    fn resolve_reference_take_rejects_foreign_session() {
-        let db_path = std::env::temp_dir().join(format!("ls_ref_iso_{}.sqlite", Uuid::new_v4()));
-        let db = StudioDb::open(&db_path).expect("open db");
-        let sess_a = db.create_session("Session A", "", None).expect("sess a");
-        let sess_b = db.create_session("Session B", "", None).expect("sess b");
+    pub(super) fn sample_take(session_id: &str) -> TakeRecord {
         let now = Utc::now().to_rfc3339();
-        let take_a = TakeRecord {
+        TakeRecord {
             id: "take_a_ref".to_string(),
-            session_id: sess_a.id.clone(),
+            session_id: session_id.into(),
             parent_take_id: None,
             title_en: "A".to_string(),
             title_cs: "A".to_string(),
@@ -5025,10 +5165,20 @@ mod tests {
             color_label: None,
             revision_of_track_id: None,
             original_file_path: None,
+            mix_sources: vec![],
             source_origin_kind: "generated".to_string(),
             created_at: now.clone(),
             updated_at: now,
-        };
+        }
+    }
+
+    #[test]
+    fn resolve_reference_take_rejects_foreign_session() {
+        let db_path = std::env::temp_dir().join(format!("ls_ref_iso_{}.sqlite", Uuid::new_v4()));
+        let db = StudioDb::open(&db_path).expect("open db");
+        let sess_a = db.create_session("Session A", "", None).expect("sess a");
+        let sess_b = db.create_session("Session B", "", None).expect("sess b");
+        let take_a = sample_take(&sess_a.id);
         db.insert_take(&take_a).expect("insert take a");
 
         let err = resolve_reference_take(

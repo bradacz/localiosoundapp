@@ -53,6 +53,19 @@ export const AiAssistModal: React.FC<AiAssistModalProps> = ({
   const [fadeIn, setFadeIn] = useState(0.1);
   const [fadeOut, setFadeOut] = useState(0.5);
   const [previewPath, setPreviewPath] = useState<string | null>(null);
+  const previewRequest = useRef(0);
+  const previewFile = useRef<string | null>(null);
+  const releasePreview = () => {
+    const path = previewFile.current;
+    previewFile.current = null;
+    if (!path) return;
+    audioEngine.releasePreview('B', mediaUrlFromPath(path));
+    void desktopApi.discardMasteringPreview(path).catch(() => undefined);
+  };
+  useEffect(() => () => {
+    previewRequest.current += 1;
+    releasePreview();
+  }, [open, take?.id]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -568,6 +581,7 @@ export const AiAssistModal: React.FC<AiAssistModalProps> = ({
                         setBusy(true);
                         setError(null);
                         try {
+                          const request = ++previewRequest.current;
                           const tmpPath = await desktopApi.renderMasteringPreview({
                             take_id: take.id,
                             target_lufs: targetLufs,
@@ -576,6 +590,12 @@ export const AiAssistModal: React.FC<AiAssistModalProps> = ({
                             fade_in_sec: fadeIn,
                             fade_out_sec: fadeOut,
                           });
+                          if (request !== previewRequest.current) {
+                            await desktopApi.discardMasteringPreview(tmpPath);
+                            return;
+                          }
+                          releasePreview();
+                          previewFile.current = tmpPath;
                           setPreviewPath(tmpPath);
                           const origUrl = mediaUrlFromPath(take.file_path);
                           const prevUrl = mediaUrlFromPath(tmpPath);

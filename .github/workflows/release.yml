@@ -230,12 +230,9 @@ jobs:
           BUNNY_STORAGE_ZONE: ${{ vars.BUNNY_STORAGE_ZONE }}
           BUNNY_STORAGE_HOST: ${{ vars.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
           BUNNY_STORAGE_ACCESS_KEY: ${{ secrets.BUNNY_STORAGE_ACCESS_KEY }}
-          BUNNY_API_KEY: ${{ secrets.BUNNY_API_KEY }}
           RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
           test "${BUNNY_CDN_URL%/}" = https://releases.localiosound.com
           python3 scripts/publish_bunny.py --artifacts-dir release-artifacts --version "$RELEASE_VERSION" --notes "$RELEASE_NOTES" --require-complete
       - name: Verify the public CDN and browser CORS
-        env:
-          BUNNY_API_KEY: ${{ secrets.BUNNY_API_KEY }}
         run: python3 scripts/check_bunny_release.py

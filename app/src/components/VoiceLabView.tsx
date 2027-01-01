@@ -180,8 +180,8 @@ export const VoiceLabView: React.FC<VoiceLabViewProps> = ({
       setTrainingJobs((prev) => [job, ...prev]);
       onToast(
         cs
-          ? `LoRA dataset připraven (${job.clip_count} klipů · ${job.total_audio_sec}s).`
-          : `LoRA training dataset ready (${job.clip_count} clips · ${job.total_audio_sec}s).`,
+          ? `Hlasový dataset připraven (${job.clip_count} klipů · ${job.total_audio_sec}s).`
+          : `Voice dataset ready (${job.clip_count} clips · ${job.total_audio_sec}s).`,
       );
       void desktopApi.revealInFinder(job.dataset_dir);
     } catch (e) {
@@ -365,6 +365,8 @@ export const VoiceLabView: React.FC<VoiceLabViewProps> = ({
       setSavingProfile(false);
     }
   };
+
+  useEffect(() => { setLastClip(null); }, [selectedId, selectedProfile?.checkpoint_path]);
 
   const handleSpeakTest = async () => {
     if (!selectedProfile || !testText.trim() || synthesizing) return;
@@ -650,7 +652,12 @@ export const VoiceLabView: React.FC<VoiceLabViewProps> = ({
             {lastClip && (
               <div className="pt-2 border-t border-white/[0.07] space-y-2">
                 <div className="flex items-center justify-between text-[11px] font-mono text-[#9AA3B2]">
-                  <span>{lastClip.duration_sec}s · {lastClip.engine_name}</span>
+                  <span>
+                    {lastClip.duration_sec}s · {lastClip.engine_name}
+                    {lastClip.adapter_applied
+                      ? (cs ? ' · Adaptér použit' : ' · Adapter applied')
+                      : (cs ? ' · Bez adaptéru' : ' · No adapter')}
+                  </span>
                   {lastClip.audio_path && (
                     <button
                       type="button"
@@ -753,23 +760,23 @@ export const VoiceLabView: React.FC<VoiceLabViewProps> = ({
             )}
           </div>
 
-          {/* Fine-Tuning / LoRA Dataset Builder + Google Colab GPU */}
+          {/* Speaker Adapter Dataset Builder + Google Colab GPU */}
           {selectedProfile.kind !== 'preset' && (
             <div className="rounded-xl p-3.5 bg-[#111318] border border-white/[0.08] space-y-2 text-[12px]">
               <div className="flex items-center justify-between gap-2">
                 <div className="text-[11px] font-semibold uppercase tracking-wider text-[#687283]">
-                  {cs ? 'Fine-Tuning / LoRA & Google Colab' : 'Fine-Tuning / LoRA & Google Colab'}
+                  {cs ? 'Hlasový adaptér a Google Colab' : 'Speaker adapter and Google Colab'}
                 </div>
                 {selectedProfile.checkpoint_path && (
                   <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
-                    {cs ? 'LoRA aktivní' : 'LoRA Active'}
+                    {cs ? 'Adaptér uložen' : 'Adapter stored'}
                   </span>
                 )}
               </div>
               <p className="text-[11.5px] text-[#9AA3B2] leading-relaxed">
                 {cs
-                  ? 'Rozseká nahrávku na 8s 24kHz klipy a vygeneruje hotový Google Colab GPU notebook pro vašich 200 Compute Units v Google AI Pro.'
-                  : 'Slices audio into 8s 24kHz clips and exports a ready-to-run Google Colab L4/A100 notebook for your Google AI Pro Compute Units.'}
+                  ? 'Notebook zprůměruje hlasové charakteristiky z více klipů. Nový adaptér z balíčku ZIP používá místní Chatterbox s referenčním WAV. Starší soubory PT se jen ukládají.'
+                  : 'The notebook averages speaker embeddings across clips. Local Chatterbox uses the new ZIP adapter with a reference WAV. Legacy PT files are stored only.'}
               </p>
               <button
                 type="button"
@@ -782,8 +789,8 @@ export const VoiceLabView: React.FC<VoiceLabViewProps> = ({
                     ? 'Připravuji dataset…'
                     : 'Building dataset…'
                   : cs
-                    ? '+ Vytvořit LoRA dataset z nahrávky'
-                    : '+ Build LoRA Dataset from Audio'}
+                    ? '+ Vytvořit hlasový dataset z nahrávky'
+                    : '+ Build Voice Dataset from Audio'}
               </button>
 
               <div className="grid grid-cols-1 gap-1.5 pt-1">
@@ -799,8 +806,8 @@ export const VoiceLabView: React.FC<VoiceLabViewProps> = ({
                       void desktopApi.revealInFinder(res.export_dir);
                       onToast(
                         cs
-                          ? `Colab LoRA notebook vytvořen (${res.item_count} klipů, ~${res.estimated_gpu_minutes} min na L4 GPU).`
-                          : `Colab LoRA notebook exported (${res.item_count} clips, ~${res.estimated_gpu_minutes} min on L4 GPU).`,
+                          ? `Colab notebook vytvořen (${res.item_count} klipů, ~${res.estimated_gpu_minutes} min na L4 GPU).`
+                          : `Colab notebook exported (${res.item_count} clips, ~${res.estimated_gpu_minutes} min on L4 GPU).`,
                       );
                     } catch (e) {
                       onToast(e instanceof Error ? e.message : String(e));
@@ -836,8 +843,8 @@ export const VoiceLabView: React.FC<VoiceLabViewProps> = ({
                       setTrainingJobs(jobs);
                       onToast(
                         cs
-                          ? 'Natrénovaný Colab LoRA checkpoint naimportován do profilu hlasu.'
-                          : 'Trained Colab LoRA checkpoint imported into voice profile.',
+                          ? 'Adaptér z Colabu byl uložen k profilu. Použití ověříte u testovací nahrávky.'
+                          : 'Colab adapter saved. Check the test clip to verify use.',
                       );
                     } catch (e) {
                       onToast(e instanceof Error ? e.message : String(e));

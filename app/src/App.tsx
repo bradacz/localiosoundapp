@@ -188,13 +188,27 @@ export const App: React.FC = () => {
   const [queue, setQueue] = useState<UploadQueueRecord[]>([]);
   const [generationJobs, setGenerationJobs] = useState<GenerationJobRecord[]>([]);
   const [queuePaused, setQueuePaused] = useState(false);
-  const queuePausedRef = useRef(false);
-  queuePausedRef.current = queuePaused;
+  // Pause only the submitted batches in this window. Reopening the app must
+  // never launch an unrelated, potentially paid, job from an earlier session.
+  const queuePause = useRef<{ wait: Promise<void>; resume: () => void } | null>(null);
+  const toggleQueuePause = () => {
+    const paused = queuePause.current;
+    if (paused) {
+      queuePause.current = null;
+      paused.resume();
+    } else {
+      let resume!: () => void;
+      const wait = new Promise<void>((resolve) => { resume = resolve; });
+      queuePause.current = { wait, resume };
+    }
+    setQueuePaused(queuePause.current !== null);
+  };
   const [collections, setCollections] = useState<CollectionRecord[]>([]);
   const [savedFilters, setSavedFilters] = useState<SavedFilterRecord[]>([]);
   const [revisionSeed, setRevisionSeed] = useState<{ trackId: string; label: string } | null>(null);
   const [templateSeed, setTemplateSeed] = useState<PromptTemplateRecord | null>(null);
   const [account, setAccount] = useState<AccountOverview | null>(null);
+  const accountUploads = queue.filter((item) => account && item.account_id === account.user.id);
   const [verifiedTrackIds, setVerifiedTrackIds] = useState<Set<string>>(() => new Set());
   const [syncAttempted, setSyncAttempted] = useState(false);
   const [curatorItems, setCuratorItems] = useState<CuratorQueueItem[]>([]);
@@ -1276,6 +1290,31 @@ export const App: React.FC = () => {
     [lang, refreshCore, showToast],
   );
 
+  const runSubmittedBatch = async (
+    jobs: GenerationJobRecord[], sessionId: string, assignSlots: boolean,
+  ) => {
+    const slots: SlotId[] = ['A', 'B', 'C', 'D'];
+    let completed = 0;
+    for (const [i, job] of jobs.entries()) {
+      await refreshCore();
+      while (queuePause.current) await queuePause.current.wait;
+      try {
+        // Recheck the stored state in the same command that claims the job.
+        // Cancelled, manually run and failed jobs must not be retried on resume.
+        const created = await desktopApi.runGenerationJob(job.id, false, true);
+        completed += 1;
+        if (activeSessionIdRef.current === sessionId) {
+          setSelectedTakeId(created.id);
+          if (assignSlots && i < slots.length) assignAndPlay(created, slots[i], undefined, i === 0);
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (!/JOB_(CANCELLED|NOT_QUEUED)/.test(msg)) showToast(msg);
+      }
+    }
+    return completed;
+  };
+
   const handleGenerate = async (payload: ComposerPayload) => {
     if (!activeSessionId) return;
     const targetSessionId = activeSessionId;
@@ -1322,34 +1361,7 @@ export const App: React.FC = () => {
         : [];
 
       if (enqueued.length > 0) {
-        await refreshCore();
-        for (let i = 0; i < enqueued.length; i++) {
-          if (queuePausedRef.current) {
-            showToast(lang === 'cs' ? 'Fronta generování pozastavena.' : 'Generation queue paused.');
-            break;
-          }
-          // Re-check persisted queue status so cancelled jobs are never started
-          const freshJobs = await desktopApi.listGenerationQueue(200).catch(() => []);
-          const freshJob = freshJobs.find((j) => j.id === enqueued[i].id);
-          if (freshJob?.status === 'cancelled') {
-            continue;
-          }
-          try {
-            const created = await desktopApi.runGenerationJob(enqueued[i].id, false);
-            if (activeSessionIdRef.current === targetSessionId) {
-              setSelectedTakeId(created.id);
-              if (enqueued.length > 1 && i < slots.length) {
-                assignAndPlay(created, slots[i], undefined, i === 0);
-              }
-            }
-          } catch (jobErr) {
-            const msg = jobErr instanceof Error ? jobErr.message : String(jobErr);
-            if (msg.includes('JOB_CANCELLED')) {
-              continue;
-            }
-            showToast(msg);
-          }
-        }
+        await runSubmittedBatch(enqueued, targetSessionId, enqueued.length > 1);
       } else {
         const energies = [2, 3, 4, 5];
         for (let i = 0; i < payload.variants; i++) {
@@ -1450,29 +1462,7 @@ export const App: React.FC = () => {
 
       let createdCount = 0;
       if (enqueued.length > 0) {
-        await refreshCore();
-        for (let i = 0; i < enqueued.length; i++) {
-          if (queuePausedRef.current) {
-            showToast(lang === 'cs' ? 'Fronta generování pozastavena.' : 'Generation queue paused.');
-            break;
-          }
-          const freshJobs = await desktopApi.listGenerationQueue(200).catch(() => []);
-          const freshJob = freshJobs.find((j) => j.id === enqueued[i].id);
-          if (freshJob?.status === 'cancelled') continue;
-          try {
-            const created = await desktopApi.runGenerationJob(enqueued[i].id, false);
-            createdCount += 1;
-            if (activeSessionIdRef.current === targetSessionId) {
-              setSelectedTakeId(created.id);
-              if (i < slots.length) {
-                assignAndPlay(created, slots[i], undefined, i === 0);
-              }
-            }
-          } catch (jobErr) {
-            const msg = jobErr instanceof Error ? jobErr.message : String(jobErr);
-            if (!msg.includes('JOB_CANCELLED')) showToast(msg);
-          }
-        }
+        createdCount = await runSubmittedBatch(enqueued, targetSessionId, true);
       } else {
         for (let i = 0; i < payload.variants; i++) {
           const created = await desktopApi.generateTrack({
@@ -1854,7 +1844,7 @@ export const App: React.FC = () => {
           setSignInTrigger((n) => n + 1);
         }}
         queueCount={
-          queue.filter((q) => q.status !== 'completed').length +
+          accountUploads.filter((q) => q.status !== 'completed').length +
           generationJobs.filter((j) => ['queued', 'running', 'failed', 'unknown_outcome'].includes(j.status)).length
         }
       />
@@ -2234,9 +2224,11 @@ export const App: React.FC = () => {
                   onOpenVideoTimeline={() => setVideoTimelineOpen(true)}
                   waveformStyle={waveformStyle}
                   onPublish={async (args) => {
+                    if (!account) throw new Error(lang === 'cs' ? 'Přihlaste se prosím.' : 'Please sign in.');
                     const targetTakeId = args.take_id;
                     try {
                       const res = await desktopApi.publishTrack({
+                        account_id: account.user.id,
                         take_id: targetTakeId,
                         cut_id: args.cut_id,
                         target_visibility: args.target_visibility,
@@ -2305,13 +2297,13 @@ export const App: React.FC = () => {
               activeEngineId={activeVoiceEngineId}
               waveformStyle={waveformStyle}
               inspectorOpen={inspectorOpen}
-              onCreateAudiobookProject={async (title) => {
+              onCreateAudiobookProject={async (title, source_language, target_language) => {
                 const created = await voiceApi.createProject({
                   kind: 'audiobook',
                   title,
-                  source_language: 'en',
-                  target_language: 'en',
-                  default_voice_profile_id: voiceProfiles[0]?.id ?? null,
+                  source_language,
+                  target_language,
+                  default_voice_profile_id: voiceProfiles.find((p) => p.language === target_language)?.id ?? voiceProfiles[0]?.id ?? null,
                 });
                 await refreshVoiceCore();
                 setActiveSpeechProjectId(created.id);
@@ -2335,14 +2327,14 @@ export const App: React.FC = () => {
               profiles={voiceProfiles}
               activeEngineId={activeVoiceEngineId}
               inspectorOpen={inspectorOpen}
-              onCreateDubProject={async (title, videoPath) => {
+              onCreateDubProject={async (title, videoPath, source_language, target_language) => {
                 const created = await voiceApi.createProject({
                   kind: 'video_dub',
                   title,
-                  source_language: 'en',
-                  target_language: 'en',
+                  source_language,
+                  target_language,
                   source_video_path: videoPath,
-                  default_voice_profile_id: voiceProfiles[0]?.id ?? null,
+                  default_voice_profile_id: voiceProfiles.find((p) => p.language === target_language)?.id ?? voiceProfiles[0]?.id ?? null,
                 });
                 await refreshVoiceCore();
                 setActiveSpeechProjectId(created.id);
@@ -2452,10 +2444,10 @@ export const App: React.FC = () => {
           {section === 'queue' && (
             <QueueView
               lang={lang}
-              items={queue}
+              items={accountUploads}
               generationJobs={generationJobs}
               queuePaused={queuePaused}
-              onToggleQueuePaused={() => setQueuePaused((p) => !p)}
+              onToggleQueuePaused={toggleQueuePause}
               onRunGenerationJob={handleRunGenerationJob}
               onCancelGenerationJob={async (jobId) => {
                 await desktopApi.cancelGenerationJob(jobId);
@@ -2675,7 +2667,7 @@ export const App: React.FC = () => {
         session={activeSession}
         onClose={() => setBackupOpen(false)}
         onRestored={async (restored) => {
-          await refreshCore();
+          await Promise.all([refreshCore(), refreshVoiceCore()]);
           setActiveSessionId(restored.id);
           setSection('studio');
           showToast(

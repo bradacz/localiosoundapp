@@ -7,7 +7,7 @@ LocalioSound Studio distributes cross-platform installers and signed **Tauri 2 i
 - **Storage Zone:** `localiosound-releases` (region `DE` / Frankfurt, host `storage.bunnycdn.com`)
 - **Pull Zone CDN:** `localiosound-releases.b-cdn.net`
 - **Custom Domain:** `https://releases.localiosound.com` (Cloudflare DNS-only `CNAME`, Bunny Free Let's Encrypt SSL + Force SSL enabled)
-- **GitHub Variables & Secrets:** all configured (`BUNNY_CDN_URL`, `BUNNY_STORAGE_ZONE`, `BUNNY_STORAGE_HOST`, `TAURI_UPDATER_PUBKEY`, `BUNNY_STORAGE_ACCESS_KEY`, `BUNNY_API_KEY`, `TAURI_SIGNING_PRIVATE_KEY`)
+- **GitHub Variables & Secrets:** all configured (`BUNNY_CDN_URL`, `BUNNY_STORAGE_ZONE`, `BUNNY_STORAGE_HOST`, `TAURI_UPDATER_PUBKEY`, `BUNNY_STORAGE_ACCESS_KEY`, `TAURI_SIGNING_PRIVATE_KEY`)
 - Keep an encrypted backup of the active updater key and store its passphrase separately. Never commit either one.
 
 The Studio website loads the installer index from
@@ -29,7 +29,12 @@ signatures authenticate application updates and are separate from operating syst
    - Option B: Use the default Bunny CDN URL, e.g., `https://localiosound-releases.b-cdn.net`.
 3. Copy your credentials:
    - **Storage Zone Password** (under *FTP & API Access* — NOT the main account API key) → used for `BUNNY_STORAGE_ACCESS_KEY`.
-   - **Account API Key** (optional, under *Account → API*) → used for `BUNNY_API_KEY` to purge cached `latest.json` and `downloads.json` right after upload.
+4. Enable CORS for the JSON extension. The StudioReleaseManifests edge rule matches
+   `https://releases.localiosound.com/releases/latest.json` and
+   `https://releases.localiosound.com/releases/latest/downloads.json`. Set the CDN cache time
+   to 15 seconds and the browser Cache-Control override to `no-store, max-age=0`.
+   Keep the default long cache time on versioned packages. The release workflow needs only
+   the storage credential and verifies the public feeds after the cache interval.
 
 ---
 
@@ -67,7 +72,6 @@ In your GitHub repository go to **Settings → Secrets and variables → Actions
 | `BUNNY_STORAGE_ACCESS_KEY` | Yes | Storage Zone password (*FTP & API Access*) |
 | `TAURI_SIGNING_PRIVATE_KEY` | Yes | Full text content of `~/.tauri/localiosound.key` |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | If set | Password protecting the private key |
-| `BUNNY_API_KEY` | Optional | Account API key for automatic CDN cache purge of `latest.json` |
 | `APPLE_CERTIFICATE` / `APPLE_CERTIFICATE_PASSWORD` / `APPLE_SIGNING_IDENTITY` / `APPLE_ID` / `APPLE_PASSWORD` / `APPLE_TEAM_ID` | Optional | macOS code signing & notarization |
 
 ---
@@ -106,8 +110,8 @@ releases/
 3. Check all five installers and three updater artifacts. Verify the signed update on an isolated
    client, including rejection of an altered download. The publisher rejects incomplete releases.
 4. To release publicly, run the workflow on `main` with `publish_to_bunny` on. The publication job
-   uploads installers and signatures before switching the two manifest URLs. The CDN cache for
-   those manifest URLs is purged when the Bunny API key is configured.
+   uploads installers and signatures before switching the two manifest URLs. The public check waits for
+   both URLs to refresh and checks the package lengths and catalog CORS.
 5. After release, check both manifests and the links on Studio. Confirm CORS with an
    `Origin: https://studio.localiosound.com` request to the downloads manifest and compare the
    downloaded files to `SHA256SUMS.txt`.

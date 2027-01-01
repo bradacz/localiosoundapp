@@ -75,9 +75,10 @@ pub struct VoiceSynthesizeClipResult {
     pub peaks_hex: String,
     pub normalized_text: String,
     pub engine_name: String,
+    pub adapter_applied: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdateSpeechSegmentInput {
     pub id: String,
     pub speaker_label: Option<String>,
@@ -344,7 +345,7 @@ pub async fn synthesize_voice_clip_cmd(
     let job_id = format!("vc_{}", Uuid::new_v4().simple());
     let ffmpeg = resolve_custom_ffmpeg(&state);
 
-    let wav_bytes = synthesize_voice_wav(SynthesizeVoiceParams {
+    let (wav_bytes, adapter_applied) = crate::voice::synthesize_with_status(SynthesizeVoiceParams {
         engine: &engine,
         secret: secret.as_deref(),
         profile: &profile,
@@ -367,6 +368,7 @@ pub async fn synthesize_voice_clip_cmd(
     let peaks_hex = extract_wav_peaks_hex(&wav_bytes, DEFAULT_WAVEFORM_PEAK_BINS);
 
     Ok(VoiceSynthesizeClipResult {
+        adapter_applied,
         audio_path: out_path.to_string_lossy().to_string(),
         duration_sec: (qa.duration_sec * 10.0).round() / 10.0,
         peaks_hex,
@@ -443,6 +445,7 @@ pub fn send_voice_clip_to_session_cmd(
         color_label: Some("green".into()),
         revision_of_track_id: None,
         original_file_path: None,
+        mix_sources: vec![],
         source_origin_kind: "voice_generated".into(),
         created_at: now.clone(),
         updated_at: now,
@@ -598,6 +601,7 @@ pub fn import_audiobook_source_cmd(
     project_id: String,
     file_path: Option<String>,
     raw_text: Option<String>,
+    replace_version: Option<String>,
 ) -> Result<SpeechProjectDetail, String> {
     let parsed = if let Some(path) = file_path.filter(|p| !p.trim().is_empty()) {
         parse_audiobook_file(Path::new(&path))?
@@ -616,14 +620,15 @@ pub fn import_audiobook_source_cmd(
         .get_speech_project(&project_id)?
         .ok_or_else(|| "Speech project not found.".to_string())?;
     let rules = db.list_pronunciation_rules(Some(&project_id))?;
-    db.clear_project_chapters_and_segments(&project_id)?;
+    let mut chapters = Vec::new();
+    let mut segments = Vec::new();
 
     let now = Utc::now().to_rfc3339();
     let mut global_order = 0i32;
 
     for (ch_idx, ch) in parsed.iter().enumerate() {
         let ch_id = format!("ch_{}", Uuid::new_v4().simple());
-        db.insert_speech_chapter(&SpeechChapterRecord {
+        chapters.push(SpeechChapterRecord {
             id: ch_id.clone(),
             project_id: project_id.clone(),
             order_index: ch_idx as i32,
@@ -631,10 +636,10 @@ pub fn import_audiobook_source_cmd(
             pause_before_ms: 500,
             pause_after_ms: 1500,
             created_at: now.clone(),
-        })?;
+        });
         for seg_text in &ch.segments {
             let norm = normalize_speech_text(seg_text, &project.target_language, &rules);
-            db.upsert_speech_segment(&SpeechSegmentRecord {
+            segments.push(SpeechSegmentRecord {
                 id: format!("seg_{}", Uuid::new_v4().simple()),
                 project_id: project_id.clone(),
                 chapter_id: Some(ch_id.clone()),
@@ -663,11 +668,12 @@ pub fn import_audiobook_source_cmd(
                 spoken_transcript: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
-            })?;
+            });
             global_order += 1;
         }
     }
 
+    db.replace_speech_content(&project_id, replace_version.as_deref(), &chapters, &segments)?;
     let updated = db
         .get_speech_project(&project_id)?
         .ok_or_else(|| "Project missing after import".to_string())?;
@@ -692,41 +698,102 @@ pub fn update_speech_segment_cmd(
         .unwrap_or("en");
     let rules = db.list_pronunciation_rules(Some(&seg.project_id))?;
 
+    apply_segment_edit(&mut seg, input, lang, &rules)?;
+    db.upsert_speech_segment(&seg)?;
+    Ok(seg)
+}
+
+fn apply_segment_edit(
+    seg: &mut SpeechSegmentRecord,
+    input: UpdateSpeechSegmentInput,
+    lang: &str,
+    rules: &[PronunciationRuleRecord],
+) -> Result<(), String> {
+    let mut changed = false;
     if let Some(spk) = input.speaker_label {
         seg.speaker_label = spk;
     }
     if let Some(vp) = input.voice_profile_id {
-        seg.voice_profile_id = if vp.trim().is_empty() { None } else { Some(vp) };
+        let voice_id = if vp.trim().is_empty() { None } else { Some(vp) };
+        changed |= seg.voice_profile_id != voice_id;
+        seg.voice_profile_id = voice_id;
     }
     if let Some(txt) = input.target_text {
+        if txt.trim().is_empty() {
+            return Err("Segment text cannot be empty.".into());
+        }
+        let normalized = normalize_speech_text(&txt, lang, rules);
+        changed |= seg.target_text != txt || seg.normalized_text != normalized;
         seg.target_text = txt;
-        seg.normalized_text = normalize_speech_text(&seg.target_text, lang, &rules);
+        seg.normalized_text = normalized;
     }
     if let Some(em) = input.emotion_hint {
+        changed |= seg.emotion_hint != em;
         seg.emotion_hint = em;
     }
     if let Some(spd) = input.speed_ratio {
-        seg.speed_ratio = spd.clamp(0.75, 1.35);
+        let speed = spd.clamp(0.75, 1.35);
+        changed |= seg.speed_ratio != speed;
+        seg.speed_ratio = speed;
     }
     if let Some(pause) = input.pause_after_ms {
         seg.pause_after_ms = pause.clamp(0, 4000);
     }
-    if let Some(take_idx) = input.active_take_index {
-        let hist: Vec<SpeechTakeHistoryEntry> =
-            serde_json::from_str(&seg.take_history_json).unwrap_or_default();
-        if let Some(found) = hist.iter().find(|h| h.take_index == take_idx) {
+    let selected_take = input.active_take_index.filter(|&index| seg.active_take_index != index);
+    if changed || selected_take.is_some() {
+        let mut history: Vec<SpeechTakeHistoryEntry> = serde_json::from_str(&seg.take_history_json)
+            .map_err(|e| format!("Cannot read speech take history: {e}"))?;
+        if changed {
+            // Preserve even a legacy active recording with no history entry.
+            if let Some(path) = seg.audio_path.take() {
+                if !history.iter().any(|take| take.audio_path == path) {
+                    let index = seg.active_take_index.max(1);
+                    seg.take_count = seg.take_count.max(index);
+                    history.push(SpeechTakeHistoryEntry {
+                        stale: true, take_index: index, audio_path: path,
+                        duration_sec: seg.audio_duration_sec.unwrap_or_default(),
+                        peaks_hex: seg.peaks_hex.clone().unwrap_or_default(),
+                        engine_name: "Previous take".into(), created_at: seg.updated_at.clone(),
+                    });
+                }
+            }
+            for take in &mut history {
+                take.stale = true;
+            }
+            seg.take_history_json = serde_json::to_string(&history).map_err(|e| e.to_string())?;
+            seg.active_take_index = 0;
+            seg.audio_duration_sec = None;
+            seg.peaks_hex = None;
+            seg.status = "draft".into();
+        } else if let Some(index) = selected_take {
+            let found = history.iter().find(|h| h.take_index == index && !h.stale)
+                .ok_or_else(|| "This take is missing or outdated. Generate a new take.".to_string())?;
             seg.active_take_index = found.take_index;
             seg.audio_path = Some(found.audio_path.clone());
             seg.audio_duration_sec = Some(found.duration_sec);
             seg.peaks_hex = Some(found.peaks_hex.clone());
+            seg.status = "ready".into();
         }
-    }
-    if let Some(st) = input.status {
-        seg.status = st;
+        seg.qa_wer = None;
+        seg.qa_notes = None;
+        seg.spoken_transcript = None;
+    } else if let Some(status) = input.status {
+        if seg.audio_path.is_none() && matches!(status.as_str(), "ready" | "approved") {
+            return Err("Generate a recording before marking this segment ready.".into());
+        }
+        seg.status = status;
     }
     seg.updated_at = Utc::now().to_rfc3339();
-    db.upsert_speech_segment(&seg)?;
-    Ok(seg)
+    Ok(())
+}
+
+// The DB mutex is released during external calls. Never reinstate a deleted or edited segment.
+fn ensure_current_segment(db: &crate::db::StudioDb, seg: &SpeechSegmentRecord) -> Result<(), String> {
+    if db.get_speech_segment(&seg.id)?.is_some_and(|s| s.updated_at == seg.updated_at) {
+        Ok(())
+    } else {
+        Err("Segment changed during processing. Refresh and retry.".into())
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -789,15 +856,20 @@ pub async fn generate_speech_segment_cmd(
     let seg_dir = state.media_dir.join("speech").join(&project.id);
     fs::create_dir_all(&seg_dir).map_err(|e| e.to_string())?;
     let out_path = seg_dir.join(format!("{job_id}.wav"));
-    fs::write(&out_path, &wav_bytes).map_err(|e| e.to_string())?;
 
     let qa = analyze_wav_qa(&wav_bytes, 10);
     let peaks = extract_wav_peaks_hex(&wav_bytes, DEFAULT_WAVEFORM_PEAK_BINS);
     let now = Utc::now().to_rfc3339();
 
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    ensure_current_segment(&db, &seg)?;
+    fs::write(&out_path, &wav_bytes).map_err(|e| e.to_string())?;
+    seg.qa_wer = None;
+    seg.spoken_transcript = None;
     let mut hist: Vec<SpeechTakeHistoryEntry> =
         serde_json::from_str(&seg.take_history_json).unwrap_or_default();
     hist.push(SpeechTakeHistoryEntry {
+        stale: false,
         take_index: next_take_idx,
         audio_path: out_path.to_string_lossy().to_string(),
         duration_sec: (qa.duration_sec * 10.0).round() / 10.0,
@@ -841,7 +913,6 @@ pub async fn generate_speech_segment_cmd(
         seg.qa_notes = Some(format!("DSP clean · {:.1} LUFS", qa.estimated_lufs));
     }
 
-    let db = state.db.lock().map_err(|e| e.to_string())?;
     db.upsert_speech_segment(&seg)?;
     Ok(seg)
 }
@@ -880,6 +951,7 @@ pub async fn verify_speech_segment_qa_cmd(
         secret.as_deref(),
         Path::new(audio_path),
         &project.target_language,
+        resolve_custom_ffmpeg(&state).as_deref(),
     )
     .await?;
 
@@ -903,9 +975,9 @@ pub async fn verify_speech_segment_qa_cmd(
         seg.status = "ready".into();
         seg.qa_notes = Some(format!("Whisper verified · {:.0}% match", (1.0 - wer).max(0.0) * 100.0));
     }
-    seg.updated_at = Utc::now().to_rfc3339();
-
     let db = state.db.lock().map_err(|e| e.to_string())?;
+    ensure_current_segment(&db, &seg)?;
+    seg.updated_at = Utc::now().to_rfc3339();
     db.upsert_speech_segment(&seg)?;
     Ok(seg)
 }
@@ -937,23 +1009,27 @@ pub async fn auto_cast_audiobook_llm_cmd(
     let suggestions = llm_auto_cast_segments(&state.http, &llm, secret.as_deref(), &pairs).await?;
 
     let db = state.db.lock().map_err(|e| e.to_string())?;
+    let tx = db.conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let mut speaker_map: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
     for sug in suggestions {
-        if let Some(mut seg) = db.get_speech_segment(&sug.segment_id)? {
-            seg.speaker_label = sug.speaker.clone();
-            seg.emotion_hint = sug.emotion;
-            let assigned = speaker_map.entry(sug.speaker).or_insert_with(|| {
-                let idx = speaker_map_idx(&voices, seg.speaker_label.as_str());
+        if let Some(original) = segments.iter().take(40).find(|s| s.id == sug.segment_id) {
+            ensure_current_segment(&db, original)?;
+            let mut seg = original.clone();
+            let assigned = speaker_map.entry(sug.speaker.clone()).or_insert_with(|| {
+                let idx = speaker_map_idx(&voices, &sug.speaker);
                 voices.get(idx).map(|v| v.id.clone())
             });
-            if assigned.is_some() {
-                seg.voice_profile_id = assigned.clone();
-            }
-            seg.updated_at = Utc::now().to_rfc3339();
+            apply_segment_edit(&mut seg, UpdateSpeechSegmentInput {
+                speaker_label: Some(sug.speaker),
+                emotion_hint: Some(sug.emotion),
+                voice_profile_id: assigned.clone(),
+                ..Default::default()
+            }, "", &[])?;
             db.upsert_speech_segment(&seg)?;
         }
     }
 
+    tx.commit().map_err(|e| e.to_string())?;
     let project = db
         .get_speech_project(&project_id)?
         .ok_or_else(|| "Project missing".to_string())?;
@@ -999,9 +1075,10 @@ pub fn export_audiobook_cmd(
                 .iter()
                 .filter(|s| s.chapter_id.as_deref() == Some(ch.id.as_str()))
                 .collect();
-            if !ch_segs.is_empty() {
-                grouped.push((ch.title.clone(), ch_segs));
-            }
+            grouped.push((ch.title.clone(), ch_segs));
+        }
+        if grouped.iter().map(|(_, segs)| segs.len()).sum::<usize>() != segments.len() {
+            return Err("Some segments have no matching chapter. Correct their chapter assignment before export.".into());
         }
     }
 
@@ -1048,6 +1125,7 @@ pub async fn transcribe_video_dub_cmd(
     state: State<'_, AppState>,
     project_id: String,
     stt_engine_id: Option<String>,
+    replace_version: Option<String>,
 ) -> Result<SpeechProjectDetail, String> {
     let (project, stt_engine, default_voice) = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
@@ -1078,17 +1156,18 @@ pub async fn transcribe_video_dub_cmd(
         secret.as_deref(),
         Path::new(vocals_path),
         &project.source_language,
+        resolve_custom_ffmpeg(&state).as_deref(),
     )
     .await?;
 
     let db = state.db.lock().map_err(|e| e.to_string())?;
     let rules = db.list_pronunciation_rules(Some(&project_id))?;
-    db.clear_project_chapters_and_segments(&project_id)?;
+    let mut segments = Vec::new();
     let now = Utc::now().to_rfc3339();
 
     for (idx, cue) in stt_res.cues.iter().enumerate() {
         let norm = normalize_speech_text(&cue.text, &project.target_language, &rules);
-        db.upsert_speech_segment(&SpeechSegmentRecord {
+        segments.push(SpeechSegmentRecord {
             id: format!("cue_{}", Uuid::new_v4().simple()),
             project_id: project_id.clone(),
             chapter_id: None,
@@ -1117,9 +1196,10 @@ pub async fn transcribe_video_dub_cmd(
             spoken_transcript: None,
             created_at: now.clone(),
             updated_at: now.clone(),
-        })?;
+        });
     }
 
+    db.replace_speech_content(&project_id, replace_version.as_deref(), &[], &segments)?;
     let updated = db
         .get_speech_project(&project_id)?
         .ok_or_else(|| "Project missing".to_string())?;
@@ -1168,10 +1248,12 @@ pub async fn fit_dub_cue_isochrony_llm_cmd(
     )
     .await?;
 
-    seg.target_text = shortened;
-    seg.normalized_text = normalize_speech_text(&seg.target_text, &project.target_language, &rules);
-    seg.updated_at = Utc::now().to_rfc3339();
     let db = state.db.lock().map_err(|e| e.to_string())?;
+    ensure_current_segment(&db, &seg)?;
+    apply_segment_edit(&mut seg, UpdateSpeechSegmentInput {
+        target_text: Some(shortened),
+        ..Default::default()
+    }, &project.target_language, &rules)?;
     db.upsert_speech_segment(&seg)?;
     Ok(seg)
 }
@@ -1437,4 +1519,86 @@ pub fn preview_normalized_text_cmd(
     let db = state.db.lock().map_err(|e| e.to_string())?;
     let rules = db.list_pronunciation_rules(project_id.as_deref())?;
     Ok(normalize_speech_text(&text, &language, &rules))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::StudioDb;
+
+    fn recorded_segment() -> (StudioDb, SpeechProjectRecord, SpeechSegmentRecord) {
+        let db = StudioDb::open_in_memory().unwrap();
+        let project = db.create_speech_project("audiobook", "Kniha", "cs", "de", None, None).unwrap();
+        db.conn.execute(
+            "INSERT INTO speech_chapters (id, project_id, title, created_at) VALUES ('ch', ?1, 'Kapitola', '1')",
+            [&project.id],
+        ).unwrap();
+        db.conn.execute(
+            "INSERT INTO speech_segments (id, project_id, chapter_id, target_text, normalized_text,
+                audio_path, audio_duration_sec, peaks_hex, take_count, active_take_index, status,
+                qa_wer, qa_notes, spoken_transcript, created_at, updated_at)
+             VALUES ('old', ?1, 'ch', 'Hallo', 'Hallo', 'old.wav', 2, 'ffaa', 1, 1, 'ready',
+                0.1, 'checked', 'Hallo', '1', '1')",
+            [&project.id],
+        ).unwrap();
+        let original = db.get_speech_segment("old").unwrap().unwrap();
+        (db, project, original)
+    }
+
+    #[test]
+    fn replacement_requires_confirmation_and_rolls_back_on_insert_error_or_no_cues() {
+        let (db, project, mut next) = recorded_segment();
+        let id = &project.id;
+        let version = Some(project.updated_at.as_str());
+        next.id = "new".into();
+        next.chapter_id = None;
+        next.updated_at = "2".into();
+        let segments = [next];
+        assert!(db.replace_speech_content(id, None, &[], &segments).is_err());
+        assert!(db.replace_speech_content(id, Some("previous"), &[], &segments).is_err());
+        assert!(db.replace_speech_content(id, version, &[], &[]).is_err());
+        db.conn.execute_batch("CREATE TRIGGER stop_insert BEFORE INSERT ON speech_segments
+            BEGIN SELECT RAISE(FAIL,'simulated write error'); END;").unwrap();
+        let err = db.replace_speech_content(id, version, &[], &segments).unwrap_err();
+        assert!(err.contains("simulated write error"));
+        assert_eq!(db.list_speech_chapters(id).unwrap()[0].title, "Kapitola");
+        assert_eq!(db.list_speech_segments(id).unwrap()[0].audio_path.as_deref(), Some("old.wav"));
+        db.conn.execute_batch("DROP TRIGGER stop_insert").unwrap();
+        db.replace_speech_content(id, version, &[], &segments).unwrap();
+        assert!(db.list_speech_chapters(id).unwrap().is_empty());
+        assert_eq!(db.list_speech_segments(id).unwrap()[0].id, "new");
+        let project = db.get_speech_project(id).unwrap().unwrap();
+        assert_eq!(project.source_language, "cs");
+        assert_eq!(project.target_language, "de");
+    }
+
+    #[test]
+    fn changed_delivery_invalidates_audio_history_and_qa_but_pause_does_not() {
+        let (db, _, original) = recorded_segment();
+        let mut seg = original.clone();
+        let pause = UpdateSpeechSegmentInput { pause_after_ms: Some(50), ..Default::default() };
+        apply_segment_edit(&mut seg, pause, "de", &[]).unwrap();
+        assert_eq!(seg.qa_wer, Some(0.1));
+        assert_eq!(seg.status, "ready");
+        db.upsert_speech_segment(&seg).unwrap();
+        assert!(ensure_current_segment(&db, &original).is_err());
+        for change in [
+            UpdateSpeechSegmentInput { target_text: Some("Grüße".into()), ..Default::default() },
+            UpdateSpeechSegmentInput { voice_profile_id: Some("vp".into()), ..Default::default() },
+            UpdateSpeechSegmentInput { emotion_hint: Some("happy".into()), ..Default::default() },
+            UpdateSpeechSegmentInput { speed_ratio: Some(1.2), ..Default::default() },
+        ] {
+            let mut seg = original.clone();
+            apply_segment_edit(&mut seg, change, "de", &[]).unwrap();
+            assert_eq!(seg.status, "draft");
+            assert!(seg.audio_path.is_none() && seg.audio_duration_sec.is_none() && seg.peaks_hex.is_none());
+            assert!(seg.qa_wer.is_none() && seg.qa_notes.is_none() && seg.spoken_transcript.is_none());
+            assert_eq!(seg.active_take_index, 0);
+            let takes: Vec<SpeechTakeHistoryEntry> = serde_json::from_str(&seg.take_history_json).unwrap();
+            assert!(takes[0].stale);
+            assert_eq!(takes[0].audio_path, "old.wav");
+            let pick = UpdateSpeechSegmentInput { active_take_index: Some(1), ..Default::default() };
+            assert!(apply_segment_edit(&mut seg, pick, "de", &[]).is_err());
+        }
+    }
 }

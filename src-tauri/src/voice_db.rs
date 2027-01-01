@@ -969,24 +969,52 @@ impl StudioDb {
                 ],
             )
             .map_err(|e| e.to_string())?;
-        let _ = self.conn.execute(
+        self.conn.execute(
             "UPDATE speech_projects SET updated_at = ?1 WHERE id = ?2",
             params![seg.updated_at, seg.project_id],
-        );
+        ).map_err(|e| e.to_string())?;
         Ok(())
     }
 
-    pub fn clear_project_chapters_and_segments(&self, project_id: &str) -> Result<(), String> {
+    /// Only replace the exact version the user confirmed, including after a long STT request.
+    pub fn replace_speech_content(
+        &self,
+        project_id: &str,
+        replace_version: Option<&str>,
+        chapters: &[SpeechChapterRecord],
+        segments: &[SpeechSegmentRecord],
+    ) -> Result<(), String> {
+        if segments.is_empty() || segments.iter().any(|s| s.target_text.trim().is_empty()) {
+            return Err("No usable speech segments. Original project kept.".into());
+        }
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let project = self.get_speech_project(project_id)?
+            .ok_or_else(|| "Speech project not found.".to_string())?;
+        if (replace_version.is_some() || project.segment_count > 0 || !self.list_speech_chapters(project_id)?.is_empty())
+            && replace_version != Some(project.updated_at.as_str())
+        {
+            return Err("Refresh the project and confirm replacement of its current contents.".into());
+        }
         self.conn
             .execute("DELETE FROM speech_segments WHERE project_id = ?1", params![project_id])
             .map_err(|e| e.to_string())?;
         self.conn
             .execute("DELETE FROM speech_chapters WHERE project_id = ?1", params![project_id])
             .map_err(|e| e.to_string())?;
-        Ok(())
+        for chapter in chapters {
+            self.insert_speech_chapter(chapter)?;
+        }
+        for seg in segments {
+            self.upsert_speech_segment(seg)?;
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn delete_speech_segment(&self, id: &str) -> Result<(), String> {
+        self.conn.execute(
+            "UPDATE speech_projects SET updated_at = ?1 WHERE id = (SELECT project_id FROM speech_segments WHERE id = ?2)",
+            params![Utc::now().to_rfc3339(), id],
+        ).map_err(|e| e.to_string())?;
         self.conn
             .execute("DELETE FROM speech_segments WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;

@@ -5,6 +5,7 @@ use crate::providers::types::{
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 use uuid::Uuid;
 
@@ -23,6 +24,14 @@ pub struct SessionRecord {
     pub take_count: i64,
     pub approved_count: i64,
     pub deleted_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MixSource {
+    pub take_id: Option<String>,
+    pub provider_origin: String,
+    pub sha256: String,
+    pub public_eligible: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +93,8 @@ pub struct TakeRecord {
     pub original_file_path: Option<String>,
     #[serde(default = "default_origin_generated")]
     pub source_origin_kind: String,
+    #[serde(default)]
+    pub mix_sources: Vec<MixSource>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -152,6 +163,7 @@ pub struct LlmConfigRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadQueueRecord {
     pub id: String,
+    pub account_id: Option<String>,
     pub take_id: String,
     pub cut_id: Option<String>,
     pub target_visibility: String,
@@ -334,30 +346,68 @@ pub struct ProductionAnalytics {
 
 pub struct StudioDb {
     pub(crate) conn: Connection,
+    _queue_lease: Option<File>,
+    pub(crate) recovered_queues: bool,
+}
+
+fn open_lock_file(path: &Path) -> Result<File, String> {
+    OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(path).map_err(|e| format!("Cannot open Studio lock: {e}"))
 }
 
 impl StudioDb {
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_database(path, true)
+    }
+
+    pub fn open_for_mcp(path: &Path) -> Result<Self, String> {
+        Self::open_database(path, false)
+    }
+
+    fn open_database(path: &Path, runs_queues: bool) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Cannot create app data directory: {e}"))?;
         }
+        // Serialize migration and the exclusive-to-shared lock transition.
+        // Every GUI holds a shared lease until exit, including after the
+        // first GUI closes. The OS releases a crashed process's lease.
+        let startup = open_lock_file(&path.with_extension("startup.lock"))?;
+        startup.lock().map_err(|e| e.to_string())?;
         let conn = Connection::open(path).map_err(|e| format!("Cannot open SQLite DB: {e}"))?;
-        let db = Self { conn };
+        let mut db = Self { conn, _queue_lease: None, recovered_queues: false };
         db.init()?;
         db.init_voice_schema()?;
         db.seed_defaults()?;
         db.seed_voice_defaults()?;
         let _ = db.migrate_legacy_private_origins();
-        let _ = db.recover_interrupted_uploads();
-        let _ = db.recover_interrupted_generation_jobs();
+        if runs_queues {
+            let lease = open_lock_file(&path.with_extension("queues.lock"))?;
+            match lease.try_lock() {
+                Ok(()) => {
+                    db.recover_interrupted_uploads()?;
+                    db.recover_interrupted_generation_jobs()?;
+                    db.conn.execute_batch(
+                        "DELETE FROM generation_queue WHERE session_id NOT IN (SELECT id FROM sessions);
+                         UPDATE generation_queue SET status = 'cancelled'
+                         WHERE status = 'queued' AND session_id IN (SELECT id FROM sessions WHERE deleted_at IS NOT NULL);"
+                    ).map_err(|e| e.to_string())?;
+                    db.recovered_queues = true;
+                    lease.unlock().map_err(|e| e.to_string())?;
+                }
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(e)) => return Err(e.to_string()),
+            }
+            lease.lock_shared().map_err(|e| e.to_string())?;
+            db._queue_lease = Some(lease);
+        }
         Ok(db)
     }
 
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|e| format!("Cannot open memory DB: {e}"))?;
-        let db = Self { conn };
+        let db = Self { conn, _queue_lease: None, recovered_queues: false };
         db.init()?;
         db.init_voice_schema()?;
         db.seed_defaults()?;
@@ -609,6 +659,14 @@ impl StudioDb {
         self.ensure_column("takes", "rating", "INTEGER")?;
         self.ensure_column("takes", "color_label", "TEXT")?;
         self.ensure_column("takes", "revision_of_track_id", "TEXT")?;
+        self.ensure_column("takes", "mix_sources_json", "TEXT NOT NULL DEFAULT '[]'")?;
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS stem_hashes (
+                take_id TEXT NOT NULL REFERENCES takes(id) ON DELETE CASCADE,
+                sha256 TEXT NOT NULL,
+                PRIMARY KEY (take_id, sha256)
+            );"
+        ).map_err(|e| e.to_string())?;
         self.ensure_column("takes", "original_file_path", "TEXT")?;
         self.ensure_column("takes", "source_origin_kind", "TEXT NOT NULL DEFAULT 'generated'")?;
         self.ensure_column("take_cuts", "review_note", "TEXT")?;
@@ -617,6 +675,18 @@ impl StudioDb {
         self.ensure_column("take_cuts", "verified_account_id", "TEXT")?;
         self.ensure_column("take_cuts", "deleted_at", "TEXT")?;
         self.ensure_column("sessions", "deleted_at", "TEXT")?;
+        // Apply the same constraints to old databases without rebuilding their queue.
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_generation_queue_session ON generation_queue(session_id, status);
+             CREATE TRIGGER IF NOT EXISTS generation_require_session
+             BEFORE INSERT ON generation_queue
+             WHEN NOT EXISTS (SELECT 1 FROM sessions WHERE id = NEW.session_id AND deleted_at IS NULL)
+             BEGIN SELECT RAISE(ABORT, 'Generation requires an active project.'); END;
+             CREATE TRIGGER IF NOT EXISTS generation_delete_session
+             AFTER DELETE ON sessions
+             BEGIN DELETE FROM generation_queue WHERE session_id = OLD.id; END;"
+        ).map_err(|e| e.to_string())?;
+        self.ensure_column("upload_queue", "account_id", "TEXT")?;
         self.ensure_column("upload_queue", "attest_ai_generated", "INTEGER")?;
         self.ensure_column("upload_queue", "attest_no_third_party_copyright", "INTEGER")?;
         self.ensure_column("upload_queue", "attest_license_grant", "INTEGER")?;
@@ -902,7 +972,50 @@ impl StudioDb {
         Ok(())
     }
 
+    // Direct MCP and interactive generation need the same protection as
+    // queued jobs. Never keep a SQLite transaction open during a render.
+    fn lock_project(&self, id: &str, exclusive: bool) -> Result<Option<File>, String> {
+        use sha2::{Digest, Sha256};
+        let Some(path) = self.conn.path().filter(|p| !p.is_empty()) else {
+            return Ok(None); // In-memory test database.
+        };
+        let lock_dir = Path::new(path).with_extension("session-locks");
+        std::fs::create_dir_all(&lock_dir).map_err(|e| e.to_string())?;
+        let lock = open_lock_file(&lock_dir.join(hex::encode(Sha256::digest(id))))?;
+        let result = if exclusive { lock.try_lock() } else { lock.try_lock_shared() };
+        result.map_err(|e| match e {
+            TryLockError::WouldBlock => "This project is being used by another operation.".to_string(),
+            TryLockError::Error(e) => e.to_string(),
+        })?;
+        Ok(Some(lock))
+    }
+
+    pub fn active_session_lease(&self, id: &str) -> Result<Option<File>, String> {
+        let lock = self.lock_project(id, false)?;
+        if !self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND deleted_at IS NULL)",
+            params![id], |r| r.get::<_, bool>(0),
+        ).map_err(|e| e.to_string())? {
+            return Err("An active project is required.".into());
+        }
+        Ok(lock)
+    }
+
+    fn begin_session_removal(&self, id: &str) -> Result<(Option<File>, rusqlite::Transaction<'_>), String> {
+        let lock = self.lock_project(id, true)?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM generation_queue WHERE session_id = ?1 AND status = 'running')",
+            params![id], |r| r.get::<_, bool>(0),
+        ).map_err(|e| e.to_string())? {
+            return Err("Wait for generation to finish before deleting the project.".into());
+        }
+        Ok((lock, tx))
+    }
+
     pub fn delete_session(&self, id: &str) -> Result<(), String> {
+        let (_lease, tx) = self.begin_session_removal(id)?;
         self.conn
             .execute(
                 "DELETE FROM upload_queue WHERE take_id IN (SELECT id FROM takes WHERE session_id = ?1)",
@@ -936,7 +1049,7 @@ impl StudioDb {
         self.conn
             .execute("DELETE FROM sessions WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
-        Ok(())
+        tx.commit().map_err(|e| e.to_string())
     }
 
     // ---------- Takes ----------
@@ -996,6 +1109,9 @@ impl StudioDb {
             color_label: r.get(48)?,
             revision_of_track_id: r.get(49)?,
             original_file_path: r.get(50)?,
+            mix_sources: serde_json::from_str(&r.get::<_, String>(52)?).map_err(|e|
+                rusqlite::Error::FromSqlConversionFailure(52, rusqlite::types::Type::Text, Box::new(e))
+            )?,
             source_origin_kind: r.get::<_, Option<String>>(51)?.unwrap_or_else(|| "generated".to_string()),
         })
     }
@@ -1007,7 +1123,7 @@ impl StudioDb {
                               external_job_id, file_path, audio_format, file_bytes, sha256, peaks_hex, qa_json,
                               approved, published_track_id, review_status, style_match_json, take_role, created_at, updated_at,
                               requested_duration_sec, published_visibility, review_note, reviewed_at, verified_at, verified_account_id, deleted_at,
-                              branch_name, user_notes, rating, color_label, revision_of_track_id, original_file_path, source_origin_kind
+                              branch_name, user_notes, rating, color_label, revision_of_track_id, original_file_path, source_origin_kind, mix_sources_json
                        FROM takes WHERE deleted_at IS NULL ORDER BY created_at DESC";
         let sql_one = "SELECT id, session_id, parent_take_id, title_en, title_cs, prompt, lyrics, genre, mood, tags_json,
                               bpm, duration_sec, duration_bucket, vocal_mode, vocal_language, voiceover_safe, seed,
@@ -1015,7 +1131,7 @@ impl StudioDb {
                               external_job_id, file_path, audio_format, file_bytes, sha256, peaks_hex, qa_json,
                               approved, published_track_id, review_status, style_match_json, take_role, created_at, updated_at,
                               requested_duration_sec, published_visibility, review_note, reviewed_at, verified_at, verified_account_id, deleted_at,
-                              branch_name, user_notes, rating, color_label, revision_of_track_id, original_file_path, source_origin_kind
+                              branch_name, user_notes, rating, color_label, revision_of_track_id, original_file_path, source_origin_kind, mix_sources_json
                        FROM takes WHERE session_id = ?1 AND deleted_at IS NULL ORDER BY created_at ASC";
         if let Some(sid) = session_id {
             let mut stmt = self.conn.prepare(sql_one).map_err(|e| e.to_string())?;
@@ -1037,13 +1153,27 @@ impl StudioDb {
                         external_job_id, file_path, audio_format, file_bytes, sha256, peaks_hex, qa_json,
                         approved, published_track_id, review_status, style_match_json, take_role, created_at, updated_at,
                         requested_duration_sec, published_visibility, review_note, reviewed_at, verified_at, verified_account_id, deleted_at,
-                        branch_name, user_notes, rating, color_label, revision_of_track_id, original_file_path, source_origin_kind
+                        branch_name, user_notes, rating, color_label, revision_of_track_id, original_file_path, source_origin_kind, mix_sources_json
                  FROM takes WHERE id = ?1",
                 params![id],
                 Self::map_take,
             )
             .optional()
             .map_err(|e| e.to_string())
+    }
+
+    pub fn record_stem_hash(&self, take_id: &str, hash: &str) -> Result<(), String> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO stem_hashes (take_id, sha256) VALUES (?1, ?2)",
+            params![take_id, hash],
+        ).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    pub fn is_known_stem(&self, take_id: &str, hash: &str) -> Result<bool, String> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM stem_hashes WHERE take_id = ?1 AND sha256 = ?2)",
+            params![take_id, hash], |row| row.get(0),
+        ).map_err(|e| e.to_string())
     }
 
     pub fn insert_take(&self, take: &TakeRecord) -> Result<(), String> {
@@ -1057,7 +1187,7 @@ impl StudioDb {
                    external_job_id, file_path, audio_format, file_bytes, sha256, peaks_hex, qa_json,
                    approved, published_track_id, review_status, style_match_json, take_role, created_at, updated_at,
                    requested_duration_sec, published_visibility, review_note, reviewed_at, verified_at, verified_account_id, deleted_at,
-                   branch_name, user_notes, rating, color_label, revision_of_track_id, original_file_path, source_origin_kind
+                   branch_name, user_notes, rating, color_label, revision_of_track_id, original_file_path, source_origin_kind, mix_sources_json
                  ) VALUES (
                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                    ?11, ?12, ?13, ?14, ?15, ?16, ?17,
@@ -1065,7 +1195,7 @@ impl StudioDb {
                    ?25, ?26, ?27, ?28, ?29, ?30, ?31,
                    ?32, ?33, ?34, ?35, ?36, ?37, ?38,
                    ?39, ?40, ?41, ?42, ?43, ?44, ?45,
-                   ?46, ?47, ?48, ?49, ?50, ?51, ?52
+                   ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53
                  )",
                 params![
                     take.id,
@@ -1120,6 +1250,7 @@ impl StudioDb {
                     take.revision_of_track_id,
                     take.original_file_path,
                     if take.source_origin_kind.is_empty() { "generated" } else { take.source_origin_kind.as_str() },
+                    serde_json::to_string(&take.mix_sources).map_err(|e| e.to_string())?,
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -2031,6 +2162,7 @@ impl StudioDb {
             attest_license_grant: r.get::<_, Option<i64>>(14)?.map(|v| v != 0),
             source_sha256: r.get(15)?,
             original_source_sha256: r.get(16)?,
+            account_id: r.get(17)?,
         })
     }
 
@@ -2054,7 +2186,7 @@ impl StudioDb {
                 "SELECT id, take_id, cut_id, target_visibility, idempotency_key, status,
                         error_message, upload_id, track_id, attempts, created_at, updated_at,
                         attest_ai_generated, attest_no_third_party_copyright, attest_license_grant,
-                        source_sha256, original_source_sha256
+                        source_sha256, original_source_sha256, account_id
                  FROM upload_queue WHERE idempotency_key = ?1",
                 params![key],
                 Self::map_upload_queue,
@@ -2065,12 +2197,12 @@ impl StudioDb {
 
     pub fn upsert_upload_queue(&self, item: &UploadQueueRecord) -> Result<(), String> {
         let opt_bool = |b: Option<bool>| b.map(|v| if v { 1i64 } else { 0i64 });
-        self.conn
+        let written = self.conn
             .execute(
                 "INSERT INTO upload_queue
                  (id, take_id, cut_id, target_visibility, idempotency_key, status, error_message, upload_id, track_id, attempts, created_at, updated_at,
-                  attest_ai_generated, attest_no_third_party_copyright, attest_license_grant, source_sha256, original_source_sha256)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                  attest_ai_generated, attest_no_third_party_copyright, attest_license_grant, source_sha256, original_source_sha256, account_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                  ON CONFLICT(idempotency_key) DO UPDATE SET
                    target_visibility = excluded.target_visibility,
                    status = excluded.status,
@@ -2083,7 +2215,8 @@ impl StudioDb {
                    attest_license_grant = excluded.attest_license_grant,
                    source_sha256 = excluded.source_sha256,
                    original_source_sha256 = excluded.original_source_sha256,
-                   updated_at = excluded.updated_at",
+                   updated_at = excluded.updated_at
+                 WHERE upload_queue.account_id IS excluded.account_id AND upload_queue.id = excluded.id",
                 params![
                     item.id,
                     item.take_id,
@@ -2101,10 +2234,14 @@ impl StudioDb {
                     opt_bool(item.attest_no_third_party_copyright),
                     opt_bool(item.attest_license_grant),
                     item.source_sha256,
-                    item.original_source_sha256
+                    item.original_source_sha256,
+                    item.account_id
                 ],
             )
             .map_err(|e| e.to_string())?;
+        if written != 1 {
+            return Err("Upload queue owner or item changed.".into());
+        }
         Ok(())
     }
 
@@ -2115,7 +2252,7 @@ impl StudioDb {
                 "SELECT id, take_id, cut_id, target_visibility, idempotency_key, status,
                         error_message, upload_id, track_id, attempts, created_at, updated_at,
                         attest_ai_generated, attest_no_third_party_copyright, attest_license_grant,
-                        source_sha256, original_source_sha256
+                        source_sha256, original_source_sha256, account_id
                  FROM upload_queue ORDER BY updated_at DESC",
             )
             .map_err(|e| e.to_string())?;
@@ -2241,7 +2378,13 @@ impl StudioDb {
     }
 
     pub fn trash_session(&self, id: &str) -> Result<(), String> {
+        let (_lease, tx) = self.begin_session_removal(id)?;
         let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE generation_queue SET status = 'cancelled', finished_at = ?2, updated_at = ?2
+             WHERE session_id = ?1 AND status = 'queued'",
+            params![id, now],
+        ).map_err(|e| e.to_string())?;
         self.conn
             .execute("UPDATE sessions SET deleted_at = ?2 WHERE id = ?1", params![id, now])
             .map_err(|e| e.to_string())?;
@@ -2258,7 +2401,7 @@ impl StudioDb {
                 params![id, now],
             )
             .map_err(|e| e.to_string())?;
-        Ok(())
+        tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn trash_take(&self, id: &str) -> Result<(), String> {
@@ -2546,7 +2689,7 @@ impl StudioDb {
                             t.external_job_id, t.file_path, t.audio_format, t.file_bytes, t.sha256, t.peaks_hex, t.qa_json,
                             t.approved, t.published_track_id, t.review_status, t.style_match_json, t.take_role, t.created_at, t.updated_at,
                             t.requested_duration_sec, t.published_visibility, t.review_note, t.reviewed_at, t.verified_at, t.verified_account_id, t.deleted_at,
-                            t.branch_name, t.user_notes, t.rating, t.color_label, t.revision_of_track_id, t.original_file_path, t.source_origin_kind
+                            t.branch_name, t.user_notes, t.rating, t.color_label, t.revision_of_track_id, t.original_file_path, t.source_origin_kind, t.mix_sources_json
                      FROM takes t
                      JOIN sessions s ON s.id = t.session_id
                      WHERE t.deleted_at IS NOT NULL AND s.deleted_at IS NULL
@@ -3004,7 +3147,8 @@ impl StudioDb {
                         error_message = NULL,
                         started_at = ?2,
                         updated_at = ?2
-                  WHERE id = ?1 AND status = 'queued'",
+                  WHERE id = ?1 AND status = 'queued'
+                    AND EXISTS (SELECT 1 FROM sessions WHERE id = generation_queue.session_id AND deleted_at IS NULL)",
                 params![id, now],
             )
             .map_err(|e| e.to_string())?;
@@ -3091,7 +3235,8 @@ impl StudioDb {
                         error_message = NULL,
                         idempotency_key = ?2,
                         updated_at = ?3
-                  WHERE id = ?1 AND status IN ('failed', 'unknown_outcome')",
+                  WHERE id = ?1 AND status IN ('failed', 'unknown_outcome')
+                    AND EXISTS (SELECT 1 FROM sessions WHERE id = generation_queue.session_id AND deleted_at IS NULL)",
                 params![id, new_idempotency_key, now],
             )
             .map_err(|e| e.to_string())?;
@@ -3837,6 +3982,7 @@ mod tests {
             color_label: None,
             revision_of_track_id: None,
             original_file_path: None,
+            mix_sources: vec![],
             source_origin_kind: "generated".to_string(),
             created_at: now.clone(),
             updated_at: now,
@@ -3905,6 +4051,7 @@ mod tests {
             color_label: None,
             revision_of_track_id: None,
             original_file_path: None,
+            mix_sources: vec![],
             source_origin_kind: "generated".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -3920,6 +4067,7 @@ mod tests {
 
         // Put t_queued into uploading state with explicit attest_license_grant = false
         db.upsert_upload_queue(&UploadQueueRecord {
+            account_id: None,
             id: "uq_1".to_string(),
             take_id: "t_queued".to_string(),
             cut_id: None,
@@ -4084,6 +4232,7 @@ mod tests {
             color_label: None,
             revision_of_track_id: None,
             original_file_path: None,
+            mix_sources: vec![],
             source_origin_kind: "generated".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -4122,6 +4271,7 @@ mod tests {
             created_at: now.clone(),
         }).unwrap();
         db.upsert_upload_queue(&UploadQueueRecord {
+            account_id: None,
             id: "uq_cut".to_string(),
             take_id: "legacy_parent".to_string(),
             cut_id: Some("cut_q".to_string()),
@@ -4199,6 +4349,7 @@ mod tests {
             color_label: None,
             revision_of_track_id: None,
             original_file_path: None,
+            mix_sources: vec![],
             source_origin_kind: "generated".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -4313,6 +4464,7 @@ mod tests {
             color_label: None,
             revision_of_track_id: None,
             original_file_path: None,
+            mix_sources: vec![],
             source_origin_kind: "generated".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -4435,14 +4587,52 @@ mod tests {
             db.insert_generation_job(&mk_job("j_byok", "byok_cloud", "unknown", "running")).unwrap();
             db.insert_generation_job(&mk_job("j_loc", "local_free", "local_free", "running")).unwrap();
             db.insert_generation_job(&mk_job("j_q", "local_free", "local_free", "queued")).unwrap();
+            db.conn.execute(
+                "INSERT INTO upload_queue (id, take_id, target_visibility, idempotency_key, status, created_at, updated_at)
+                 VALUES ('uq', 't', 'project_private', 'key', 'uploading', ?1, ?1)",
+                params![now],
+            ).unwrap();
+            let mcp = StudioDb::open_for_mcp(&db_path).unwrap();
+            let second = StudioDb::open(&db_path).unwrap();
+            assert!(!mcp.recovered_queues && !second.recovered_queues);
+            assert_eq!(mcp.get_generation_job("j_paid").unwrap().unwrap().status, "running");
+            assert_eq!(second.list_upload_queue().unwrap()[0].status, "uploading");
+            drop(db);
+            // The first GUI closing cannot invalidate the second one's lease.
+            let third = StudioDb::open(&db_path).unwrap();
+            assert!(!third.recovered_queues);
+            assert_eq!(third.get_generation_job("j_loc").unwrap().unwrap().status, "running");
         }
-        // Re-open triggers startup recovery
+        let mcp = StudioDb::open_for_mcp(&db_path).unwrap();
+        assert_eq!(mcp.get_generation_job("j_paid").unwrap().unwrap().status, "running");
+        // Only a new GUI recovers orphaned work. Idle MCP never blocks recovery.
         let db = StudioDb::open(&db_path).unwrap();
+        assert!(db.recovered_queues);
+        assert_eq!(db.list_upload_queue().unwrap()[0].status, "failed");
         assert_eq!(db.get_generation_job("j_paid").unwrap().unwrap().status, "unknown_outcome");
         assert_eq!(db.get_generation_job("j_byok").unwrap().unwrap().status, "unknown_outcome");
         assert_eq!(db.get_generation_job("j_loc").unwrap().unwrap().status, "failed");
         assert_eq!(db.get_generation_job("j_q").unwrap().unwrap().status, "queued");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_render_lease_blocks_project_removal_across_connections() {
+        let dir = std::env::temp_dir().join(format!("ls_session_lease_{}", Uuid::new_v4()));
+        let path = dir.join("studio.db");
+        let db = StudioDb::open(&path).unwrap();
+        let mcp = StudioDb::open_for_mcp(&path).unwrap();
+        let project = db.create_session("Rendering", "", None).unwrap();
+        let lease = mcp.active_session_lease(&project.id).unwrap();
+        assert!(db.trash_session(&project.id).is_err());
+        assert!(db.delete_session(&project.id).is_err());
+        drop(lease);
+        db.trash_session(&project.id).unwrap();
+        assert!(mcp.active_session_lease(&project.id).is_err());
+        db.empty_trash().unwrap();
+        assert!(mcp.active_session_lease(&project.id).is_err());
+        drop((mcp, db));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -4555,6 +4745,7 @@ mod tests {
             color_label: None,
             revision_of_track_id: None,
             original_file_path: None,
+            mix_sources: vec![],
             source_origin_kind: "generated".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -4734,6 +4925,7 @@ mod tests {
             color_label: Some("amber".to_string()),
             revision_of_track_id: None,
             original_file_path: None,
+            mix_sources: vec![],
             source_origin_kind: "generated".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -4817,6 +5009,7 @@ mod tests {
             color_label: None,
             revision_of_track_id: None,
             original_file_path: Some("/tmp/unique_orig.flac".to_string()),
+            mix_sources: vec![],
             source_origin_kind: "imported".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -4908,6 +5101,7 @@ mod tests {
             color_label: None,
             revision_of_track_id: None,
             original_file_path: None,
+            mix_sources: vec![],
             source_origin_kind: "generated".to_string(),
             created_at: now.clone(),
             updated_at: now,
@@ -4987,6 +5181,7 @@ mod tests {
                 color_label: None,
                 revision_of_track_id: None,
                 original_file_path: None,
+                mix_sources: vec![],
                 source_origin_kind: "generated".to_string(),
                 created_at: now.clone(),
                 updated_at: now.clone(),
@@ -5038,7 +5233,7 @@ mod tests {
         db.insert_generation_job(&GenerationJobRecord {
             id: "gj_sm".to_string(),
             batch_id: "b".to_string(),
-            session_id: sess.id,
+            session_id: sess.id.clone(),
             parent_take_id: None,
             revision_of_track_id: None,
             provider_id: "p".to_string(),
@@ -5070,10 +5265,22 @@ mod tests {
         assert!(db.update_generation_job_running("gj_sm").unwrap());
         assert!(!db.update_generation_job_running("gj_sm").unwrap());
         assert!(!db.reset_generation_job_for_retry("gj_sm", "bad_key").unwrap());
+        assert!(db.trash_session(&sess.id).is_err());
+        assert!(db.delete_session(&sess.id).is_err());
 
         db.update_generation_job_failed("gj_sm", "unknown_outcome", "connection closed").unwrap();
         assert!(db.reset_generation_job_for_retry("gj_sm", "orig_idem_key").unwrap());
         assert_eq!(db.get_generation_job("gj_sm").unwrap().unwrap().idempotency_key, "orig_idem_key");
+        let mut job = db.get_generation_job("gj_sm").unwrap().unwrap();
+        job.id = "new_job".into();
+        db.trash_session(&sess.id).unwrap();
+        assert_eq!(db.get_generation_job("gj_sm").unwrap().unwrap().status, "cancelled");
+        assert!(!db.update_generation_job_running("gj_sm").unwrap());
+        assert!(db.insert_generation_job(&job).is_err());
+        db.empty_trash().unwrap();
+        assert!(db.get_generation_job("gj_sm").unwrap().is_none());
+        assert!(!db.update_generation_job_running("gj_sm").unwrap());
+        assert!(db.insert_generation_job(&job).is_err());
     }
 
     #[test]

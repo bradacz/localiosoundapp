@@ -1,86 +1,65 @@
 #!/usr/bin/env python3
-"""Verify the live Studio release and enable JSON CORS on its Bunny Pull Zone if needed."""
+"""Check both public Studio feeds and installer URLs without account credentials."""
 
 import json
 import os
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
+
+from publish_bunny import normalize_version, validate_complete_release
 
 CDN = "https://releases.localiosound.com"
 ORIGIN = "https://studio.localiosound.com"
 CATALOG = CDN + "/releases/latest/downloads.json"
 UPDATES = CDN + "/releases/latest.json"
-ZONE_URL = "https://api.bunny.net/pullzone/7264978"
 
 
-def fetch_json(url, *, headers=None, data=None):
-    request = urllib.request.Request(url, data=data, headers=headers or {})
+def fetch_json(url):
+    request = urllib.request.Request(url, headers={"Origin": ORIGIN})
     with urllib.request.urlopen(request, timeout=30) as response:
-        body = response.read(2_000_000)
-        return (json.loads(body) if body.strip() else None), response.headers
+        return json.load(response), response.headers
 
 
-def verify_catalog(version):
-    catalog, headers = fetch_json(CATALOG, headers={"Origin": ORIGIN})
-    if catalog.get("version") != version:
-        raise ValueError(f"Expected download catalog {version}")
-    return headers.get("Access-Control-Allow-Origin") in (ORIGIN, "*")
-
-
-def enable_json_cors(key):
-    headers = {"AccessKey": key, "Content-Type": "application/json"}
-    zone, _ = fetch_json(ZONE_URL, headers=headers)
-    if zone.get("Name") != "localiosound-releases" or not any(
-        hostname.get("Value") == "releases.localiosound.com"
-        for hostname in zone.get("Hostnames", [])
-    ):
-        raise ValueError("The configured Bunny Pull Zone is not the Studio release zone")
-    existing = zone.get("AccessControlOriginHeaderExtensions") or []
-    extensions = list(existing)
-    if not any(ext.lower().lstrip(".") == "json" for ext in extensions):
-        extensions.append("json")
-    if not zone.get("EnableAccessControlOriginHeader") or extensions != existing:
-        fetch_json(
-            ZONE_URL,
-            headers=headers,
-            data=json.dumps({
-                "EnableAccessControlOriginHeader": True,
-                "AccessControlOriginHeaderExtensions": extensions,
-            }).encode(),
-        )
-    purge = "https://api.bunny.net/purge?url=" + urllib.parse.quote(CATALOG, safe="")
-    fetch_json(purge, headers=headers, data=b"")
-
-
-def wait_for_catalog(version, *, require_cors=False):
-    for _ in range(10):
-        try:
-            cors = verify_catalog(version)
-            if cors or not require_cors:
-                return cors
-        except (urllib.error.URLError, ValueError):
-            pass
-        time.sleep(3)
-    raise SystemExit("Studio download catalog is not available with the expected version and CORS.")
+def verify_release(version):
+    catalog, headers = fetch_json(CATALOG)
+    updater, _ = fetch_json(UPDATES)
+    if catalog.get("version") != version or updater.get("version") != version:
+        raise ValueError(f"Expected both manifests to serve version {version}")
+    if headers.get("Access-Control-Allow-Origin") not in (ORIGIN, "*"):
+        raise ValueError("The Studio download catalog is missing CORS")
+    validate_complete_release({"downloads_manifest": catalog, "latest_manifest": updater})
+    prefix = f"{CDN}/releases/v{version}/"
+    sizes = {item["url"]: item["size_bytes"]
+             for files in catalog["platforms"].values() for item in files}
+    for item in updater["platforms"].values():
+        sizes.setdefault(item["url"], None)
+    sizes[catalog["checksums_url"]] = None
+    for url, size in sizes.items():
+        if not url.startswith(prefix) or "/" in url[len(prefix):]:
+            raise ValueError("Unexpected release URL")
+        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=30) as response:
+            length = int(response.headers.get("Content-Length", 0))
+            if length <= 0 or (size is not None and length != size):
+                raise ValueError(f"Invalid content length for {url}")
 
 
 def main():
     if os.environ["BUNNY_CDN_URL"].rstrip("/") != CDN:
         raise SystemExit("The release URL must match the deployed Studio website.")
-    version = os.environ["RELEASE_VERSION"].removeprefix("v")
-    if not wait_for_catalog(version):
-        key = os.environ.get("BUNNY_API_KEY", "").strip()
-        if not key:
-            raise SystemExit("CORS is missing, and BUNNY_API_KEY is unavailable.")
-        enable_json_cors(key)
-        wait_for_catalog(version, require_cors=True)
-    updater, _ = fetch_json(UPDATES)
-    expected = {"darwin-aarch64", "windows-x86_64", "linux-x86_64"}
-    if updater.get("version") != version or set(updater.get("platforms", {})) != expected:
-        raise SystemExit("Production updater manifest has an unexpected version or platforms.")
-    print(f"Bunny CDN serves both {version} manifests. Browser CORS is enabled for Studio.")
+    version = normalize_version(os.environ["RELEASE_VERSION"])
+    # The StudioReleaseManifests edge rule expires both pointers after 15s.
+    # Retry both together, since the two URLs may be cached at different times.
+    for attempt in range(12):
+        try:
+            verify_release(version)
+        except (urllib.error.URLError, TimeoutError, ValueError) as err:
+            if attempt == 11:
+                raise SystemExit(f"Studio release verification failed: {err}") from err
+            time.sleep(3)
+        else:
+            print(f"Bunny CDN serves both {version} manifests, CORS and all packages.")
+            return
 
 
 if __name__ == "__main__":

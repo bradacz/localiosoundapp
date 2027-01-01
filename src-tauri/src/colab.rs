@@ -228,11 +228,10 @@ pub fn build_voice_lora_notebook(
     voice_id: &str,
     language: &str,
     clip_count: usize,
-    recommended_steps: i32,
 ) -> String {
     let safe_name = voice_name.replace('"', "'");
     let header = md_cell(vec![
-        &format!("# LocalioSound Studio · Voice LoRA / Speaker Adapter ({safe_name})"),
+        &format!("# LocalioSound Studio · Multi-clip speaker adapter ({safe_name})"),
         "",
         "Prepared automatically by **LocalioSound Studio** for **Google Colab GPU (L4 / A100)** — ideal for your **Google AI Pro** monthly Colab Compute Units.",
         "",
@@ -240,10 +239,10 @@ pub fn build_voice_lora_notebook(
         "1. In Google Colab, open **Runtime → Change runtime type → Hardware accelerator: L4 GPU (or A100)**.",
         "2. Run **Cell 1** to verify GPU and install packages.",
         "3. Run **Cell 2** and upload `voice_dataset.zip` (generated right next to this notebook).",
-        "4. Run **Cell 3** to build & fine-tune the high-consistency voice speaker adapter.",
+        "4. Run **Cell 3** to average the speaker embeddings from your clips.",
         "5. Run **Cell 4** to test your voice and download `trained_voice_adapter.zip` back into LocalioSound Studio (**Voice Lab → Import Colab Checkpoint**).",
         "",
-        &format!("- **Voice ID:** `{voice_id}`  |  **Language:** `{language}`  |  **Clips:** `{clip_count}`  |  **Recommended steps:** `{recommended_steps}`"),
+        &format!("- **Voice ID:** `{voice_id}`  |  **Language:** `{language}`  |  **Clips:** `{clip_count}`"),
     ]);
 
     let cell_env = code_cell(
@@ -279,14 +278,17 @@ with zipfile.ZipFile(zip_path, "r") as zf:
     zf.extractall(WORK_DIR)
 
 wavs = sorted(WORK_DIR.rglob("*.wav"))
-print(f"Unpacked {len(wavs)} WAV clips ready for speaker conditioning & fine-tuning.")
+print(f"Unpacked {len(wavs)} WAV clips ready for speaker conditioning.")
 for p in wavs[:5]:
     print(" -", p.name)
 "#,
     );
 
+    let encoded_id = json!(voice_id);
+    let encoded_name = json!(voice_name);
+    let encoded_language = json!(language);
     let cell_train = code_cell(&format!(
-        r#"# 3. Extract multi-clip averaged speaker conditioning & fine-tune adapter
+        r#"# 3. Extract multi-clip averaged speaker conditioning
 import json, time
 import torch
 import torchaudio
@@ -294,10 +296,9 @@ from pathlib import Path
 from tqdm import tqdm
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-VOICE_ID = "{voice_id}"
-VOICE_NAME = "{safe_name}"
-LANGUAGE = "{language}"
-MAX_STEPS = {recommended_steps}
+VOICE_ID = {encoded_id}
+VOICE_NAME = {encoded_name}
+LANGUAGE = {encoded_language}
 
 WORK_DIR = Path("/content/localiosound_voice")
 OUT_DIR = Path("/content/localiosound_output")
@@ -315,7 +316,7 @@ else:
 wav_files = sorted([p for p in WORK_DIR.rglob("*.wav") if p.stat().st_size > 16000])
 assert len(wav_files) > 0, "No valid WAV clips found in dataset."
 
-# Build multi-clip averaged speaker conditioning (dramatically improves long-form audiobook stability)
+# Build multi-clip averaged speaker conditioning
 t3_embs = []
 ve_embs = []
 ref_conds = None
@@ -338,41 +339,30 @@ if ref_conds is not None and ve_embs:
     ref_conds.gen["embedding"] = avg_ve.to(DEVICE)
 
 model.conds = ref_conds
-adapter_path = OUT_DIR / f"{{VOICE_ID}}_speaker_conds.pt"
-torch.save({{
-    "voice_id": VOICE_ID,
-    "voice_name": VOICE_NAME,
-    "language": LANGUAGE,
-    "clip_count": len(wav_files),
-    "multilingual": is_multilingual,
-    "conds": ref_conds,
-    "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-}}, adapter_path)
-
-meta = {{
+assert t3_embs and ve_embs, "This Chatterbox version does not expose both speaker embeddings."
+adapter_path = OUT_DIR / "speaker_adapter.json"
+adapter = {{
     "schema_version": 1,
     "voice_id": VOICE_ID,
-    "voice_name": VOICE_NAME,
-    "language": LANGUAGE,
-    "clip_count": len(wav_files),
-    "steps_target": MAX_STEPS,
-    "adapter_file": adapter_path.name,
+    "multilingual": is_multilingual,
+    "speaker_embedding": avg_t3.flatten().tolist(),
+    "generator_embedding": avg_ve.flatten().tolist(),
 }}
-(OUT_DIR / "adapter_meta.json").write_text(json.dumps(meta, indent=2))
-print("Saved high-consistency multi-clip voice adapter:", adapter_path)
+adapter_path.write_text(json.dumps(adapter, allow_nan=False))
+print("Saved multi-clip voice adapter:", adapter_path)
 "#
     ));
 
-    let cell_test_download = code_cell(&format!(
+    let cell_test_download = code_cell(
         r#"# 4. Preview sample & download trained_voice_adapter.zip back to LocalioSound Studio
 import zipfile
 from IPython.display import Audio, display
 import soundfile as sf
 
-SAMPLE_TEXT = "The harbor was quiet except for the wind tapping gently against the cranes." if "{language}".startswith("en") else "Přístav byl tichý, jen vítr lehce klepal do starých jeřábů."
-gen_kwargs = {{"exaggeration": 0.55}}
+SAMPLE_TEXT = "The harbor was quiet except for the wind tapping gently against the cranes." if LANGUAGE.startswith("en") else "Přístav byl tichý, jen vítr lehce klepal do starých jeřábů."
+gen_kwargs = {"exaggeration": 0.55}
 if is_multilingual:
-    gen_kwargs["language_id"] = "{language}"[:2]
+    gen_kwargs["language_id"] = LANGUAGE[:2]
 
 wav_tensor = model.generate(SAMPLE_TEXT, **gen_kwargs)
 sample_out = OUT_DIR / "preview_sample.wav"
@@ -381,7 +371,7 @@ display(Audio(str(sample_out)))
 
 bundle_out = Path("/content/trained_voice_adapter.zip")
 with zipfile.ZipFile(bundle_out, "w", zipfile.ZIP_DEFLATED) as zf:
-    for f in OUT_DIR.iterdir():
+    for f in [adapter_path, sample_out]:
         zf.write(f, f.name)
 
 print("Ready to import into LocalioSound Studio:", bundle_out)
@@ -391,10 +381,10 @@ try:
 except ImportError:
     pass
 "#
-    ));
+    );
 
     wrap_colab_notebook(
-        &format!("LocalioSound_Voice_LoRA_{}.ipynb", sanitize_slug(voice_name)),
+        &format!("LocalioSound_Speaker_Adapter_{}.ipynb", sanitize_slug(voice_name)),
         vec![header, cell_env, cell_upload, cell_train, cell_test_download],
     )
 }
@@ -606,16 +596,15 @@ pub fn export_voice_lora_colab(
 
     let slug = sanitize_slug(&profile.name);
     let ts = Utc::now().format("%Y%m%d_%H%M%S");
-    let export_dir = out_root.join(format!("{slug}_lora_colab_{ts}"));
+    let export_dir = out_root.join(format!("{slug}_speaker_colab_{ts}"));
     let stage_dir = export_dir.join("_staging");
     let clips_stage = stage_dir.join("clips");
     fs::create_dir_all(&clips_stage).map_err(|e| format!("Cannot create staging dir: {e}"))?;
 
     let mut clip_count: usize = 0;
-    let mut recommended_steps: i32 = 400;
+
 
     if let Some(job) = latest_job {
-        recommended_steps = job.steps_total.clamp(200, 2000);
         let ds_dir = Path::new(&job.dataset_dir);
         if ds_dir.is_dir() {
             let clips_src = ds_dir.join("clips");
@@ -652,7 +641,7 @@ pub fn export_voice_lora_colab(
     if clip_count == 0 {
         let _ = fs::remove_dir_all(&export_dir);
         return Err(
-            "No prepared voice sample or LoRA dataset found for this profile. Add a sample or build a dataset first."
+            "No prepared voice sample or audio dataset found for this profile. Add a sample or build a dataset first."
                 .to_string(),
         );
     }
@@ -679,19 +668,18 @@ pub fn export_voice_lora_colab(
         &profile.id,
         &profile.language,
         clip_count,
-        recommended_steps,
     );
-    let nb_path = export_dir.join("LocalioSound_Voice_LoRA_Colab.ipynb");
+    let nb_path = export_dir.join("LocalioSound_Speaker_Adapter_Colab.ipynb");
     fs::write(&nb_path, nb_content).map_err(|e| format!("Could not write Colab notebook: {e}"))?;
 
     let readme = format!(
-        "LocalioSound Studio — Google Colab Voice LoRA Export\n\
+        "LocalioSound Studio — Google Colab Speaker Adapter Export\n\
          ====================================================\n\
          Voice: {} ({})\n\
          Clips: {}\n\n\
          Steps:\n\
          1. Open https://colab.research.google.com/ and click File -> Upload notebook.\n\
-         2. Upload LocalioSound_Voice_LoRA_Colab.ipynb from this folder.\n\
+         2. Upload LocalioSound_Speaker_Adapter_Colab.ipynb from this folder.\n\
          3. Select Runtime -> Change runtime type -> L4 GPU (included in Google AI Pro 200 Compute Units/month).\n\
          4. Run the cells and upload voice_dataset.zip when prompted.\n\
          5. Download trained_voice_adapter.zip and import it back into LocalioSound Voice Lab.\n",
@@ -708,6 +696,39 @@ pub fn export_voice_lora_colab(
         estimated_gpu_minutes: est_min,
         colab_url: "https://colab.research.google.com/".to_string(),
     })
+}
+
+// Transport numeric data only. Older PyTorch checkpoints remain archival
+// files and are never deserialized or sent to inference services.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SpeakerAdapter {
+    schema_version: u32,
+    voice_id: String,
+    multilingual: bool,
+    speaker_embedding: Vec<f32>,
+    generator_embedding: Vec<f32>,
+}
+
+pub(crate) fn read_speaker_adapter(path: &Path, voice_id: &str) -> Result<SpeakerAdapter, String> {
+    use std::io::Read;
+    let file = fs::File::open(path).map_err(|e| format!("Cannot open speaker adapter: {e}"))?;
+    let mut data = Vec::new();
+    file.take(262145).read_to_end(&mut data).map_err(|e| e.to_string())?;
+    if data.len() > 262144 {
+        return Err("Speaker adapter exceeds 256 KiB.".into());
+    }
+    let adapter: SpeakerAdapter = serde_json::from_slice(&data)
+        .map_err(|e| format!("Invalid speaker adapter: {e}"))?;
+    if adapter.schema_version != 1 || adapter.voice_id != voice_id {
+        return Err("Incompatible speaker adapter or voice profile.".into());
+    }
+    for values in [&adapter.speaker_embedding, &adapter.generator_embedding] {
+        if values.is_empty() || values.len() > 4096 || values.iter().any(|v| !v.is_finite()) {
+            return Err("Invalid speaker embedding.".into());
+        }
+    }
+    Ok(adapter)
 }
 
 pub fn import_voice_colab_checkpoint(
@@ -751,14 +772,18 @@ pub fn import_voice_colab_checkpoint(
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if matches!(e.as_str(), "pt" | "pth" | "safetensors" | "bin" | "ckpt") {
+                if canon_p.file_name().is_some_and(|n| n == "speaker_adapter.json") {
+                    read_speaker_adapter(&canon_p, &profile.id)?;
                     found = Some(canon_p);
                     break;
+                }
+                if matches!(e.as_str(), "pt" | "pth" | "safetensors" | "bin" | "ckpt") {
+                    found = Some(canon_p);
                 }
             }
         }
         found.ok_or_else(|| {
-            "ZIP archive does not contain a .pt / .safetensors / .ckpt voice adapter file."
+            "ZIP archive does not contain speaker_adapter.json or a legacy checkpoint."
                 .to_string()
         })?
     } else if matches!(ext.as_str(), "pt" | "pth" | "safetensors" | "bin" | "ckpt") {
@@ -801,8 +826,8 @@ pub fn import_voice_colab_checkpoint(
     db.upsert_voice_training_job(&job)?;
 
     profile.checkpoint_path = Some(ckpt_str.clone());
-    if profile.kind != "preset" {
-        profile.kind = "finetuned_lora".into();
+    if profile.kind == "finetuned_lora" {
+        profile.kind = "zero_shot_clone".into();
     }
     profile.updated_at = now;
     db.upsert_voice_profile(&profile)?;
@@ -1047,6 +1072,7 @@ pub fn import_audiobook_colab_wavs(
         let mut hist: Vec<SpeechTakeHistoryEntry> =
             serde_json::from_str(&seg.take_history_json).unwrap_or_default();
         hist.push(SpeechTakeHistoryEntry {
+            stale: false,
             take_index: next_idx,
             audio_path: out_wav.to_string_lossy().to_string(),
             duration_sec: dur,
@@ -1055,6 +1081,8 @@ pub fn import_audiobook_colab_wavs(
             created_at: now.clone(),
         });
 
+        seg.qa_wer = None;
+        seg.spoken_transcript = None;
         seg.audio_path = Some(out_wav.to_string_lossy().to_string());
         seg.audio_duration_sec = Some(dur);
         seg.peaks_hex = Some(peaks);
@@ -1095,8 +1123,11 @@ mod tests {
 
     #[test]
     fn generates_valid_colab_notebooks_json() {
-        let nb1 = build_voice_lora_notebook("Emma Narrator", "vp_1", "en", 24, 600);
+        let nb1 = build_voice_lora_notebook("Emma Narrator", "vp_1", "en", 24);
         let parsed1: serde_json::Value = serde_json::from_str(&nb1).expect("valid ipynb");
+        assert!(nb1.contains("speaker_adapter.json"));
+        assert!(!nb1.contains("torch.save"));
+        assert!(!nb1.contains("LoRA"));
         assert_eq!(parsed1["nbformat"], 4);
         assert_eq!(parsed1["metadata"]["accelerator"], "GPU");
         assert!(parsed1["cells"].as_array().unwrap().len() >= 5);
@@ -1220,10 +1251,22 @@ mod tests {
         assert!(updated_seg.audio_path.is_some());
         assert_eq!(updated_seg.take_count, 1);
 
-        // Voice LoRA Colab export also works
+        // Speaker adapter export and import for the selected profile.
         let lora_exp = export_voice_lora_colab(&vp, None, &tmp).unwrap();
         assert!(Path::new(&lora_exp.notebook_path).is_file());
         assert!(Path::new(&lora_exp.bundle_zip_path).is_file());
+
+        let json_path = rend_dir.join("speaker_adapter.json");
+        fs::write(&json_path, json!({
+            "schema_version": 1, "voice_id": vp.id, "multilingual": false,
+            "speaker_embedding": [0.5, 0.1], "generator_embedding": [0.2, -0.5]
+        }).to_string()).unwrap();
+        assert!(read_speaker_adapter(&json_path, "wrong-profile").is_err());
+        let adapter_zip = tmp.join("adapter.zip");
+        create_zip_from_dir(&rend_dir, &adapter_zip).unwrap();
+        let imported = import_voice_colab_checkpoint(&db, &tmp.join("media"), &vp.id, &adapter_zip).unwrap();
+        assert!(imported.checkpoint_path.ends_with("speaker_adapter.json"));
+        assert_ne!(db.get_voice_profile(&vp.id).unwrap().unwrap().kind, "finetuned_lora");
 
         let _ = fs::remove_dir_all(&tmp);
     }

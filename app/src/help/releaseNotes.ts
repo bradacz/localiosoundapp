@@ -9,6 +9,16 @@ export interface BundledReleaseNote {
 const RELEASE_NOTES: Record<Lang, BundledReleaseNote[]> = {
   cs: [
     {
+      version: '1.2.1',
+      date: '2027-01-01',
+      highlights: [
+        'Projektová záloha standardně vynechá hlasové studio. Před exportem lze zkontrolovat seznam souborů a velikost archivu.',
+        'Mixér ověřuje práva všech slyšitelných stop. Přenosy vyžadují souhlas aktuálního účtu.',
+        'Audioknihy a dabing nabízejí volbu jazyků, ochranu při přepisu, kontrolu chybějících vět a export videa v celé délce.',
+        'Spolehlivější přepínání skladeb, obnovení fronty, smyčky videa, náhled masteringu a zpracování příkazů MCP.',
+      ],
+    },
+    {
       version: '1.2.0',
       date: '2026-12-31',
       highlights: [
@@ -16,7 +26,7 @@ const RELEASE_NOTES: Record<Lang, BundledReleaseNote[]> = {
         'Audiobook Studio: import .txt / .md / .epub, rozdělení na kapitoly a věty, EN/CS textový normalizátor + Slovník výslovnosti, LLM Auto-Cast postav, Whisper STT QA (kontrola WER), přehrávání kapitoly a export ACX M4B s kapitolami (-20 LUFS), Podcast MP3 nebo Master WAV.',
         'Video Dabing Studio: 4krokový postup s Demucs/DSP separací M&E (hudba a efekty), Whisper STT + diarizací mluvčích, LLM zkrácením replik na stopáž (Isochrony), synchronizovaným poslechem (Original / Dub Only / Dub + M&E) a exportem MP4 s bezpečným atempo (0,88–1,15×).',
         'Lokální CLI Agenti jako Zero-API-Key Co-pilot (ve stylu T3 Code): automatická detekce přihlášených lokálních CLI (Google Antigravity `agy`, Gemini CLI `gemini`, Claude Code `claude`, OpenAI Codex `codex`) bez sdílení API klíčů a bez shell injection.',
-        'Google Colab GPU integrace (pro Google AI Pro 200 Compute Units/měsíc): 1-klik export připravených .ipynb notebooků + ZIP pro Voice LoRA / Speaker Adapter a dávkový GPU render audioknih (Chatterbox / Kokoro) + 1-klik import checkpointů a WAV segmentů zpět do Studia (se Zip-Slip ochranou).',
+        'Google Colab GPU integrace (pro Google AI Pro 200 Compute Units/měsíc): 1-klik export připravených .ipynb notebooků + ZIP pro Speaker Adapter a dávkový GPU render audioknih (Chatterbox / Kokoro) + 1-klik import checkpointů a WAV segmentů zpět do Studia (se Zip-Slip ochranou).',
         'Vestavěný AI Producent (tlačítko AI Agent v TopBar / ⌘K): kontextový chat napojený na vybraného CLI agenta nebo LLM s klikatelnými návrhy akcí (Style DNA, Composer prompt, Auto-Cast, pravidla výslovnosti, Colab export) — nikdy se nespouští bez potvrzení kliknutím.',
         'Holistický UI/UX redesign celého Studia (sjednocená Style DNA lišta, zjednodušený Composer, doménové záložky v AI Engine Hubu, světlý i tmavý režim), rozšíření MCP serveru na 24 nástrojů (+4 hlasové), Backup Manifest v2 (hudba + hlasy bez tajných klíčů) a lokální Python Voice Worker (voice-worker/server.py).',
       ],
@@ -49,6 +59,16 @@ const RELEASE_NOTES: Record<Lang, BundledReleaseNote[]> = {
   ],
   en: [
     {
+      version: '1.2.1',
+      date: '2027-01-01',
+      highlights: [
+        'Project backups exclude Voice Studio by default. Review files and archive size before export.',
+        'Mixes retain restrictions from all audible tracks. Upload retries require consent from the current account.',
+        'Audiobooks and dubbing now include language selection, safer imports, missing speech checks and full-length video output.',
+        'Improved playback switching, queue resume, video looping, mastering previews and MCP request handling.',
+      ],
+    },
+    {
       version: '1.2.0',
       date: '2026-12-31',
       highlights: [
@@ -56,7 +76,7 @@ const RELEASE_NOTES: Record<Lang, BundledReleaseNote[]> = {
         'Audiobook Studio: .txt / .md / .epub import, chapter & sentence chunking, EN/CS text normalization + Pronunciation Dictionary, LLM Auto-Cast, Whisper STT QA (WER verification), chapter playback, and ACX M4B export with chapters (-20 LUFS), Podcast MP3, or Master WAV.',
         'Video Dubbing Studio: 4-step workflow with Demucs/DSP M&E (Music & Effects) stem separation, Whisper STT + speaker diarization, LLM Isochrony slot shortening, synced Original / Dub Only / Dub + M&E monitoring, and MP4 export with clamped atempo (0.88–1.15x).',
         'Local Subscription CLI Agents (Zero-API-Key Co-pilot): auto-detects locally signed-in Google Antigravity (`agy`), Gemini CLI (`gemini`), Claude Code (`claude`), and OpenAI Codex (`codex`) CLIs directly without shell injection or extra API keys.',
-        'Google Colab GPU Workflows (for Google AI Pro Compute Units): 1-click export of ready-to-run .ipynb notebooks + ZIP bundles for Voice LoRA / Speaker Adapters and batch GPU Audiobook rendering (Chatterbox / Kokoro) + 1-click checkpoint & WAV import back into Studio (with pre-flight Zip-Slip validation).',
+        'Google Colab GPU Workflows (for Google AI Pro Compute Units): 1-click export of ready-to-run .ipynb notebooks + ZIP bundles for Speaker Adapters and batch GPU Audiobook rendering (Chatterbox / Kokoro) + 1-click checkpoint & WAV import back into Studio (with pre-flight Zip-Slip validation).',
         'Built-in AI Producer Agent (`AI Agent` button in TopBar / ⌘K): context-aware chat powered by your chosen CLI Agent or LLM proposing clickable Studio actions (Style DNA, Music Composer prompts, Auto-Cast, pronunciation rules, Colab exports) — never runs without your click.',
         'Holistic Studio UI/UX redesign (merged Style DNA bar, streamlined 2-row Composer, tabbed AI Engine Hub, Dark & Light teal tokens), MCP server expanded to 24 tools (+4 voice tools), Backup Manifest v2 (music + voices without secrets), and companion Python Voice Worker (voice-worker/server.py).',
       ],
