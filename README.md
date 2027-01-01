@@ -98,6 +98,16 @@ claude mcp add --transport http localiosound-studio http://127.0.0.1:43118/mcp \
 
 ## 📸 Screenshots
 
+| Voice Lab · Local Voice Cloning | Audiobook Studio · Chapters, Cast & Colab GPU |
+| --- | --- |
+| <img src="docs/screenshots/voice-lab.png" alt="Voice Lab with local private voice profiles, waveforms, and Quick Test Playground" width="100%" /> | <img src="docs/screenshots/audiobook-studio.png" alt="Audiobook Studio with chapter rail, cast assignments, Auto-Cast, Colab GPU export, Whisper QA, and ACX M4B export" width="100%" /> |
+| Clone any consented voice locally (mic + VU meter or WAV/MP3), test live in the Inspector, or export a Google Colab GPU LoRA notebook. | Import `.txt`/`.md`/`.epub`, run LLM Auto-Cast and Whisper QA, batch-render on Google Colab GPU, and export chaptered ACX M4B. |
+
+| Local CLI Agents (Zero Extra API Keys) | Built-in AI Producer Agent Drawer |
+| --- | --- |
+| <img src="docs/screenshots/providers-cli.png" alt="AI Engine Hub showing auto-detected Local Subscription CLI Agents for Antigravity, Gemini CLI, Claude Code, and Codex" width="100%" /> | <img src="docs/screenshots/producer-agent.png" alt="Built-in AI Producer Agent chat drawer with live session and voice context" width="100%" /> |
+| Auto-detect and connect locally signed-in `agy`, `gemini`, `claude`, and `codex` CLIs in 1 click without paying for extra LLM API keys. | Context-aware AI Producer inside Studio proposing clickable actions (Style DNA, prompts, Auto-Cast, Colab exports) — never runs without your click. |
+
 | Light Mode Studio | Generate in a Similar Style |
 | --- | --- |
 | <img src="docs/screenshots/studio-light.png" alt="LocalioSound Studio Light Mode" width="100%" /> | <img src="docs/screenshots/similar-style.png" alt="Generate in a Similar Style modal with analyzed BPM/key/dynamics profile, audio-to-audio similarity slider, and custom duration/tempo controls" width="100%" /> |
