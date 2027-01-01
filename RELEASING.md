@@ -29,12 +29,19 @@ signatures authenticate application updates and are separate from operating syst
    - Option B: Use the default Bunny CDN URL, e.g., `https://localiosound-releases.b-cdn.net`.
 3. Copy your credentials:
    - **Storage Zone Password** (under *FTP & API Access* — NOT the main account API key) → used for `BUNNY_STORAGE_ACCESS_KEY`.
-4. Enable CORS for the JSON extension. The StudioReleaseManifests edge rule matches
-   `https://releases.localiosound.com/releases/latest.json` and
-   `https://releases.localiosound.com/releases/latest/downloads.json`. Set the CDN cache time
-   to 15 seconds and the browser Cache-Control override to `no-store, max-age=0`.
-   Keep the default long cache time on versioned packages. The release workflow needs only
-   the storage credential and verifies the public feeds after the cache interval.
+4. Enable CORS for JSON. In the `localiosound-releases` pull zone, set the
+   `StudioReleaseManifests` edge rule to match **any** of these request URLs.
+
+   - `https://releases.localiosound.com/releases/latest.json`
+   - `https://releases.localiosound.com/releases/latest/downloads.json`
+   - `https://releases.localiosound.com/releases/v*/downloads.json`
+   - `https://releases.localiosound.com/releases/v*/SHA256SUMS.txt`
+
+   Override the CDN cache time to **15 seconds** and the browser Cache-Control header to
+   `no-store, max-age=0`. Keep long caching for immutable packages and signatures.
+   The workflow uses the storage credential alone. Bunny refreshes expired metadata on request.
+   The [live cache test](https://github.com/bradacz/localiosoundapp/actions/runs/53126674185)
+   warmed two disposable URLs, overwrote their contents and verified automatic refresh and cleanup.
 
 ---
 
@@ -129,8 +136,13 @@ Regular releases use new versioned paths and the short cache lifetime of the lat
 3. Check all five installers and three updater artifacts. Verify the signed update on an isolated
    client, including rejection of an altered download. The publisher rejects incomplete releases.
 4. To release publicly, run the workflow on `main` with `publish_to_bunny` on. The publication job
-   uploads installers and signatures before switching the two manifest URLs. The public check waits for
-   both URLs to refresh and checks the package lengths and catalog CORS.
+   checks the existing version's checksum file directly on Storage before writing. Retrying the
+   same artifacts is safe. For changed builds, increment the version to give them fresh URLs.
+   The job uploads installers and signatures before switching the two manifest URLs. It saves the
+   exact upload metadata in `published-manifests`, including the publication timestamp.
+   The public check retries the four canonical URLs and requires an exact match, the browser cache
+   policy, catalog CORS and valid package lengths. If it times out, check the edge rule and compare
+   the public responses with the upload before attempting another publication.
 5. After release, check both manifests and the links on Studio. Confirm CORS with an
    `Origin: https://studio.localiosound.com` request to the downloads manifest and compare the
    downloaded files to `SHA256SUMS.txt`.
@@ -140,7 +152,7 @@ Regular releases use new versioned paths and the short cache lifetime of the lat
 ## 6. Local Dry-Run Testing
 
 ```bash
-python3 -m unittest scripts/test_publish_bunny.py
+python3 -m unittest scripts/test_publish_bunny.py scripts/test_bunny_cache.py
 
 python3 scripts/publish_bunny.py \
   --artifacts-dir ./release-artifacts \

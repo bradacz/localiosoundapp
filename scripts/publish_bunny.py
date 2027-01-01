@@ -227,12 +227,12 @@ def build_release_bundle(
     }
 
 
-def _http_with_retry(req: urllib.request.Request, retries: int = 3, timeout: int = 120) -> int:
+def _http_with_retry(req: urllib.request.Request, retries: int = 3, timeout: int = 120) -> tuple[int, bytes]:
     last_err: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.status
+                return resp.status, resp.read()
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as err:
             last_err = err
             if isinstance(err, urllib.error.HTTPError) and 400 <= err.code < 500 and err.code not in (408, 429):
@@ -243,6 +243,14 @@ def _http_with_retry(req: urllib.request.Request, retries: int = 3, timeout: int
     raise last_err
 
 
+def storage_request(host: str, zone: str, key: str, path: str, **kwargs: Any) -> urllib.request.Request:
+    encoded = "/".join(urllib.parse.quote(seg) for seg in path.lstrip("/").split("/"))
+    url = f"https://{host.strip().strip('/')}/{zone.strip().strip('/')}/{encoded}"
+    req = urllib.request.Request(url, **kwargs)
+    req.add_unredirected_header("AccessKey", key)
+    return req
+
+
 def upload_bytes(
     storage_host: str,
     storage_zone: str,
@@ -251,30 +259,34 @@ def upload_bytes(
     payload: bytes,
     content_type: str = "application/octet-stream",
 ) -> None:
-    encoded_path = "/".join(urllib.parse.quote(seg) for seg in remote_path.lstrip("/").split("/"))
-    url = f"https://{storage_host.strip().strip('/')}/{storage_zone.strip().strip('/')}/{encoded_path}"
-    req = urllib.request.Request(
-        url,
+    req = storage_request(
+        storage_host, storage_zone, storage_key, remote_path,
         data=payload,
         method="PUT",
         headers={
-            "AccessKey": storage_key,
             "Content-Type": content_type,
+            "Checksum": hashlib.sha256(payload).hexdigest().upper(),
         },
     )
-    status = _http_with_retry(req)
+    status, _ = _http_with_retry(req)
     print(f"PUT {remote_path} -> HTTP {status} ({len(payload)} bytes)")
 
 
-def purge_cdn_url(api_key: str, full_url: str) -> None:
-    purge_endpoint = f"https://api.bunny.net/purge?url={urllib.parse.quote(full_url, safe='')}"
-    req = urllib.request.Request(
-        purge_endpoint,
-        method="POST",
-        headers={"AccessKey": api_key},
-    )
-    status = _http_with_retry(req, timeout=30)
-    print(f"PURGE {full_url} -> HTTP {status}")
+def check_immutable_paths(bundle: dict[str, Any], host: str, zone: str, key: str) -> None:
+    # Read the origin directly. Asking the CDN about an unpublished version can cache a 404.
+    path = f"{bundle['release_prefix']}/SHA256SUMS.txt"
+    try:
+        _, prior = _http_with_retry(storage_request(host, zone, key, path), timeout=30)
+    except urllib.error.HTTPError as err:
+        if err.code == 404:
+            return
+        raise
+    if prior != bundle["sha256sums_text"].encode("utf-8"):
+        raise ValueError(f"{path} already identifies different files. Use a new release version.")
+
+
+def manifest_json(data: dict[str, Any]) -> bytes:
+    return (json.dumps(data, indent=2) + "\n").encode("utf-8")
 
 
 def publish_bundle(
@@ -282,10 +294,9 @@ def publish_bundle(
     storage_host: str,
     storage_zone: str,
     storage_key: str,
-    api_key: str | None = None,
 ) -> None:
     release_prefix = bundle["release_prefix"]
-    cdn_url = bundle["cdn_url"]
+    check_immutable_paths(bundle, storage_host, storage_zone, storage_key)
 
     # 1. Binaries and .sig files first
     for remote_path, local_path in bundle["uploads"]:
@@ -309,7 +320,7 @@ def publish_bundle(
     )
 
     # 3. Direct installer downloads index
-    downloads_bytes = (json.dumps(bundle["downloads_manifest"], indent=2) + "\n").encode("utf-8")
+    downloads_bytes = manifest_json(bundle["downloads_manifest"])
     upload_bytes(
         storage_host,
         storage_zone,
@@ -328,7 +339,7 @@ def publish_bundle(
     )
 
     # 4. Tauri v2 updater manifest LAST (atomic pointer flip)
-    latest_bytes = (json.dumps(bundle["latest_manifest"], indent=2) + "\n").encode("utf-8")
+    latest_bytes = manifest_json(bundle["latest_manifest"])
     upload_bytes(
         storage_host,
         storage_zone,
@@ -338,25 +349,16 @@ def publish_bundle(
         content_type="application/json; charset=utf-8",
     )
 
-    # 5. Purge Bunny Pull Zone edge cache for mutable manifests
-    if api_key and api_key.strip():
-        purge_cdn_url(api_key.strip(), f"{cdn_url}/releases/latest.json")
-        purge_cdn_url(api_key.strip(), f"{cdn_url}/releases/latest/downloads.json")
-    else:
-        print("BUNNY_API_KEY not set; skipping CDN cache purge.")
+    # StudioReleaseManifests handles CDN expiry for all four paths. The release
+    # workflow compares the public responses with this publication's local files.
+    print("Uploaded release metadata. Bunny CDN refreshes the four URLs automatically.")
 
 
 def write_manifests(bundle: dict[str, Any], out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "latest.json").write_text(
-        json.dumps(bundle["latest_manifest"], indent=2) + "\n",
-        encoding="utf-8",
-    )
-    (out_dir / "downloads.json").write_text(
-        json.dumps(bundle["downloads_manifest"], indent=2) + "\n",
-        encoding="utf-8",
-    )
-    (out_dir / "SHA256SUMS.txt").write_text(bundle["sha256sums_text"], encoding="utf-8")
+    (out_dir / "latest.json").write_bytes(manifest_json(bundle["latest_manifest"]))
+    (out_dir / "downloads.json").write_bytes(manifest_json(bundle["downloads_manifest"]))
+    (out_dir / "SHA256SUMS.txt").write_bytes(bundle["sha256sums_text"].encode("utf-8"))
 
 
 def validate_complete_release(bundle: dict[str, Any]) -> None:
@@ -385,7 +387,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--storage-zone", default=os.environ.get("BUNNY_STORAGE_ZONE", ""))
     parser.add_argument("--storage-host", default=os.environ.get("BUNNY_STORAGE_HOST", "storage.bunnycdn.com"))
     parser.add_argument("--storage-key", default=os.environ.get("BUNNY_STORAGE_ACCESS_KEY", ""))
-    parser.add_argument("--api-key", default=os.environ.get("BUNNY_API_KEY", ""))
+    parser.add_argument("--api-key", help=argparse.SUPPRESS)  # Legacy CLI option, no account key needed.
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--require-complete", action="store_true", help="Require every installer and signed updater artifact.")
@@ -394,6 +396,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.api_key:
+        print("Ignoring deprecated --api-key. Bunny edge rules now refresh release metadata.", file=sys.stderr)
     if not args.cdn_url:
         print("Error: --cdn-url or BUNNY_CDN_URL is required.", file=sys.stderr)
         return 1
@@ -442,7 +446,6 @@ def main(argv: list[str] | None = None) -> int:
         storage_host=args.storage_host or "storage.bunnycdn.com",
         storage_zone=args.storage_zone,
         storage_key=args.storage_key,
-        api_key=args.api_key or None,
     )
     return 0
 
