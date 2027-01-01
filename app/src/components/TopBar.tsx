@@ -424,7 +424,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         <button
           type="button"
           onClick={onToggleInspector}
-          title="Inspector"
+          title={cs ? 'Inspektor' : 'Inspector'}
           className="p-1.5 rounded-md bg-[#111318] border border-white/[0.08] text-[#9AA3B2] hover:text-white transition"
         >
           {inspectorOpen ? <PanelRightClose className="w-4 h-4" /> : <PanelRightOpen className="w-4 h-4" />}

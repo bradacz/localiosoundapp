@@ -424,7 +424,7 @@ export const VoiceLabView: React.FC<VoiceLabViewProps> = ({
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div>
             <h2 className="text-[16px] font-semibold text-white font-display">
-              {cs ? 'Voice Lab · Hlasové profily (EN-first)' : 'Voice Lab · Voice Profiles (EN-first)'}
+              {cs ? 'Voice Lab · Hlasové profily' : 'Voice Lab · Voice Profiles'}
             </h2>
             <p className="text-[12px] text-[#9AA3B2] mt-0.5">
               {cs
@@ -541,7 +541,7 @@ export const VoiceLabView: React.FC<VoiceLabViewProps> = ({
                   <span className="truncate">{vp.notes || (cs ? 'Soukromý profil · AI Act Art.50' : 'Private profile · AI Act Art.50')}</span>
                   {vp.consent_confirmed && (
                     <span className="text-emerald-400 flex items-center gap-1 shrink-0 ml-2">
-                      <ShieldCheck className="w-3 h-3" /> Consent
+                      <ShieldCheck className="w-3 h-3" /> {cs ? 'Souhlas' : 'Consent'}
                     </span>
                   )}
                 </div>
@@ -579,7 +579,7 @@ export const VoiceLabView: React.FC<VoiceLabViewProps> = ({
               <div className="text-[14.5px] font-semibold text-white mt-0.5">{selectedProfile.name}</div>
             </div>
             <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 font-medium">
-              Private only
+              {cs ? 'Pouze soukromé' : 'Private only'}
             </span>
           </div>
 
@@ -593,7 +593,7 @@ export const VoiceLabView: React.FC<VoiceLabViewProps> = ({
               value={testText}
               onChange={(e) => setTestText(e.target.value)}
               rows={4}
-              placeholder="Type an English sentence to test this voice..."
+              placeholder={cs ? 'Napište větu pro otestování tohoto hlasu…' : 'Type a sentence to test this voice…'}
               className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] p-2.5 text-[12.5px] text-white placeholder-[#687283] focus:outline-none focus:border-teal-400/70 resize-none leading-relaxed"
             />
 
@@ -660,7 +660,7 @@ export const VoiceLabView: React.FC<VoiceLabViewProps> = ({
                       }}
                       className="text-teal-300 hover:text-white"
                     >
-                      ▶ Replay
+                      {cs ? '▶ Přehrát znovu' : '▶ Replay'}
                     </button>
                   )}
                 </div>
@@ -762,7 +762,7 @@ export const VoiceLabView: React.FC<VoiceLabViewProps> = ({
                 </div>
                 {selectedProfile.checkpoint_path && (
                   <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
-                    LoRA Active
+                    {cs ? 'LoRA aktivní' : 'LoRA Active'}
                   </span>
                 )}
               </div>
@@ -872,7 +872,7 @@ export const VoiceLabView: React.FC<VoiceLabViewProps> = ({
                       className="flex-1 py-1 px-2 rounded bg-teal-500 hover:bg-teal-400 text-white font-semibold flex items-center justify-center gap-1"
                     >
                       <ExternalLink className="w-3 h-3" />
-                      <span>Open Google Colab</span>
+                      <span>{cs ? 'Otevřít Google Colab' : 'Open Google Colab'}</span>
                     </button>
                     <button
                       type="button"
@@ -919,7 +919,7 @@ export const VoiceLabView: React.FC<VoiceLabViewProps> = ({
                   <span className="font-mono text-white">{selectedQa.estimated_snr_db} dB</span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-[#9AA3B2]">Peak</span>
+                  <span className="text-[#9AA3B2]">{cs ? 'Špička (Peak)' : 'Peak'}</span>
                   <span className="font-mono text-white">{selectedQa.peak_dbfs} dBFS</span>
                 </div>
               </>

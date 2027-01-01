@@ -38,7 +38,7 @@ interface AudiobookViewProps {
   waveformStyle?: WaveformStyle;
   inspectorOpen: boolean;
   onCreateAudiobookProject: (title: string) => Promise<SpeechProjectDetail | null>;
-  onRefreshProject: () => Promise<void>;
+  onRefreshProject: (projectId?: string) => Promise<void>;
   onPlayAudioUrl: (url: string, label: string) => void;
   onToast: (msg: string) => void;
 }
@@ -158,7 +158,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
       }
       if (!targetProject) return;
       await voiceApi.importAudiobookSource({ project_id: targetProject.project.id, file_path: picked });
-      await onRefreshProject();
+      await onRefreshProject(targetProject.project.id);
       onToast(cs ? 'Kniha naimportována a rozdělena na kapitoly.' : 'Book imported and split into chapters & segments.');
     } catch (e) {
       onToast(e instanceof Error ? e.message : String(e));
@@ -177,7 +177,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
         project_id: targetProject.project.id,
         raw_text: pasteText.trim(),
       });
-      await onRefreshProject();
+      await onRefreshProject(targetProject.project.id);
       setPasteModalOpen(false);
       onToast(cs ? 'Text rozdělen na kapitoly a segmenty.' : 'Text parsed into chapters & segments.');
     } catch (e) {
@@ -349,7 +349,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
           </div>
           <div>
             <h2 className="text-[17px] font-semibold text-white font-display">
-              {cs ? 'Audiobook Studio (EN-first)' : 'Audiobook Studio (EN-first)'}
+              {cs ? 'Audiobook Studio' : 'Audiobook Studio'}
             </h2>
             <p className="text-[12.5px] text-[#9AA3B2] mt-1 leading-relaxed">
               {cs
@@ -388,7 +388,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
               <input
                 value={pasteTitle}
                 onChange={(e) => setPasteTitle(e.target.value)}
-                placeholder="Book Title"
+                placeholder={cs ? 'Název knihy' : 'Book Title'}
                 className="w-full rounded-lg bg-[#090A0D] border border-white/[0.1] px-3 py-2 text-[12.5px] text-white"
               />
               <textarea
@@ -398,7 +398,9 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
                 className="w-full rounded-lg bg-[#090A0D] border border-white/[0.1] p-3 text-[12.5px] text-[#E5E7EB] leading-relaxed focus:outline-none focus:border-teal-400"
               />
               <div className="flex justify-end gap-2">
-                <button type="button" onClick={() => setPasteModalOpen(false)} className="px-3 py-1.5 rounded-lg bg-white/[0.06] text-[12px] text-[#9AA3B2]">Cancel</button>
+                <button type="button" onClick={() => setPasteModalOpen(false)} className="px-3 py-1.5 rounded-lg bg-white/[0.06] text-[12px] text-[#9AA3B2]">
+                  {cs ? 'Zrušit' : 'Cancel'}
+                </button>
                 <button type="button" onClick={handleImportPasted} className="px-4 py-1.5 rounded-lg bg-teal-500 hover:bg-teal-400 text-[12.5px] font-semibold text-white">
                   {cs ? 'Rozdělit na segmenty' : 'Parse into Segments'}
                 </button>
@@ -534,7 +536,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
               className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#111318] border border-white/[0.08] hover:border-teal-400/50 text-[12px] text-[#D1D6E0] disabled:opacity-45"
             >
               <Sparkles className="w-3.5 h-3.5 text-teal-400" />
-              <span>{castingBusy ? 'Casting…' : 'Auto-Cast'}</span>
+              <span>{castingBusy ? (cs ? 'Obsazuji…' : 'Casting…') : 'Auto-Cast'}</span>
             </button>
             <button
               type="button"
@@ -625,7 +627,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
                       }}
                       className="w-8 h-8 rounded-full flex items-center justify-center text-white shrink-0 mt-0.5 transition disabled:opacity-50"
                       style={{ backgroundColor: seg.audio_path ? spkColor : 'rgba(255,255,255,0.1)' }}
-                      title={seg.audio_path ? 'Play' : 'Generate'}
+                      title={seg.audio_path ? (cs ? 'Přehrát' : 'Play') : cs ? 'Vygenerovat' : 'Generate'}
                     >
                       {isBusy ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -647,15 +649,15 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
                         <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
                           {seg.status === 'ready' || seg.status === 'approved' ? (
                             <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300">
-                              ✓ {seg.audio_duration_sec ? `${seg.audio_duration_sec}s` : 'Ready'}
+                              ✓ {seg.audio_duration_sec ? `${seg.audio_duration_sec}s` : cs ? 'Hotovo' : 'Ready'}
                             </span>
                           ) : seg.status === 'qa_warning' ? (
                             <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/18 text-amber-300 font-medium flex items-center gap-1">
-                              <AlertTriangle className="w-3 h-3" /> QA Warning
+                              <AlertTriangle className="w-3 h-3" /> {cs ? 'Upozornění QA' : 'QA Warning'}
                             </span>
                           ) : (
                             <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/[0.06] text-[#9AA3B2]">
-                              Draft
+                              {cs ? 'Koncept' : 'Draft'}
                             </span>
                           )}
 
@@ -666,7 +668,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
                             className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.05] hover:bg-white/[0.12] border border-white/[0.08] text-[11px] text-[#D1D6E0]"
                           >
                             <RefreshCw className={`w-3 h-3 ${isBusy ? 'animate-spin' : ''}`} />
-                            <span>{seg.audio_path ? 'Regen' : 'Generate'}</span>
+                            <span>{seg.audio_path ? (cs ? 'Znovu' : 'Regen') : cs ? 'Vygenerovat' : 'Generate'}</span>
                           </button>
                           <button
                             type="button"
@@ -1036,7 +1038,7 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
                       className="px-2.5 py-1 rounded bg-teal-500 hover:bg-teal-400 text-white font-semibold flex items-center gap-1"
                     >
                       <ExternalLink className="w-3 h-3" />
-                      <span>Open Colab</span>
+                      <span>{cs ? 'Otevřít Colab' : 'Open Colab'}</span>
                     </button>
                     <button
                       type="button"
@@ -1094,11 +1096,11 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
         <div className="fixed inset-0 bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-4 z-50" onClick={() => setExportOpen(false)}>
           <div className="w-full max-w-md rounded-2xl bg-[#111318] border border-white/[0.14] shadow-2xl p-5 space-y-4 text-[12px]" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between">
-              <h3 className="text-[15px] font-semibold text-white">Export Audiobook</h3>
+              <h3 className="text-[15px] font-semibold text-white">{cs ? 'Exportovat audioknihu' : 'Export Audiobook'}</h3>
               <button type="button" onClick={() => setExportOpen(false)} className="text-[#9AA3B2] hover:text-white"><X className="w-4 h-4" /></button>
             </div>
             <label className="block">
-              <span className="text-[11px] text-[#9AA3B2]">Author / Narrator metadata</span>
+              <span className="text-[11px] text-[#9AA3B2]">{cs ? 'Autor / Vypravěč (metadata)' : 'Author / Narrator metadata'}</span>
               <input
                 value={exportAuthor}
                 onChange={(e) => setExportAuthor(e.target.value)}
@@ -1108,9 +1110,9 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
             <div className="space-y-2">
               {(
                 [
-                  ['acx', 'Audible / ACX Standard (.m4b)', '-20 LUFS · -3 dBTP · Embedded chapter markers'],
-                  ['podcast', 'Podcast / Web (.mp3)', '-16 LUFS · 192 kbps MP3'],
-                  ['wav', 'Master WAV (.wav)', '48 kHz PCM uncompressed master'],
+                  ['acx', 'Audible / ACX Standard (.m4b)', cs ? '-20 LUFS · -3 dBTP · vložené značky kapitol' : '-20 LUFS · -3 dBTP · Embedded chapter markers'],
+                  ['podcast', 'Podcast / Web (.mp3)', cs ? '-16 LUFS · 192 kbps MP3' : '-16 LUFS · 192 kbps MP3'],
+                  ['wav', 'Master WAV (.wav)', cs ? '48 kHz nekomprimovaný PCM master' : '48 kHz PCM uncompressed master'],
                 ] as const
               ).map(([id, title, desc]) => (
                 <button
@@ -1127,14 +1129,16 @@ export const AudiobookView: React.FC<AudiobookViewProps> = ({
               ))}
             </div>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setExportOpen(false)} className="px-3 py-2 rounded-lg bg-white/[0.06] text-[#9AA3B2]">Cancel</button>
+              <button type="button" onClick={() => setExportOpen(false)} className="px-3 py-2 rounded-lg bg-white/[0.06] text-[#9AA3B2]">
+                {cs ? 'Zrušit' : 'Cancel'}
+              </button>
               <button
                 type="button"
                 disabled={exportBusy}
                 onClick={handleExport}
                 className="px-4 py-2 rounded-lg bg-teal-500 hover:bg-teal-400 disabled:opacity-45 text-white font-semibold"
               >
-                {exportBusy ? 'Mastering…' : 'Export Now'}
+                {exportBusy ? (cs ? 'Masteruji…' : 'Mastering…') : cs ? 'Exportovat' : 'Export Now'}
               </button>
             </div>
           </div>

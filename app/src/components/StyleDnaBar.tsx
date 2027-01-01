@@ -297,7 +297,7 @@ export const StyleDnaBar: React.FC<StyleDnaBarProps> = ({
                     >
                       <span className="flex items-center gap-2.5">
                         <Layers className="w-3.5 h-3.5 text-[#FF8A3D] shrink-0" />
-                        <span>Motif Pack</span>
+                        <span>{cs ? 'Sada motivů' : 'Motif Pack'}</span>
                       </span>
                       <span className="text-[11px] text-[#687283]">→</span>
                     </button>
@@ -344,7 +344,7 @@ export const StyleDnaBar: React.FC<StyleDnaBarProps> = ({
                         className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left text-[#9AA3B2] hover:text-white hover:bg-white/[0.07] transition"
                       >
                         <FlaskConical className="w-3.5 h-3.5 text-purple-400 shrink-0" />
-                        <span>Labs 2.0</span>
+                        <span>{cs ? 'Laboratoř 2.0' : 'Labs 2.0'}</span>
                       </button>
                     )}
                   </div>

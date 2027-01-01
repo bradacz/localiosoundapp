@@ -489,7 +489,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
                 value={roleHint}
                 onChange={(e) => setRoleHint(e.target.value)}
                 className="bg-[#111318] border border-white/[0.08] rounded-md px-2 py-1 text-white focus:outline-none"
-                title="Motif Role"
+                title={cs ? 'Role motivu' : 'Motif Role'}
               >
                 {ROLE_OPTIONS.map((r) => (
                   <option key={r.id} value={r.id} className="bg-[#111318]">
@@ -554,8 +554,8 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
                     onChange={(e) => setMatrixMode(e.target.value as 'seed' | 'energy')}
                     className="bg-[#111318] border border-white/[0.08] rounded-md px-1.5 py-1 text-[#FF8A3D] focus:outline-none"
                   >
-                    <option value="seed">Seed Matrix</option>
-                    <option value="energy">Energy Matrix (1–5)</option>
+                    <option value="seed">{cs ? 'Matice seedů' : 'Seed Matrix'}</option>
+                    <option value="energy">{cs ? 'Matice energie (1–5)' : 'Energy Matrix (1–5)'}</option>
                   </select>
                 )}
               </div>

@@ -23,7 +23,7 @@ interface VideoDubbingViewProps {
   activeEngineId: string | null;
   inspectorOpen: boolean;
   onCreateDubProject: (title: string, videoPath: string) => Promise<SpeechProjectDetail | null>;
-  onRefreshProject: () => Promise<void>;
+  onRefreshProject: (projectId?: string) => Promise<void>;
   onRefreshProfiles: () => Promise<void>;
   onPlayAudioUrl: (url: string, label: string) => void;
   onToast: (msg: string) => void;
@@ -453,9 +453,9 @@ export const VideoDubbingView: React.FC<VideoDubbingViewProps> = ({
                 <div className="inline-flex flex-1 p-0.5 rounded-lg bg-[#090A0D] border border-white/[0.08] text-[11.5px]">
                   {(
                     [
-                      ['original', '1 · Original'],
-                      ['dub', '2 · Dub Only'],
-                      ['mix', '3 · Dub + M&E'],
+                      ['original', cs ? '1 · Originál' : '1 · Original'],
+                      ['dub', cs ? '2 · Pouze dabing' : '2 · Dub Only'],
+                      ['mix', cs ? '3 · Dabing + M&E' : '3 · Dub + M&E'],
                     ] as const
                   ).map(([m, label]) => (
                     <button
@@ -492,16 +492,22 @@ export const VideoDubbingView: React.FC<VideoDubbingViewProps> = ({
             {/* 2-Track Status & Mix Panel */}
             <div className="xl:col-span-7 rounded-xl bg-[#111318] border border-white/[0.08] p-4 flex flex-col justify-between gap-3 text-[12px]">
               <div className="flex items-center justify-between">
-                <span className="font-semibold text-white">2-Track Sync &amp; M&amp;E Mix</span>
+                <span className="font-semibold text-white">{cs ? '2-stopý sync & M&E mix' : '2-Track Sync & M&E Mix'}</span>
                 <span className={project.source_me_path ? 'text-emerald-400' : 'text-[#687283]'}>
-                  {project.source_me_path ? '✓ M&E background ready' : 'Pending Step 1'}
+                  {project.source_me_path
+                    ? cs
+                      ? '✓ M&E pozadí připraveno'
+                      : '✓ M&E background ready'
+                    : cs
+                      ? 'Čeká na krok 1'
+                      : 'Pending Step 1'}
                 </span>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <label className="block p-2.5 rounded-lg bg-[#090A0D] border border-white/[0.06]">
                   <div className="flex justify-between text-[11px] text-[#9AA3B2] mb-1">
-                    <span>Dub Voice Gain</span>
+                    <span>{cs ? 'Hlasitost dabingu' : 'Dub Voice Gain'}</span>
                     <span className="font-mono text-white">{dubGainDb > 0 ? `+${dubGainDb}` : dubGainDb} dB</span>
                   </div>
                   <input
@@ -516,7 +522,7 @@ export const VideoDubbingView: React.FC<VideoDubbingViewProps> = ({
 
                 <label className="block p-2.5 rounded-lg bg-[#090A0D] border border-white/[0.06]">
                   <div className="flex justify-between text-[11px] text-[#9AA3B2] mb-1">
-                    <span>Original M&amp;E Duck</span>
+                    <span>{cs ? 'Ztišení M&E pod hlasem' : 'Original M&E Duck'}</span>
                     <span className="font-mono text-white">{meDuckDb} dB</span>
                   </div>
                   <input
@@ -679,7 +685,9 @@ export const VideoDubbingView: React.FC<VideoDubbingViewProps> = ({
       {inspectorOpen && selectedCue && (
         <aside className="w-[320px] shrink-0 bg-[#0D0F14] border-l border-white/[0.07] p-4 overflow-y-auto space-y-4 text-[12px]">
           <div>
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#687283]">Cue Inspector</div>
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#687283]">
+              {cs ? 'Inspektor repliky' : 'Cue Inspector'}
+            </div>
             <div className="text-[14px] font-semibold text-white mt-0.5">
               {selectedCue.speaker_label} · {fmtTc(selectedCue.source_start_sec)} → {fmtTc(selectedCue.source_end_sec)}
             </div>
@@ -687,7 +695,9 @@ export const VideoDubbingView: React.FC<VideoDubbingViewProps> = ({
 
           <div className="rounded-xl p-3.5 bg-[#111318] border border-white/[0.08] space-y-2.5">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#687283]">Timing Fit</span>
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#687283]">
+                {cs ? 'Časové napasování' : 'Timing Fit'}
+              </span>
               {cueRatio(selectedCue).overflow ? (
                 <span className="text-amber-300 font-mono flex items-center gap-1">
                   <AlertTriangle className="w-3.5 h-3.5" /> {cueRatio(selectedCue).pct}%
@@ -721,7 +731,9 @@ export const VideoDubbingView: React.FC<VideoDubbingViewProps> = ({
           </div>
 
           <div className="rounded-xl p-3.5 bg-[#111318] border border-white/[0.08] space-y-2.5">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#687283]">Speaker Voice</div>
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#687283]">
+              {cs ? 'Hlas mluvčího' : 'Speaker Voice'}
+            </div>
             <select
               value={selectedCue.voice_profile_id ?? ''}
               onChange={(e) =>
@@ -749,7 +761,9 @@ export const VideoDubbingView: React.FC<VideoDubbingViewProps> = ({
           </div>
 
           <div className="rounded-xl p-3.5 bg-[#111318] border border-white/[0.08] space-y-1">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#687283]">Original Transcript</div>
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#687283]">
+              {cs ? 'Původní přepis' : 'Original Transcript'}
+            </div>
             <p className="text-[#9AA3B2] leading-relaxed">{selectedCue.source_text}</p>
           </div>
         </aside>

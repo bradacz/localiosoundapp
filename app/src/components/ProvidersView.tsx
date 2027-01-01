@@ -766,7 +766,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                       </span>
                       {alreadyAdded ? (
                         <span className="text-teal-300 font-medium shrink-0">
-                          {alreadyAdded.is_default ? '✓ Default' : '✓ Connected'}
+                          {alreadyAdded.is_default ? (cs ? '✓ Výchozí' : '✓ Default') : cs ? '✓ Připojeno' : '✓ Connected'}
                         </span>
                       ) : agent.found ? (
                         <button
@@ -826,7 +826,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                         <span className="truncate">{l.name}</span>
                         {l.is_default && (
                           <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 shrink-0">
-                            Default
+                            {cs ? 'Výchozí' : 'Default'}
                           </span>
                         )}
                       </div>
@@ -933,7 +933,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                         <span className="truncate">{ve.name}</span>
                         {ve.is_default && (
                           <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-teal-500/15 text-teal-300">
-                            Default
+                            {cs ? 'Výchozí' : 'Default'}
                           </span>
                         )}
                       </div>
@@ -958,7 +958,11 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                   <div className="pt-2.5 border-t border-white/[0.06] flex items-center justify-between gap-2 text-[11.5px]">
                     <span className="font-mono text-[#9AA3B2] flex items-center gap-1">
                       <KeyRound className="w-3.5 h-3.5" />
-                      {ve.secret_status.configured ? `Keychain ${ve.secret_status.masked_tail}` : 'Local / No key'}
+                      {ve.secret_status.configured
+                        ? `Keychain ${ve.secret_status.masked_tail}`
+                        : cs
+                          ? 'Lokální / bez klíče'
+                          : 'Local / No key'}
                     </span>
                     <div className="flex items-center gap-1.5">
                       {!ve.is_default && onSaveVoiceEngine && (
@@ -1019,7 +1023,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[12px]">
                   <label className="block">
-                    <span className="text-[11px] text-[#9AA3B2]">Type</span>
+                    <span className="text-[11px] text-[#9AA3B2]">{cs ? 'Typ' : 'Type'}</span>
                     <select
                       value={veKind}
                       onChange={(e) => {
@@ -1047,7 +1051,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                     </select>
                   </label>
                   <label className="block">
-                    <span className="text-[11px] text-[#9AA3B2]">Name</span>
+                    <span className="text-[11px] text-[#9AA3B2]">{cs ? 'Název' : 'Name'}</span>
                     <input value={veName} onChange={(e) => setVeName(e.target.value)} className="mt-1 w-full bg-[#090A0D] border border-white/[0.08] rounded-md px-2.5 py-2 text-white" />
                   </label>
                   <label className="block sm:col-span-2">
@@ -1059,12 +1063,14 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                     <input value={veModel} onChange={(e) => setVeModel(e.target.value)} className="mt-1 w-full bg-[#090A0D] border border-white/[0.08] rounded-md px-2.5 py-2 font-mono text-white" />
                   </label>
                   <label className="block">
-                    <span className="text-[11px] text-[#9AA3B2]">API Key (OS Keychain)</span>
+                    <span className="text-[11px] text-[#9AA3B2]">{cs ? 'API klíč (OS Keychain)' : 'API Key (OS Keychain)'}</span>
                     <input type="password" value={veKey} onChange={(e) => setVeKey(e.target.value)} placeholder="••••••••" className="mt-1 w-full bg-[#090A0D] border border-white/[0.08] rounded-md px-2.5 py-2 font-mono text-white" />
                   </label>
                 </div>
                 <div className="flex justify-end gap-2 pt-2 border-t border-white/[0.07]">
-                  <button type="button" onClick={() => setVoiceModalOpen(false)} className="px-3.5 py-2 rounded-lg bg-white/[0.06] text-[12px] text-[#9AA3B2]">Cancel</button>
+                  <button type="button" onClick={() => setVoiceModalOpen(false)} className="px-3.5 py-2 rounded-lg bg-white/[0.06] text-[12px] text-[#9AA3B2]">
+                    {cs ? 'Zrušit' : 'Cancel'}
+                  </button>
                   <button
                     type="button"
                     onClick={async () => {
@@ -1084,7 +1090,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                     }}
                     className="px-4 py-2 rounded-lg bg-teal-500 hover:bg-teal-400 text-[12.5px] font-semibold text-white"
                   >
-                    Save Engine
+                    {cs ? 'Uložit engine' : 'Save Engine'}
                   </button>
                 </div>
               </div>

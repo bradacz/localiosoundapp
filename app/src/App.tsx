@@ -2319,9 +2319,9 @@ export const App: React.FC = () => {
                 setActiveSpeechDetail(detail);
                 return detail;
               }}
-              onRefreshProject={async () => {
+              onRefreshProject={async (projectId) => {
                 await refreshVoiceCore();
-                await refreshActiveSpeechDetail();
+                await refreshActiveSpeechDetail(projectId);
               }}
               onPlayAudioUrl={playVoiceUrl}
               onToast={showToast}
@@ -2350,9 +2350,9 @@ export const App: React.FC = () => {
                 setActiveSpeechDetail(detail);
                 return detail;
               }}
-              onRefreshProject={async () => {
+              onRefreshProject={async (projectId) => {
                 await refreshVoiceCore();
-                await refreshActiveSpeechDetail();
+                await refreshActiveSpeechDetail(projectId);
               }}
               onRefreshProfiles={refreshVoiceCore}
               onPlayAudioUrl={playVoiceUrl}

@@ -403,7 +403,11 @@ export const voiceApi = {
     vcall<SpeechProjectDetail>('get_speech_project_detail_cmd', { project_id }, () => {
       const found = previewVoiceStore.details[project_id];
       if (!found) throw new Error('Project not found in preview');
-      return found;
+      return {
+        project: { ...found.project },
+        chapters: [...found.chapters],
+        segments: found.segments.map((s) => ({ ...s })),
+      };
     }),
 
   pickAudiobookFile: () => vcall<string | null>('pick_audiobook_file_cmd', undefined, () => null),

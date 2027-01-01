@@ -338,7 +338,7 @@ export const ProducerAgentDrawer: React.FC<ProducerAgentDrawerProps> = ({
 
           <div className="flex items-center gap-1.5 flex-wrap text-[10.5px] font-mono text-[#9AA3B2]">
             <span className="px-1.5 py-0.5 rounded bg-white/[0.05] text-[#D1D6E0]">
-              {activeSessionTitle ? `♪ ${activeSessionTitle}` : 'No Session'}
+              {activeSessionTitle ? `♪ ${activeSessionTitle}` : cs ? 'Bez projektu' : 'No Session'}
             </span>
             <span className="px-1.5 py-0.5 rounded bg-teal-500/10 text-teal-300">
               🎙 {voiceCount} {cs ? 'hlasů' : 'voices'}
