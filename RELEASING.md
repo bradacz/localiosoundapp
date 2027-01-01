@@ -151,6 +151,12 @@ A release needs an approved organization validation and a valid certificate prof
   bundling with the x64 Microsoft signing library and a timestamp. It checks the inner executable, the
   NSIS uninstaller, the final installer and the expected publisher. NSIS also requires an updater signature
   over the signed installer. Failed or missing checks block publication.
-- For a qualification run use **Studio signed distribution** on main with publication disabled.
+- For an Authenticode test without uploads, run **Qualify Windows signatures for Studio 1.2.1**
+  manually on main. It checks pinned SHA-256 hashes of both published installers and their embedded
+  apps before Azure login, then uses real signatures to repackage the apps on disposable Windows
+  runners. It verifies the new installers, embedded apps and NSIS uninstaller. It does not install
+  the app or create updater signatures. **Studio signed distribution** uploads GitHub artifacts
+  even when Bunny publication is disabled.
+- Before distribution, test the actual release packages separately.
   Check the publisher and timestamp on both installers, the installed executable and the NSIS uninstaller
   on a clean Windows system. SmartScreen may still warn on a new download.

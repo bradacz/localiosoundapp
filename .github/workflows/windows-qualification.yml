@@ -1,0 +1,62 @@
+name: Qualify Windows signatures for Studio 1.2.1
+
+# Uses real Public Trust signatures. No release, installer upload or updater key.
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: studio-windows-qualification
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: github.repository == 'bradacz/localiosoundapp' && github.ref == 'refs/heads/main'
+    name: Sign and verify ${{ matrix.package }} without publishing
+    environment: windows-signing
+    runs-on: windows-2022
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [msi, nsis]
+    env:
+      PACKAGE_TYPE: ${{ matrix.package }}
+      BUNNY_CDN_URL: https://releases.localiosound.com
+      STUDIO_SIGN_ACCOUNT: localiolabsstudio
+      STUDIO_SIGN_ENDPOINT: https://plc.codesigning.azure.net
+      STUDIO_SIGN_PROFILE: studio-public
+      STUDIO_SIGN_PUBLISHER: Localio Labs s.r.o.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - name: Check release hashes and prepare the signing tools
+        shell: pwsh
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+        run: ./scripts/qualify_windows.ps1 -Phase Prepare
+      - name: Authenticate using the protected environment's federated identity
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Verify the identity, sign and inspect the packaged binaries
+        shell: pwsh
+        env:
+          EXPECTED_CLIENT: ${{ vars.AZURE_CLIENT_ID }}
+          EXPECTED_TENANT: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_CORE_OUTPUT: none
+        run: ./scripts/qualify_windows.ps1 -Phase Sign
