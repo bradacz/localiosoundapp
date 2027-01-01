@@ -1,0 +1,23 @@
+name: Verify Bunny release metadata caching
+
+# Only two disposable metadata objects in a run-specific folder. No release or purge.
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: bunny-studio-production
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: github.repository == 'bradacz/localiosoundapp' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Warm both metadata URLs, overwrite, verify refresh and remove probes
+        env:
+          BUNNY_STORAGE_ACCESS_KEY: ${{ secrets.BUNNY_STORAGE_ACCESS_KEY }}
+        run: python3 -I -u scripts/probe_bunny_cache.py
