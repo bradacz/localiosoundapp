@@ -7,55 +7,44 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  packaging:
     if: github.ref == 'refs/heads/main'
     runs-on: windows-2022
-    environment: windows-signing
-    permissions:
-      contents: read
-      id-token: write
     env:
       STUDIO_SIGN_ACCOUNT: localiolabsstudio
       STUDIO_SIGN_ENDPOINT: https://plc.codesigning.azure.net
       STUDIO_SIGN_PROFILE: studio-public
       STUDIO_SIGN_PUBLISHER: Localio Labs s.r.o.
-      AZURE_CORE_OUTPUT: none
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
       - name: Prepare the x64 signing client
         shell: pwsh
         run: ./scripts/prepare_windows_signing.ps1
-      - name: Check both Tauri hooks and rejection of an unsigned file
+      - name: Exercise the MSI and NSIS signing hooks on unsigned fixtures
         shell: pwsh
         env:
           TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
           BUNNY_CDN_URL: https://releases.localiosound.com
-        run: |
-          foreach ($kind in 'msi','nsis') {
-            $env:PACKAGE_TYPE = $kind
-            python scripts/configure_release.py
-            if ($LASTEXITCODE) { throw "Config failed for $kind" }
-            $config = Get-Content src-tauri/tauri.updater.generated.conf.json -Raw | ConvertFrom-Json
-            $hook = $config.bundle.windows.signCommand
-            if ($hook.cmd -ne 'pwsh.exe' -or !(Test-Path -LiteralPath $hook.args[-3]) -or $hook.args[-1] -ne '%1') {
-              throw "Missing or invalid Tauri hook for $kind"
-            }
-          }
-          $sample = Join-Path $env:RUNNER_TEMP 'unsigned test.dll'
-          Add-Type -TypeDefinition 'public class UnsignedSample {}' -OutputAssembly $sample
-          try {
-            ./scripts/sign_windows.ps1 -FilePath $sample -VerifyOnly
-            throw 'Unexpected success verifying an unsigned file.'
-          } catch {
-            if ($_.Exception.Message -notlike 'SignTool verification failed*') { throw }
-            $global:LASTEXITCODE = 0
-            Write-Host 'Unsigned sample was correctly rejected.'
-          }
+        run: ./scripts/test_windows_bundle.ps1
+
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    environment: windows-signing
+    permissions:
+      id-token: write
+    env:
+      AZURE_CORE_OUTPUT: none
+    steps:
       - name: Verify the federated identity before assigning any signing role
         uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:

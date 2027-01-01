@@ -142,8 +142,10 @@ A release needs an approved organization validation and a valid certificate prof
   variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID`. Use a federated credential
   scoped to this repository's immutable OIDC subject with the suffix `:environment:windows-signing`.
   Azure stores the signing key. Never upload an Azure password or signing key to GitHub.
-- The manual **Check Windows signing connection** workflow verifies the client, the Windows signing
-  hook's negative control and the federated login. It does not sign, publish or test profile permissions.
+- The manual **Check Windows signing connection** workflow bundles a disposable test executable into
+  MSI and NSIS installers without Azure access. It checks that the Windows signing hook rejects the
+  unsigned app, installers and NSIS uninstaller. A separate job verifies the federated login without
+  checking out the repository. Neither job signs files, publishes artifacts or tests profile permissions.
 - During release, unprivileged Windows jobs compile separate NSIS and MSI inputs. These intermediate
   executables expire after one day and must never be distributed. A separate main-only job runs Tauri
   bundling with the x64 Microsoft signing library and a timestamp. It checks the inner executable, the
