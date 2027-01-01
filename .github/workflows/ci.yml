@@ -21,7 +21,7 @@ jobs:
       - run: npm --prefix app run check
       - run: npm --prefix app run build
       - run: python3 scripts/check_versions.py
-      - run: python3 -m unittest scripts/test_publish_bunny.py scripts/test_check_versions.py
+      - run: python3 -m unittest scripts/test_publish_bunny.py scripts/test_check_versions.py scripts/test_configure_release.py
       - run: python3 -m py_compile voice-worker/server.py && python3 -m unittest discover -s voice-worker -p "test_*.py" -v
 
   rust:

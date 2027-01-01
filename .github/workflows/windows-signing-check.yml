@@ -1,0 +1,75 @@
+name: Check Windows signing connection
+
+# This diagnostic signs no files and does not publish artifacts.
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    environment: windows-signing
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      STUDIO_SIGN_ACCOUNT: localiolabsstudio
+      STUDIO_SIGN_ENDPOINT: https://plc.codesigning.azure.net
+      STUDIO_SIGN_PROFILE: studio-public
+      STUDIO_SIGN_PUBLISHER: Localio Labs s.r.o.
+      AZURE_CORE_OUTPUT: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - name: Prepare the x64 signing client
+        shell: pwsh
+        run: ./scripts/prepare_windows_signing.ps1
+      - name: Check both Tauri hooks and rejection of an unsigned file
+        shell: pwsh
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+          BUNNY_CDN_URL: https://releases.localiosound.com
+        run: |
+          foreach ($kind in 'msi','nsis') {
+            $env:PACKAGE_TYPE = $kind
+            python scripts/configure_release.py
+            if ($LASTEXITCODE) { throw "Config failed for $kind" }
+            $config = Get-Content src-tauri/tauri.updater.generated.conf.json -Raw | ConvertFrom-Json
+            $hook = $config.bundle.windows.signCommand
+            if ($hook.cmd -ne 'pwsh.exe' -or !(Test-Path -LiteralPath $hook.args[-3]) -or $hook.args[-1] -ne '%1') {
+              throw "Missing or invalid Tauri hook for $kind"
+            }
+          }
+          $sample = Join-Path $env:RUNNER_TEMP 'unsigned test.dll'
+          Add-Type -TypeDefinition 'public class UnsignedSample {}' -OutputAssembly $sample
+          try {
+            ./scripts/sign_windows.ps1 -FilePath $sample -VerifyOnly
+            throw 'Unexpected success verifying an unsigned file.'
+          } catch {
+            if ($_.Exception.Message -notlike 'SignTool verification failed*') { throw }
+            $global:LASTEXITCODE = 0
+            Write-Host 'Unsigned sample was correctly rejected.'
+          }
+      - name: Verify the federated identity before assigning any signing role
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Check the connected service principal and tenant
+        shell: pwsh
+        env:
+          EXPECTED_CLIENT: ${{ vars.AZURE_CLIENT_ID }}
+          EXPECTED_TENANT: ${{ vars.AZURE_TENANT_ID }}
+        run: |
+          $user = az account show --query '{name:user.name,tenant:tenantId,type:user.type}' -o json | ConvertFrom-Json
+          if ($LASTEXITCODE -or $user.name -ne $env:EXPECTED_CLIENT -or $user.tenant -ne $env:EXPECTED_TENANT -or $user.type -ne 'servicePrincipal') {
+            throw 'Unexpected federated identity.'
+          }
+          Write-Host 'Verified GitHub OIDC identity and tenant. No signing request was sent.'

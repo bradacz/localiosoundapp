@@ -49,11 +49,11 @@ jobs:
       - run: npm --prefix app run build
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
       - run: python3 scripts/check_versions.py --tag "$RELEASE_VERSION"
-      - run: python3 -m unittest scripts/test_publish_bunny.py scripts/test_check_versions.py
+      - run: python3 -m unittest scripts/test_publish_bunny.py scripts/test_check_versions.py scripts/test_configure_release.py
 
   build:
     needs: verify
-    name: ${{ matrix.package }} signed distribution
+    name: Build ${{ matrix.package }}
     strategy:
       fail-fast: false
       matrix:
@@ -107,38 +107,35 @@ jobs:
         env:
           PACKAGE_TYPE: ${{ matrix.package }}
           TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
-        run: |
-          python - <<'PY'
-          import json, os, pathlib, urllib.parse
-          package = os.environ["PACKAGE_TYPE"]
-          public_key = os.environ["TAURI_UPDATER_PUBKEY"].strip()
-          cdn = os.environ["BUNNY_CDN_URL"].rstrip("/")
-          parsed = urllib.parse.urlsplit(cdn)
-          if parsed.scheme != "https" or not parsed.hostname or parsed.query or parsed.fragment:
-              raise SystemExit("BUNNY_CDN_URL must be an HTTPS base URL.")
-          auto_update = package in {"dmg", "nsis", "appimage"}
-          if auto_update and not public_key:
-              raise SystemExit("TAURI_UPDATER_PUBKEY is required for signed updates.")
-          config = {
-              "build": {"beforeBuildCommand": ""},
-              "bundle": {"createUpdaterArtifacts": auto_update},
-          }
-          if auto_update:
-              config["plugins"] = {"updater": {
-                  "pubkey": public_key,
-                  "endpoints": [f"{cdn}/releases/latest.json"],
-              }}
-          pathlib.Path("src-tauri/tauri.updater.generated.conf.json").write_text(json.dumps(config), encoding="utf-8")
-          PY
-      - name: Build installer
+        run: python scripts/configure_release.py
+      - name: Build Windows input without signing credentials
+        if: runner.os == 'Windows'
         shell: bash
         env:
           LOCALIOSOUND_BUILD_NUMBER: ${{ github.run_number }}
           LOCALIOSOUND_GIT_SHA: ${{ github.sha }}
           LOCALIOSOUND_RELEASE_CHANNEL: stable
           LOCALIOSOUND_PACKAGE_TYPE: ${{ matrix.package }}
-          LOCALIOSOUND_UPDATER_ENDPOINT: ${{ (matrix.package == 'dmg' || matrix.package == 'nsis' || matrix.package == 'appimage') && env.BUNNY_CDN_URL || '' }}
-          LOCALIOSOUND_UPDATER_PUBKEY: ${{ (matrix.package == 'dmg' || matrix.package == 'nsis' || matrix.package == 'appimage') && vars.TAURI_UPDATER_PUBKEY || '' }}
+          LOCALIOSOUND_UPDATER_ENDPOINT: ${{ matrix.package == 'nsis' && env.BUNNY_CDN_URL || '' }}
+          LOCALIOSOUND_UPDATER_PUBKEY: ${{ matrix.package == 'nsis' && vars.TAURI_UPDATER_PUBKEY || '' }}
+        run: npx --yes --package=@tauri-apps/cli@2.10.1 tauri build --ci --no-bundle --target ${{ matrix.target }} --config src-tauri/tauri.updater.generated.conf.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Windows'
+        with:
+          name: windows-input-${{ matrix.package }}
+          if-no-files-found: error
+          retention-days: 1
+          path: src-tauri/target/${{ matrix.target }}/release/localiosound-desktop.exe
+      - name: Build installer
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          LOCALIOSOUND_BUILD_NUMBER: ${{ github.run_number }}
+          LOCALIOSOUND_GIT_SHA: ${{ github.sha }}
+          LOCALIOSOUND_RELEASE_CHANNEL: stable
+          LOCALIOSOUND_PACKAGE_TYPE: ${{ matrix.package }}
+          LOCALIOSOUND_UPDATER_ENDPOINT: ${{ (matrix.package == 'dmg' || matrix.package == 'appimage') && env.BUNNY_CDN_URL || '' }}
+          LOCALIOSOUND_UPDATER_PUBKEY: ${{ (matrix.package == 'dmg' || matrix.package == 'appimage') && vars.TAURI_UPDATER_PUBKEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -158,20 +155,100 @@ jobs:
           fi
           npx --yes --package=@tauri-apps/cli@2.10.1 tauri build --ci --target ${{ matrix.target }} --bundles "$bundle_targets" --config src-tauri/tauri.updater.generated.conf.json
       - uses: actions/upload-artifact@v4
+        if: runner.os != 'Windows'
         with:
           name: studio-${{ matrix.platform }}-${{ matrix.package }}
           if-no-files-found: error
           path: |
             src-tauri/target/${{ matrix.target }}/release/bundle/**/*.dmg
-            src-tauri/target/${{ matrix.target }}/release/bundle/**/*.msi
-            src-tauri/target/${{ matrix.target }}/release/bundle/**/*.exe
             src-tauri/target/${{ matrix.target }}/release/bundle/**/*.AppImage
             src-tauri/target/${{ matrix.target }}/release/bundle/**/*.deb
             src-tauri/target/${{ matrix.target }}/release/bundle/**/*.app.tar.gz
             src-tauri/target/${{ matrix.target }}/release/bundle/**/*.sig
 
-  inspect:
+  sign-windows:
+    name: Sign and verify Windows ${{ matrix.package }}
     needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    environment: windows-signing
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [nsis, msi]
+    env:
+      PACKAGE_TYPE: ${{ matrix.package }}
+      STUDIO_SIGN_ACCOUNT: localiolabsstudio
+      STUDIO_SIGN_ENDPOINT: https://plc.codesigning.azure.net
+      STUDIO_SIGN_PROFILE: studio-public
+      STUDIO_SIGN_PUBLISHER: Localio Labs s.r.o.
+      AZURE_CORE_OUTPUT: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-input-${{ matrix.package }}
+          path: src-tauri/target/x86_64-pc-windows-msvc/release
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - name: Configure Tauri and prepare the Windows signing client
+        shell: pwsh
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+        run: |
+          python scripts/configure_release.py
+          if ($LASTEXITCODE) { throw 'Tauri configuration failed.' }
+          ./scripts/prepare_windows_signing.ps1
+      - name: Authenticate to the certificate profile with GitHub OIDC
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign application and installer before signing the Tauri update
+        shell: pwsh
+        env:
+          STUDIO_SIGN_RECEIPT: ${{ runner.temp }}\studio-signed-files.txt
+          TAURI_SIGNING_PRIVATE_KEY: ${{ matrix.package == 'nsis' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ matrix.package == 'nsis' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        run: |
+          if (Test-Path -LiteralPath $env:STUDIO_SIGN_RECEIPT) { throw 'Unexpected signing receipt.' }
+          npx --yes --package=@tauri-apps/cli@2.10.1 tauri bundle --ci --target x86_64-pc-windows-msvc --bundles $env:PACKAGE_TYPE --config src-tauri/tauri.updater.generated.conf.json
+          if ($LASTEXITCODE) { throw 'Windows bundling failed.' }
+          $dir = 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle'
+          $pattern = if ($env:PACKAGE_TYPE -eq 'nsis') { '*-setup.exe' } else { '*.msi' }
+          $installers = @(Get-ChildItem -LiteralPath $dir -File -Recurse -Filter $pattern)
+          if ($installers.Count -ne 1) { throw 'Expected exactly one Windows installer.' }
+          $signed = Get-Content -LiteralPath $env:STUDIO_SIGN_RECEIPT
+          if ($signed -notcontains 'localiosound-desktop.exe' -or $signed -notcontains $installers[0].Name) {
+            throw 'Missing app or installer signature.'
+          }
+          if ($env:PACKAGE_TYPE -eq 'nsis' -and ($signed -notcontains 'nsis-uninstaller' -or
+              !(Test-Path -LiteralPath ($installers[0].FullName + '.sig') -PathType Leaf))) {
+            throw 'Missing uninstaller or updater signature.'
+          }
+          ./scripts/sign_windows.ps1 -FilePath $installers[0].FullName -VerifyOnly
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: studio-windows-x86_64-${{ matrix.package }}
+          if-no-files-found: error
+          path: |
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/**/*-setup.exe
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/**/*-setup.exe.sig
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/**/*.msi
+
+  inspect:
+    needs: [build, sign-windows]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4

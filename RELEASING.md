@@ -130,3 +130,25 @@ python3 scripts/publish_bunny.py \
   --out-dir ./release-manifests \
   --dry-run
 ```
+
+## 7. Windows Authenticode
+
+Windows releases require the **Public Trust** profile `studio-public` on the Azure Artifact Signing
+account `localiolabsstudio` in Poland Central. Keep the signer role scoped to that single profile.
+The only identity used by the signing job is `id-localiosound-signing` in `rg-localiosound-signing`.
+A release needs an approved organization validation and a valid certificate profile.
+
+- The GitHub environment `windows-signing` must allow only the `main` branch. It holds the non-secret
+  variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID`. Use a federated credential
+  scoped to this repository's immutable OIDC subject with the suffix `:environment:windows-signing`.
+  Azure stores the signing key. Never upload an Azure password or signing key to GitHub.
+- The manual **Check Windows signing connection** workflow verifies the client, the Windows signing
+  hook's negative control and the federated login. It does not sign, publish or test profile permissions.
+- During release, unprivileged Windows jobs compile separate NSIS and MSI inputs. These intermediate
+  executables expire after one day and must never be distributed. A separate main-only job runs Tauri
+  bundling with the x64 Microsoft signing library and a timestamp. It checks the inner executable, the
+  NSIS uninstaller, the final installer and the expected publisher. NSIS also requires an updater signature
+  over the signed installer. Failed or missing checks block publication.
+- For a qualification run use **Studio signed distribution** on main with publication disabled.
+  Check the publisher and timestamp on both installers, the installed executable and the NSIS uninstaller
+  on a clean Windows system. SmartScreen may still warn on a new download.
