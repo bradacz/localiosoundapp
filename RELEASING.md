@@ -82,7 +82,7 @@ In your GitHub repository go to **Settings → Secrets and variables → Actions
 
 ```text
 releases/
-├── latest.json                         # Tauri v2 updater manifest (updated LAST + purged)
+├── latest.json                         # Tauri v2 updater manifest (updated last)
 ├── latest/
 │   └── downloads.json                  # Latest direct installer links + SHA-256 checksums
 └── v1.0.0/
@@ -100,6 +100,25 @@ releases/
 ```
 
 ---
+
+### Studio 1.2.1 distribution record
+
+The [Windows signing run](https://github.com/bradacz/localiosoundapp/actions/runs/53119802467)
+produced the following Authenticode installers for Localio Labs s.r.o.
+
+| Published file | SHA-256 |
+|---|---|
+| `LocalioSound-Studio_1.2.1_x64-signed-setup.exe` | `9422253d139818020b27aa03af5cc85c0c02fd8ea143c33daee14d31c488a9eb` |
+| `LocalioSound-Studio_1.2.1_x64_en-US-signed.msi` | `0c83ee0a962464ad2e73c5219b7928b3829c40302845ece079dd97c58e6290ae` |
+
+Both installer catalogs and the Windows updater now use the signed builds. The updater
+signature covers the signed EXE. The original filenames remain available for older
+cached manifests. The macOS download is the notarized DMG. Use a new version for the next release.
+
+The one-time migration completed its uploads and verification. Bunny rejected the API
+cache purge, so the two URLs ending in `v1.2.1/downloads.json` and `v1.2.1/SHA256SUMS.txt`
+were refreshed from the dashboard. Both were then verified against the published files.
+Regular releases use new versioned paths and the short cache lifetime of the latest feeds.
 
 ## 5. Cutting a Release
 
